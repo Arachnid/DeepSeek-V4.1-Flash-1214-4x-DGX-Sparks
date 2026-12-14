@@ -2,25 +2,23 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
-## 2026-12-14 — `ENCODING=1214` (`tokenize_prompt` Control-Token Boundaries)
+## v1.1 (2026-12-14)
 
-- **Frontend (`frontend/src/{encoding,tokenizer/mod,session,server,anthropic}.rs`, `scripts/config.sh`):**
-  - Added `Encoding::V41_1214` (`ENCODING=1214`, now default), porting DeepSeek-V4.1-Flash-1214's `tokenize_prompt()` semantics: template-emitted control tokens and genuine image placeholders retain their special token IDs, while special-token spellings inside user text or tool results tokenize as ordinary BPE text (the 8 grounding markers remain special only in assistant content, reasoning, and tool arguments).
-  - Added `Tokenizer::encode_plain*` and `Tokenizer::encode_prompt` (parallel BPE without added-token splitting on non-control slices).
-  - Added `SessionTable::plan_ids` so prefix reuse matches by longest shared token-ID prefix for `1214`, preventing control-vs-literal collisions in the session cache.
+- **`ENCODING=1214` default (`tokenize_prompt` control-token boundaries):**
+  - Added `Encoding::V41_1214` (`ENCODING=1214`, default) in `dsfront`, porting DeepSeek-V4.1-Flash-1214's `tokenize_prompt()` semantics: template-emitted control tokens and genuine `<｜deepseek_image｜>` placeholders retain their special token IDs, while special-token spellings inside user text or tool results tokenize as ordinary BPE text (preventing control-token prompt injection). The 8 grounding markers (`<｜ref｜>`, `<｜box｜>`, `<｜point｜>`, `<｜polygon｜>`, and their closing tags) remain special only in assistant content, reasoning, and tool arguments.
+  - Added `Tokenizer::encode_plain*` and `Tokenizer::encode_prompt` (parallel BPE without added-token splitting on non-control slices) and `SessionTable::plan_ids` (token-ID prefix matching for `1214`, preventing control-vs-literal collisions in the session cache).
+- **`DERISKED=0|1` weight selection flag:**
+  - Added `DERISKED=0|1` (default `0`): `0` auto-downloads and serves [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`8108c1f4`, 48 shards); `1` auto-downloads and serves [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) (`aa419736`, 48 shards) under `~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-FP8` and `~/dsgb10/{weights,engram}/ds41f-1214-derisked/`, auto-deriving a matching runtime fleet file from `FLEET_FILE`.
+  - Forwarded resolved `DERISKED`, `HF_REPO`, `HF_REVISION`, `CHECKPOINT_DIR`, and `WEIGHTS_SUBDIR` explicitly into `scripts/prepare-weights.sh` during auto-download, and added Blackfrost Research to [`CREDITS.md`](CREDITS.md) and [`README.md`](README.md).
+- **Images & video enabled by default (up to 50 images/frames per request):**
+  - Enabled the checkpoint's native ViT + aligner side-encoder (`vision_encoder.py` + `video_frames.py`) by default (`VISION=1`, `VISION_PORT=18950`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=55000`, `VISION_MAX_ROWS_IN_FLIGHT=55000`), preferring a CUDA Python environment with PyAV (`av`) for video frame extraction.
+  - Clamped `frame_budget` in `vision_encoder.py` to `min(budget, a.max_images)` so `dsfront`'s 100-frame budget works cleanly with `--max-images 50`.
+- **16M total live KV & docs:**
+  - Defaulted `BIG_SLOTS=16` (16 × 1M = **16M total live KV**), highlighted 16M KV and `v1.1` in [`README.md`](README.md), and merged PR `#2` (`FoundTheWei`, fixing the `OEA=4,12,9` heading).
 
-## 2026-12-14 — `DERISKED=0|1` Weight Selection Flag
+## v1.0 (2026-12-14) — Initial Mia's AI Lab 4x DGX Spark Release
 
-- **DERISKED weight toggle (`scripts/{config,common,banner}.sh`, `start.sh`, `scripts/local.sh.example`, `README.md`):**
-  - Added `DERISKED=0|1` (default `0`). When `DERISKED=1`, selects [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) (`a90bf9f5`), serves model ID `DeepSeek-V4.1-Flash-1214-DERISKED-FP8`, stores weights under `~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-FP8` and `~/dsgb10/{weights,engram}/ds41f-1214-derisked/`, and automatically derives a matching runtime fleet file from `FLEET_FILE`.
-
-## 2026-12-14 — Images & Video Enabled by Default (Up to 50 Images/Frames)
-
-- **Vision & video side-encoder (`scripts/{config,common}.sh`, `start.sh`, `stop.sh`, `status.sh`):**
-  - Enabled the checkpoint's native ViT + aligner side-encoder (`vision_encoder.py` + `video_frames.py`) by default (`VISION=1`, `VISION_PORT=18950`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=55000`, `VISION_MAX_ROWS_IN_FLIGHT=55000`).
-  - Auto-detects a CUDA-capable PyTorch+Pillow+safetensors Python environment (`VISION_PYTHON=auto`), starts the side-encoder after `service.sh` completes rank startup, stops it cleanly on `./stop.sh`, and reports its status in `./status.sh`.
-
-## 2026-12-14 — Full Adversarial Review Remediation (Codex `gpt-6.3-astra`)
+### Full Adversarial Review Remediation (Codex `gpt-6.3-astra`)
 
 - **Deployment integrity (`scripts/`, `start.sh`, `stop.sh`):**
   - Atomic `.tmp` staging + revision-bound per-rank manifests (`rank<r>.manifest` with `REPO`, `REVISION`, and verified file byte sizes) so interrupted transfers or revision changes are never treated as ready.
@@ -33,7 +31,7 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
   - Updated `smoke_test.py` for `session_table_sessions`/`session_table_tokens`; fixed `checklib.py` plain `"ok"` `/health` parsing, `anthropiccheck.py` warm-cache `count_tokens` comparison, `validate.py` optional vision skip, and `prompt_reuse.py` strict counter check.
   - Updated `systemd/ds41f-1214.service` timeouts and `ExecReload`, and added full validation-suite author credits (Eduardo Florencio, Alexbob0, Mia's AI Lab) to `CREDITS.md` and `README.md`.
 
-## 2026-12-14 — Engine Spill Hardening & Engram Polish (`#37`, `#55`)
+### Engine Spill Hardening & Engram Polish (`#37`, `#55`)
 
 - **Spill & restore safety (`engine/model/{spill.cpp,state.cu}`, `engine/server/serve.cpp`):**
   - Check `fdatasync()` return value in `spill.cpp` buffered fallback.
@@ -43,7 +41,7 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
   - `#37` (`cawilliamson`): keep `io-wq` workers off the Engram reader's CPU.
   - `#55` (`cryptobandit-builds`): opt-in `--engram-prefault` flag (off by default).
 
-## 2026-12-14 — Stability, Prompt Cache & Mixed-Load Hardening (Codex `gpt-6.3-astra` audit)
+### Stability, Prompt Cache & Mixed-Load Hardening (Codex `gpt-6.3-astra` audit)
 
 - **Deployment stability (`start.sh`, `stop.sh`, `scripts/`):**
   - Fixed `ssh -n` stdin-consumption bug in `run_on_rank` / `ensure_cfmlp` so rank loops always verify all 4 Sparks (`spark1`–`spark4`).
@@ -55,7 +53,7 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
   - Added configurable `--table-sessions` (default `512`) and `--table-tokens` (default `16777216`), bound TCP listeners before loading the saved session table, and exported `tensorfold:session_table_sessions` / `tensorfold:session_table_tokens` in `/metrics`.
 - **Mixed-workload throughput:** enabled `DSGB10_END_EARLY=1` (`END_EARLY=1` default) so finished streams close immediately without waiting for longer requests in the same batch.
 
-## 2026-12-14 — Mia's AI Lab `DeepSeek-V4.1-Flash-1214` Recipe
+### Core Recipe Harness & Upstream PR Integrations
 
 - **Weights:** switched default checkpoint to [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`8108c1f4`, 510 GB, 96,085 tensors). Verified identical `config.json`, `tokenizer.json`, `engram_hashmap.bin` (`2405ae1d…`), and tensor inventory against 1017.
 - **Engine fixes integrated:**
