@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><strong>v1.1</strong> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -22,7 +22,7 @@ spark4  rank 3 ┘
 
 What you get with `./start.sh`:
 
-- **Native FP8/FP4 weights:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`8108c1f4`, 510 GB, 96,085 tensors, nothing requantised), auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
+- **Native FP8/FP4 weights (`DERISKED=0|1`):** defaults to [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`DERISKED=0`, `8108c1f4`, 510 GB, 96,085 tensors, nothing requantised) — or set `DERISKED=1` for [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8). Auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
 - **16M total live KV (16 × 1M context window, `1,048,576` tokens/slot):** 16 simultaneous full-1M slots, prefix reuse, and kept sessions across planned restarts.
 - **Images & video (enabled by default, up to 50 images/frames per request):** Native DeepSeek-V4.1-Flash ViT + aligner side-encoder (`127.0.0.1:18950`) supporting OpenAI `image_url` / `video_url` and Anthropic `image` blocks, with PyAV (`av`) video frame extraction.
 - **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
@@ -86,9 +86,9 @@ Place your fleet topology at `~/fleet.conf` (see [`ds41f-4xgx10-switchless/fleet
 ### 3. Start, check, and stop
 
 ```bash
-./start.sh              # 200G RoCE switch (auto-builds & auto-downloads/converts 1214 if missing)
+./start.sh              # 200G RoCE switch (DERISKED=0 default; auto-builds & auto-downloads/converts 1214 if missing)
 ./start.sh restart      # restart with updated settings (keeps sessions)
-DERISKED=1 ./start.sh   # serve Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
+DERISKED=1 ./start.sh   # auto-downloads/converts & serves Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
 ./status.sh             # supervisor status, /health, and live /metrics
 ./stop.sh               # graceful stop, archive logs, verify all 4 Sparks clean
 ./stop.sh --forget      # stop and clear kept sessions on every rank

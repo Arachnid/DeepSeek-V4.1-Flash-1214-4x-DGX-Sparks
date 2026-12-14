@@ -252,8 +252,13 @@ ensure_weights() {
   if pgrep -x dsgb10_rank >/dev/null 2>&1; then
     fail E_BUSY "Refusing to run GPU weight conversion while dsgb10_rank is live. Run ./stop.sh first."
   fi
-  log "Weights or rank files missing on one or more Sparks — running automatic download, conversion, and distribution..."
-  "$ROOT_DIR/scripts/prepare-weights.sh"
+  log "Weights or rank files missing on one or more Sparks — running automatic download, conversion, and distribution for $HF_REPO @ $HF_REVISION..."
+  DERISKED="$DERISKED" \
+    HF_REPO="$HF_REPO" \
+    HF_REVISION="$HF_REVISION" \
+    CHECKPOINT_DIR="$CHECKPOINT_DIR" \
+    WEIGHTS_SUBDIR="$WEIGHTS_SUBDIR" \
+    "$ROOT_DIR/scripts/prepare-weights.sh"
 }
 
 detect_vision_python() {
