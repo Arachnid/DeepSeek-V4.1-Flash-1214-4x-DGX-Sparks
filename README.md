@@ -11,7 +11,7 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`).
+Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision with **16M total live KV** (16 × 1M context slots) on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`).
 
 ```
 spark1  rank 0: OpenAI (/v1/chat/completions), Anthropic (/v1/messages), /metrics, supervisor
@@ -23,7 +23,7 @@ spark4  rank 3 ┘
 What you get with `./start.sh`:
 
 - **Native FP8/FP4 weights:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`8108c1f4`, 510 GB, 96,085 tensors, nothing requantised), auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
-- **1M context window (`1,048,576` tokens):** 16 live 1M-context slots (16M total live KV), prefix reuse, and kept sessions across planned restarts.
+- **16M total live KV (16 × 1M context window, `1,048,576` tokens/slot):** 16 simultaneous full-1M slots, prefix reuse, and kept sessions across planned restarts.
 - **Images & video (enabled by default, up to 50 images/frames per request):** Native DeepSeek-V4.1-Flash ViT + aligner side-encoder (`127.0.0.1:18950`) supporting OpenAI `image_url` / `video_url` and Anthropic `image` blocks, with PyAV (`av`) video frame extraction.
 - **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
 - **Ready for Claude Code, OpenAI clients, and sparkDash on port `8888` (keyless LAN default):**
