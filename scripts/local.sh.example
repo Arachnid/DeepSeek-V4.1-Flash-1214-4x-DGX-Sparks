@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Copy to scripts/local.sh (gitignored). Exported environment variables take precedence over it.
+# Full list of settings and defaults: scripts/config.sh
+
+# --- Four DGX Sparks (rank 0 is this Spark) ---------------------------------------------------------------------------
+# Key-based SSH without a password prompt. On a switch any order works; on a switchless ring
+# list WORKER, WORKER2, WORKER3 in physical ring order (rank 0 -> rank 1 -> rank 2 -> rank 3 -> rank 0).
+WORKER=spark2
+WORKER2=spark3
+WORKER3=spark4
+
+# --- Endpoint ---------------------------------------------------------------------------------------------------------
+PORT=8888
+API_KEY_FILE=none                   # or ~/api-key (chmod 600) to require Bearer / x-api-key auth
+LISTEN_ADDRS=auto                   # auto binds loopback + LAN + ConnectX-7 + Tailscale IPv4 addresses
+
+# --- Checkpoint & fleet -----------------------------------------------------------------------------------------------
+CHECKPOINT_DIR="$HOME/models/hf/DeepSeek-V4.1-Flash-1214"
+# FLEET_FILE="$HOME/fleet.conf"     # generated automatically if absent; set explicitly for custom ring IPs
+
+# --- Serving options --------------------------------------------------------------------------------------------------
+MAX_CTX=1048576
+SLOTS=16
+BIG_SLOTS=16
+# OEA=4,12,9                        # uncomment for opt-in lossy multi-user MoE (+15-16% c16 tok/s)
+# THINKING=1                        # uncomment to enable thinking by default when requests omit it

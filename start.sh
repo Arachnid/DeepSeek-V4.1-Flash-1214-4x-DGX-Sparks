@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Serve DeepSeek-V4.1-Flash-1214 on four DGX Sparks (GB10) joined by a 200G ConnectX-7 RoCE switch
+# at TP=4: rank 0 (OpenAI + Anthropic + /metrics API) on this Spark, ranks 1-3 on WORKER, WORKER2,
+# and WORKER3 (scripts/local.sh).
+#
+# Enables direct one-hop RoCE collectives (DSGB10_RING_DIRECT=2, DSGB10_RING_RSBAL=1).
+# For four Sparks cabled as a ring without a switch, use ./start-switchless.sh.
+#
+# Usage:
+#   ./start.sh              Start the service (or print plan with DRY_RUN=1 ./start.sh)
+#   ./start.sh restart      Stop and restart with current environment / scripts/local.sh
+#   ./stop.sh               Stop all ranks and archive logs
+#   ./status.sh             Show service status, /health, and /metrics summary
+set -euo pipefail
+case "${1:-}" in
+  help|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+esac
+
+# shellcheck source=scripts/common.sh
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/scripts/common.sh"
+# shellcheck source=scripts/banner.sh
+source "$ROOT_DIR/scripts/banner.sh"
+export FABRIC_MODE="${FABRIC_MODE:-switch}"
+load_config
+
+ACTION="${1:-start}"
+[[ "$ACTION" == start || "$ACTION" == restart ]] \
+  || fail E_USAGE "Unknown argument '$ACTION'. Usage: $0 [start|restart]"
+
+banner
+echo ""
+
+check_fleet_consistency
+
+build_service_env
+
+if [[ "$DRY_RUN" == 1 ]]; then
+  log "DRY_RUN=1 — no changes made."
+  if weights_ready; then
+    printf '  WEIGHTS           = ready on all 4 ranks (%s)\n' "$WEIGHTS_SUBDIR"
+  else
+    printf '  WEIGHTS           = missing (AUTO_DOWNLOAD=%s -> would run scripts/prepare-weights.sh for %s)\n' "$AUTO_DOWNLOAD" "$HF_REPO"
+  fi
+  printf '  FABRIC_MODE       = %s\n' "$FABRIC_MODE"
+  printf '  FLEET             = %s\n' "$FLEET"
+  printf '  WORKERS           = %s, %s, %s\n' "$WORKER" "$WORKER2" "$WORKER3"
+  printf '  DSGB10_ADDR       = %s\n' "$DSGB10_ADDR"
+  printf '  DSGB10_PORT       = %s\n' "$DSGB10_PORT"
+  printf '  DSGB10_KEY_FILE   = %s\n' "$DSGB10_KEY_FILE"
+  printf '  DSGB10_FRONT_ARGS = %s\n' "$DSGB10_FRONT_ARGS"
+  printf '  DSGB10_ENGINE_ARGS= %s\n' "$DSGB10_ENGINE_ARGS"
+  exit 0
+fi
+
+acquire_lifecycle_lock
+
+log "Starting DeepSeek-V4.1-Flash-1214 (fabric=$FABRIC_MODE, port=$PORT, auth=$API_KEY_FILE)..."
+ensure_built
+ensure_weights
+check_cluster_preflight
+ensure_cfmlp
+
+# Close lifecycle lock FD 9 before spawning the detached supervisor.
+"$SERVICE_SH" "$ACTION" 9>&-
+start_vision_encoder
+"$SERVICE_SH" status 9>&-
+
+if [[ "$SKIP_SMOKE" != 1 ]]; then
+  run_smoke_test
+fi
+
+LAN_IP=$(primary_lan_addr)
+log "Ready:"
+log "  OpenAI    : http://${LAN_IP}:${PORT}/v1/chat/completions"
+log "  Anthropic : http://${LAN_IP}:${PORT}/v1/messages"
+log "  Metrics   : http://${LAN_IP}:${PORT}/metrics"

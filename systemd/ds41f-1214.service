@@ -1,0 +1,27 @@
+# Optional systemd user service for DeepSeek-V4.1-Flash-1214 on 4x DGX Sparks.
+# Copy to ~/.config/systemd/user/ds41f-1214.service, replace WorkingDirectory with your checkout path,
+# enable lingering if you want boot-time startup without an interactive login:
+#   sudo loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ds41f-1214.service
+# Note: service.sh manages its own detached supervisor; use `./status.sh` to verify live rank health.
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 on 4x DGX Sparks (TP=4)
+After=network-online.target
+StartLimitIntervalSec=30min
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Replace this with the absolute checkout path (quote paths containing spaces).
+WorkingDirectory=/absolute/path/to/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks
+Environment=AUTO_DOWNLOAD=0
+ExecStart=/usr/bin/bash ./start.sh
+ExecReload=/usr/bin/bash ./start.sh restart
+ExecStop=/usr/bin/bash ./stop.sh
+TimeoutStartSec=960s
+TimeoutStopSec=180s
+
+[Install]
+WantedBy=default.target

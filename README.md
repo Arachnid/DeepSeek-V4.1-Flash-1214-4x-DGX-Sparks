@@ -1,0 +1,181 @@
+<h1 align="center">DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks</h1>
+
+<p align="center">
+  <img src=".github/banner.webp" alt="DeepSeek-V4.1-Flash-1214 on 4x DGX Sparks" width="100%" />
+</p>
+
+<p align="center">
+  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <br><br>
+  <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
+  <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
+</p>
+
+Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`).
+
+```
+spark1  rank 0: OpenAI (/v1/chat/completions), Anthropic (/v1/messages), /metrics, supervisor
+spark2  rank 1 ┐
+spark3  rank 2 ├ TP=4 workers over 200G ConnectX-7 RoCE (switch or switchless ring)
+spark4  rank 3 ┘
+```
+
+What you get with `./start.sh`:
+
+- **Native FP8/FP4 weights:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`8108c1f4`, 510 GB, 96,085 tensors, nothing requantised), auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
+- **1M context window (`1,048,576` tokens):** 16 live 1M-context slots (16M total live KV), prefix reuse, and kept sessions across planned restarts.
+- **Images & video (enabled by default, up to 50 images/frames per request):** Native DeepSeek-V4.1-Flash ViT + aligner side-encoder (`127.0.0.1:18950`) supporting OpenAI `image_url` / `video_url` and Anthropic `image` blocks, with PyAV (`av`) video frame extraction.
+- **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
+- **Ready for Claude Code, OpenAI clients, and sparkDash on port `8888` (keyless LAN default):**
+  - OpenAI: `POST /v1/chat/completions`, `GET /v1/models` (`DeepSeek-V4.1-Flash-1214`)
+  - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
+  - Monitoring: `GET /health`, `GET /metrics`
+
+## Performance
+
+Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=1`, `OEA=off`).
+
+### Decode (Prose, `temperature=1.0`, thinking on)
+
+| Concurrency | Aggregate | Per stream | TTFT |
+|---:|---:|---:|---:|
+| **×1** | **92.1 tok/s** | 92.1 tok/s | 60 ms |
+| **×2** | **124.7 tok/s** | 63.1 tok/s | 83 ms |
+| **×4** | **166.7 tok/s** | 43.5 tok/s | 397 ms |
+| **×8** | **216.8 tok/s** | 28.8 tok/s | 645 ms |
+| **×16** | **299.1 tok/s** | 20.4 tok/s | 1.18 s |
+
+### Prefill
+
+| Context | Prefill | TTFT | Tokens |
+|---:|---:|---:|---:|
+| **4K** | **11,636.3 tok/s** | 477 ms | 4,119 |
+| **8K** | **10,811.8 tok/s** | 882 ms | 8,213 |
+| **32K** | **10,832.1 tok/s** | 3.15 s | 32,784 |
+| **64K** | **10,783.9 tok/s** | 6.20 s | 65,550 |
+| **128K** | **10,692.2 tok/s** | 12.38 s | 131,090 |
+| **256K** | **10,561.1 tok/s** | 24.95 s | 262,161 |
+
+### Quality & optional `DSGB10_OEA=4,12,9` (16 concurrent streams, `temperature=0`)
+
+`OEA=off` is the default for strictly lossless multi-user serving. Setting `OEA=4,12,9` in `scripts/local.sh` adds ~15–16% multi-user throughput (never activates for a single user) with no measured accuracy drop across 298 paired tasks:
+
+| Benchmark (16 concurrent streams) | `OEA=off` (default, lossless) | `OEA=4,12,9` (opt-in) | Delta |
+|---|---:|---:|---:|
+| **MATH-500 Level 5** (134 tasks, `thinking=True`, 8K max) | 130/134 (**97.01%**) · 225.2 tok/s | 131/134 (**97.76%**) · 258.9 tok/s | +1 task (*p* = 1.0) · **+15.0%** tok/s |
+| **HumanEval** (164 tasks, `thinking=False`, 512 max) | 160/164 (**97.56%**) · 271.1 tok/s | 159/164 (**96.95%**) · 294.7 tok/s | -1 task (*p* = 1.0) · **+8.7%** tok/s |
+| **`bench.py distinct 16`** (3-run median, 512 tokens) | 352.0 tok/s | 408.4 tok/s | **+16.0%** tok/s |
+
+## Quick start
+
+### 1. Prerequisites
+
+- Four DGX Spark / GB10 boxes (`spark1`–`spark4`), passwordless SSH from rank 0 to ranks 1–3, Ubuntu 24.04 with CUDA 13.0, `libibverbs-dev`, CMake 3.28+, Rust (`cargo`), Python 3, `rsync`, `curl`, `flock`, `hf` (or `huggingface-cli`), and `kho=off` in `/proc/cmdline` on every box.
+- Uniform GPU clock ceiling on all four Sparks (`sudo nvidia-smi -lgc 0,2200` on each): all ranks synchronize twice per layer, so the slowest GPU sets the pace.
+- Free NVMe: ~650 GB on rank 0 (510 GB checkpoint + rank 0 files), ~200 GB each on ranks 1–3.
+
+### 2. Configure your four Sparks
+
+```bash
+cp scripts/local.sh.example scripts/local.sh
+# Set WORKER, WORKER2, WORKER3, PORT, FLEET_FILE if needed
+```
+
+Place your fleet topology at `~/fleet.conf` (see [`ds41f-4xgx10-switchless/fleet/homelab.conf`](ds41f-4xgx10-switchless/fleet/homelab.conf); on a 200G RoCE switch, `NEXT_DEV0`/`PREV_DEV0` share `rocep1s0f1` and `NEXT_DEV1`/`PREV_DEV1` share `roceP2p1s0f1`).
+
+### 3. Start, check, and stop
+
+```bash
+./start.sh              # 200G RoCE switch (auto-builds & auto-downloads/converts 1214 if missing)
+./start.sh restart      # restart with updated settings (keeps sessions)
+./status.sh             # supervisor status, /health, and live /metrics
+./stop.sh               # graceful stop, archive logs, verify all 4 Sparks clean
+./stop.sh --forget      # stop and clear kept sessions on every rank
+```
+
+Preview resolved settings without changing anything:
+
+```bash
+DRY_RUN=1 ./start.sh
+```
+
+### Four Sparks cabled as a ring (no switch)
+
+For four Sparks cabled directly in a ConnectX-7 ring (`rank 0 -> rank 1 -> rank 2 -> rank 3 -> rank 0`, one subnet per cable):
+
+```bash
+./start-switchless.sh
+```
+
+`./start-switchless.sh` runs `./start.sh` with `FABRIC_MODE=ring`, keeping `DSGB10_RING_DIRECT` and `DSGB10_RING_RSBAL` off so neighbours relay to the opposite rank.
+
+## Using with Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://<spark1-lan-ip>:8888
+export ANTHROPIC_API_KEY=none
+export ANTHROPIC_MODEL=DeepSeek-V4.1-Flash-1214
+claude
+```
+
+## Validation and optional systemd unit
+
+End-to-end HTTP validation scripts (adapted from Mia's AI Lab's 2x-Spark suite) live in [`tools/validate/`](tools/validate/):
+
+```bash
+python3 tools/validate/validate.py http://127.0.0.1:8888 --model DeepSeek-V4.1-Flash-1214
+python3 tools/validate/anthropiccheck.py
+python3 tools/validate/toolcheck.py
+python3 tools/validate/prompt_reuse.py
+python3 tools/validate/needle.py
+```
+
+For optional boot persistence, copy [`systemd/ds41f-1214.service`](systemd/ds41f-1214.service) to `~/.config/systemd/user/`, set `WorkingDirectory`, and enable it with `systemctl --user enable --now ds41f-1214.service`.
+
+## Configuration
+
+Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported environment variables override `scripts/local.sh`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WORKER`, `WORKER2`, `WORKER3` | `spark2`, `spark3`, `spark4` | SSH targets for ranks 1–3 |
+| `FLEET_FILE` | `~/fleet.conf` | Fleet topology and per-rank paths |
+| `FABRIC_MODE` | `switch` | `switch` (`./start.sh`) or `ring` (`./start-switchless.sh`) |
+| `PORT` | `8888` | HTTP listen port (`DSGB10_PROD=1` set automatically for `8888`) |
+| `API_KEY_FILE` | `none` | `none` for keyless LAN serving, or path to a `chmod 600` key file |
+| `LISTEN_ADDRS` | `auto` | `auto` binds loopback + all non-Docker local IPv4 addresses |
+| `MODEL_NAME` | `DeepSeek-V4.1-Flash-1214` | Served model ID returned by `/v1/models` |
+| `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local Hugging Face checkpoint directory |
+| `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
+| `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
+| `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |
+| `VISION_MAX_IMAGES` | `50` | Max images or extracted video frames per request |
+| `VISION_MAX_ROWS`, `VISION_MAX_ROWS_IN_FLIGHT` | `55000`, `55000` | Max vision token rows per request and in-flight on rank 0 |
+| `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
+| `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
+| `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
+| `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
+
+## Credits
+
+See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and licence notices.
+
+- **Native GB10 engine, kernels, RoCE ring, drafter, and Rust frontend:** authored by Andy Shu ([`@blaesus`](https://github.com/blaesus)) in [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10) (MIT).
+- **Multi-user serving, 1M context, wide-step batching, stack4, stack5, and copy drafts:** authored by Pico (Patrick Moorhead, [`@Picom-code`](https://github.com/Picom-code)) in [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (MIT).
+- **Model weights, reference code, DSpark drafter, and chat encoding:** authored by DeepSeek ([`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT).
+- **Hardware platform and SPEED-Bench / AIPerf tooling:** NVIDIA (DGX Spark / GB10).
+- **Integrated upstream pull requests:**
+  - [`@ajclark`](https://github.com/ajclark) — PR [`#40`](https://github.com/Picom-code/pico-dgx-ds4/pull/40) (`+inf` Gumbel noise fix in `sample.cu` and `dspark.cu`).
+  - [`@grisetio`](https://github.com/grisetio) — PR [`#19`](https://github.com/Picom-code/pico-dgx-ds4/pull/19) (`DSGB10_NORM_EXACT` in 9–16-row batch graphs when `DSGB10_EXACT_SOLO` is set).
+  - [`@SvangenStudios`](https://github.com/SvangenStudios) — PR [`#10`](https://github.com/Picom-code/pico-dgx-ds4/pull/10) (RoCE v2 GID lookup by IPv4 address).
+  - [`@meanaverage`](https://github.com/meanaverage) and [`@piresbruno`](https://github.com/piresbruno) — PRs [`#39`](https://github.com/Picom-code/pico-dgx-ds4/pull/39) and [`#49`](https://github.com/Picom-code/pico-dgx-ds4/pull/49) (`/metrics` Prometheus and sparkDash counters and timings).
+  - [`@mfellner`](https://github.com/mfellner) — PR [`#47`](https://github.com/Picom-code/pico-dgx-ds4/pull/47) (Anthropic Messages API `/v1/messages` and `/v1/messages/count_tokens`).
+  - [`@cawilliamson`](https://github.com/cawilliamson) — PR [`#37`](https://github.com/Picom-code/pico-dgx-ds4/pull/37) (Engram `io-wq` workers off the reader's CPU).
+  - [`@cryptobandit-builds`](https://github.com/cryptobandit-builds) — PR [`#55`](https://github.com/Picom-code/pico-dgx-ds4/pull/55) (opt-in `--engram-prefault` startup row-cache commit).
+  - [`@MiaAI-Lab`](https://github.com/MiaAI-Lab) — PRs [`#4`](https://github.com/Picom-code/pico-dgx-ds4/pull/4), [`#5`](https://github.com/Picom-code/pico-dgx-ds4/pull/5), and [`#6`](https://github.com/Picom-code/pico-dgx-ds4/pull/6) (thinking options, 100-image requests, video input), plus the `DeepSeek-V4.1-Flash-1214` recipe harness (`start.sh`, `start-switchless.sh`, `stop.sh`, `status.sh`, `scripts/`).
+- **Validation suite (`tools/validate/`, Apache-2.0):** Eduardo Florencio (`anthropiccheck.py`), Alexbob0 (`end_of_turn.py`), and Mia's AI Lab (`validate.py`, `toolcheck.py`, `prompt_reuse.py`, `prefix_fanout.py`, `needle.py`, `client.py`, `checklib.py`).
+- **Published methods implemented in `pico-dgx-ds4` stack4:** DeepSeek's DSpark (arXiv 2607.05147), Carryover Drafting (arXiv 2609.14717), certhead by Nick Harris ([`nickharris808/certhead`](https://github.com/nickharris808/certhead)), CSV-Decode (arXiv 2511.21702), FR-Spec (arXiv 2502.14856), and TVP (arXiv 2611.00588).
+
+## Licence
+
+MIT — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

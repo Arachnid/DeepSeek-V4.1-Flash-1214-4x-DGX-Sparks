@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Default configuration for DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (TP=4).
+# Copy scripts/local.sh.example to scripts/local.sh to override locally (gitignored).
+# Exported environment variables always take precedence over scripts/local.sh.
+
+# --- Nodes (rank 0 is this Spark) -------------------------------------------------------------------------------------
+: "${WORKER:=spark2}"
+: "${WORKER2:=spark3}"
+: "${WORKER3:=spark4}"
+
+# --- Fabric: switch (default, ./start.sh) or ring (./start-switchless.sh) ---------------------------------------------
+: "${FABRIC_MODE:=switch}"          # switch | ring
+: "${NEXT_DEV0:=rocep1s0f1}"        # switch: both rails on f1; ring: f0 -> next, f1 <- prev
+: "${NEXT_DEV1:=roceP2p1s0f1}"
+: "${PREV_DEV0:=rocep1s0f1}"
+: "${PREV_DEV1:=roceP2p1s0f1}"
+: "${GID_INDEX:=3}"
+
+# --- Checkpoint and rank weight files ---------------------------------------------------------------------------------
+: "${HF_REPO:=deepseek-ai/DeepSeek-V4.1-Flash-1214}"
+: "${HF_REVISION:=8108c1f477ea07125394e8be834696f6f9b13cfe}"
+: "${MODEL_NAME:=DeepSeek-V4.1-Flash-1214}"
+: "${CHECKPOINT_DIR:=$HOME/models/hf/DeepSeek-V4.1-Flash-1214}"
+: "${WEIGHTS_SUBDIR:=ds41f-1214}"   # stored at ~/dsgb10/{weights,engram}/$WEIGHTS_SUBDIR on every rank
+: "${FLEET_FILE:=$HOME/fleet.conf}"
+
+# --- Endpoint ---------------------------------------------------------------------------------------------------------
+: "${PORT:=8888}"
+: "${API_KEY_FILE:=none}"           # none = unauthenticated LAN serving; or path to a mode-600 key file
+: "${LISTEN_ADDRS:=auto}"           # auto = loopback + all local non-docker IPv4 addresses, or space-separated list
+: "${MAX_CTX:=1048576}"
+: "${SLOTS:=16}"
+: "${BIG_SLOTS:=16}"
+: "${ENCODING:=1017}"
+: "${PREDICTION:=1}"                # 1 = accept OpenAI `prediction` copy-draft field
+: "${THINKING:=0}"                  # 0 = off unless requested; 1 = on by default
+: "${TABLE_SESSIONS:=512}"          # frontend prefix-reuse table session cap (--table-sessions)
+: "${TABLE_TOKENS:=16777216}"       # frontend prefix-reuse table aggregate token cap (--table-tokens)
+
+# --- Vision & video side-encoder (rank 0, ~1 GB GPU) ------------------------------------------------------------------
+: "${VISION:=1}"                    # 1 = enable image & video input via tools/vision/vision_encoder.py
+: "${VISION_PORT:=18950}"           # localhost-only TCP port for the vision side-encoder
+: "${VISION_MAX_IMAGES:=50}"        # max images/frames per request (up to 100)
+: "${VISION_MAX_ROWS:=55000}"       # max image tokens per request (~50 full-res images)
+: "${VISION_MAX_ROWS_IN_FLIGHT:=55000}"
+: "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
+
+# --- Engine optimization stack (DeepSeek-V4.1-Flash on GB10) ---------------------------------------------------------
+: "${OEA:=off}"                       # off = strictly lossless multi-user MoE; set 4,12,9 for +15-16% c16 tok/s
+: "${END_EARLY:=1}"                 # 1 = send DONE on the step a request finishes (DSGB10_END_EARLY=1, lossless)
+: "${COPY_DRAFTS:=1}"
+: "${GSAMPLE:=1}"
+: "${GCOUPLE:=0.8}"
+: "${CF_MLP_FILE:=~/cfmlp_cml.bin}"
+: "${ENGINE_EXTRA_ARGS:=}"
+: "${FRONT_EXTRA_ARGS:=}"
+
+# --- Operations -------------------------------------------------------------------------------------------------------
+: "${DRY_RUN:=0}"
+: "${REBUILD:=0}"                   # 1 = force rebuild of engine and frontend binaries
+: "${AUTO_DOWNLOAD:=1}"             # 1 = auto-download, convert, and distribute 1214 weights if missing
+: "${FORCE_PREPARE:=0}"             # 1 = force re-conversion even if rank files already exist
+: "${SKIP_SMOKE:=0}"
+: "${LOG_KEEP:=10}"
+: "${LOG_ARCHIVE_DIR:=$HOME/dsgb10/archives}"
