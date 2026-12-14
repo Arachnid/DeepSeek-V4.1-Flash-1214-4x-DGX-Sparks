@@ -10,6 +10,7 @@ This repository builds on upstream open-source work and community pull requests.
 ## Model, hardware, and upstream methods
 
 - **DeepSeek — [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT):** authored the DeepSeek-V4.1-Flash-1214 model weights, architecture, DSpark drafter, reference inference code, and chat encoding (`encoding.py`).
+- **Blackfrost Research — [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8):** authored the optional `DERISKED=1` FP8 weights (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8`).
 - **NVIDIA:** DGX Spark / GB10 hardware platform, CUDA 13.0 toolchain, and SPEED-Bench / AIPerf benchmarking tools.
 - **Stack4 algorithms referenced in `pico-dgx-ds4`:** DeepSeek's DSpark (arXiv 2607.05147), Carryover Drafting (arXiv 2609.14717), certhead by Nick Harris ([`nickharris808/certhead`](https://github.com/nickharris808/certhead)), CSV-Decode (arXiv 2511.21702), FR-Spec (arXiv 2502.14856), and TVP (arXiv 2611.00588).
 

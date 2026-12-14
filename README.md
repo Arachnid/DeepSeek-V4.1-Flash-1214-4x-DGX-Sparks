@@ -165,6 +165,7 @@ See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and li
 - **Native GB10 engine, kernels, RoCE ring, drafter, and Rust frontend:** authored by Andy Shu ([`@blaesus`](https://github.com/blaesus)) in [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10) (MIT).
 - **Multi-user serving, 1M context, wide-step batching, stack4, stack5, and copy drafts:** authored by Pico (Patrick Moorhead, [`@Picom-code`](https://github.com/Picom-code)) in [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (MIT).
 - **Model weights, reference code, DSpark drafter, and chat encoding:** authored by DeepSeek ([`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT).
+- **Optional `DERISKED=1` FP8 weights:** authored by Blackfrost Research ([`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8)).
 - **Hardware platform and SPEED-Bench / AIPerf tooling:** NVIDIA (DGX Spark / GB10).
 - **Integrated upstream pull requests:**
   - [`@ajclark`](https://github.com/ajclark) — PR [`#40`](https://github.com/Picom-code/pico-dgx-ds4/pull/40) (`+inf` Gumbel noise fix in `sample.cu` and `dspark.cu`).
