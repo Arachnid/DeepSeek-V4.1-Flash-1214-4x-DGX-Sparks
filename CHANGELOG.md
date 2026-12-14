@@ -2,6 +2,13 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## 2026-12-14 — `ENCODING=1214` (`tokenize_prompt` Control-Token Boundaries)
+
+- **Frontend (`frontend/src/{encoding,tokenizer/mod,session,server,anthropic}.rs`, `scripts/config.sh`):**
+  - Added `Encoding::V41_1214` (`ENCODING=1214`, now default), porting DeepSeek-V4.1-Flash-1214's `tokenize_prompt()` semantics: template-emitted control tokens and genuine image placeholders retain their special token IDs, while special-token spellings inside user text or tool results tokenize as ordinary BPE text (the 8 grounding markers remain special only in assistant content, reasoning, and tool arguments).
+  - Added `Tokenizer::encode_plain*` and `Tokenizer::encode_prompt` (parallel BPE without added-token splitting on non-control slices).
+  - Added `SessionTable::plan_ids` so prefix reuse matches by longest shared token-ID prefix for `1214`, preventing control-vs-literal collisions in the session cache.
+
 ## 2026-12-14 — `DERISKED=0|1` Weight Selection Flag
 
 - **DERISKED weight toggle (`scripts/{config,common,banner}.sh`, `start.sh`, `scripts/local.sh.example`, `README.md`):**

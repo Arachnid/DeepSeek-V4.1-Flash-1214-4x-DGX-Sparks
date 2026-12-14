@@ -673,7 +673,8 @@ pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): Connec
         Err(e) => return fail(ApiError::bad_request(e)),
     };
     let app2 = app.clone();
-    let n = match tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&p.prompt, app2.cfg.tokenize_threads).len()).await {
+    let ep = crate::encoding::EncodedPrompt { text: p.prompt, special_spans: p.special_spans };
+    let n = match tokio::task::spawn_blocking(move || app2.tok.encode_prompt(&ep, app2.cfg.tokenize_threads).len()).await {
         Ok(n) => n,
         Err(e) => return fail(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string())),
     };

@@ -47,7 +47,7 @@ fi
 : "${MAX_CTX:=1048576}"
 : "${SLOTS:=16}"
 : "${BIG_SLOTS:=16}"
-: "${ENCODING:=1017}"
+: "${ENCODING:=1214}"               # 1214 = DeepSeek-V4.1-Flash-1214 tokenize_prompt (prompt-injection safe)
 : "${PREDICTION:=1}"                # 1 = accept OpenAI `prediction` copy-draft field
 : "${THINKING:=0}"                  # 0 = off unless requested; 1 = on by default
 : "${TABLE_SESSIONS:=512}"          # frontend prefix-reuse table session cap (--table-sessions)

@@ -353,6 +353,63 @@ impl SessionTable {
         (plan, released)
     }
 
+    /// Choose the session for already-tokenized prompt IDs (used by `Encoding::V41_1214`, where
+    /// template control tokens and literal text of the same spelling have different token IDs).
+    /// Matches sessions by longest shared token-ID prefix so control vs. plain tokens never collide.
+    pub fn plan_ids(&mut self, ids: Vec<u32>) -> (Plan, Vec<u64>) {
+        self.clock += 1;
+        let mut top: Option<(u64, usize, usize, bool, u64)> = None;
+        for (&id, s) in &self.sessions {
+            let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            if common == 0 {
+                continue;
+            }
+            let shared_bytes = s.ends.get(common - 1).copied().unwrap_or(0);
+            let in_place = !s.busy && shared_bytes + PROMPT_SLACK >= s.prompt_len;
+            let key = (common, in_place, s.last_used, id);
+            if top.map_or(true, |(bid, bcommon, _, bip, blu)| key > (bcommon, bip, blu, bid)) {
+                top = Some((id, common, shared_bytes, in_place, s.last_used));
+            }
+        }
+        let best = top.filter(|&(_, _, shared_bytes, _, _)| shared_bytes >= MIN_SHARED);
+        let mut plan = match best {
+            None => Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 },
+            Some((sid, common, _, in_place, _)) => {
+                if in_place {
+                    Plan { session_id: sid, base_session_id: 0, reused: common, ids, matched: 0, shared: 0, common: 0 }
+                } else {
+                    Plan { session_id: self.new_id(), base_session_id: sid, reused: common, ids, matched: 0, shared: 0, common: 0 }
+                }
+            }
+        };
+        if let Some((sid, common, shared_bytes, _, _)) = top {
+            plan.matched = sid;
+            plan.shared = shared_bytes;
+            plan.common = common;
+        }
+        let clock = self.clock;
+        if plan.base_session_id != 0 {
+            if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+                base.last_used = clock;
+            }
+            *self.fork_pins.entry(plan.base_session_id).or_insert(0) += 1;
+        }
+        let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            text: String::new(),
+            ids: Vec::new(),
+            ends: Vec::new(),
+            prompt_len: 0,
+            busy: false,
+            last_used: clock,
+            t_used: 0,
+        });
+        s.busy = true;
+        s.last_used = clock;
+        s.t_used = unix_now();
+        let released = self.evict(plan.session_id, plan.base_session_id);
+        (plan, released)
+    }
+
     /// Release one fork-parent reservation once the child request has been submitted or abandoned.
     pub fn unpin_fork(&mut self, base_session_id: u64) -> Vec<u64> {
         if base_session_id != 0 {
