@@ -14,7 +14,7 @@ fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
 load_config() {
   local saved_vars=(
     WORKER WORKER2 WORKER3 FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
-    HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
+    DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
     TABLE_SESSIONS TABLE_TOKENS VISION VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_MAX_ROWS_IN_FLIGHT VISION_PYTHON
     OEA END_EARLY COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
@@ -83,9 +83,47 @@ check_fleet_consistency() {
   done
   for r in 0 1 2 3; do
     got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
-    [[ "$got" == *"$WEIGHTS_SUBDIR"* ]] \
-      || warn W_FLEET "$FLEET_FILE RANK${r}_WEIGHTS ($got) does not reference WEIGHTS_SUBDIR=$WEIGHTS_SUBDIR."
+    [[ -n "$got" ]] || fail E_CONFIG "$FLEET_FILE is missing RANK${r}_WEIGHTS."
   done
+}
+
+resolve_fleet_file() {
+  local need_rewrite=0 r got
+  for r in 0 1 2 3; do
+    got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
+    if [[ "$got" != *"/$WEIGHTS_SUBDIR/"* ]]; then
+      need_rewrite=1
+      break
+    fi
+  done
+  if [[ "$need_rewrite" == 0 ]]; then
+    printf '%s\n' "$FLEET_FILE"
+    return
+  fi
+  local out="$HOME/dsgb10/service/fleet.${WEIGHTS_SUBDIR}.conf"
+  if [[ "$DRY_RUN" != 1 ]]; then
+    mkdir -p "$(dirname "$out")"
+    awk -F= -v sub_dir="$WEIGHTS_SUBDIR" '
+      /^RANK[0-3]_WEIGHTS=/ {
+        r = substr($1, 5, 1)
+        printf "RANK%s_WEIGHTS=~/dsgb10/weights/%s/rank%s.dsw\n", r, sub_dir, r
+        next
+      }
+      /^RANK[0-3]_HASHMAP=/ {
+        r = substr($1, 5, 1)
+        printf "RANK%s_HASHMAP=~/dsgb10/engram/%s/engram_hashmap.bin\n", r, sub_dir
+        next
+      }
+      /^RANK[0-3]_ENGRAM=/ {
+        r = substr($1, 5, 1)
+        printf "RANK%s_ENGRAM=~/dsgb10/engram/%s\n", r, sub_dir
+        next
+      }
+      { print }
+    ' "$FLEET_FILE" > "${out}.tmp"
+    mv -f "${out}.tmp" "$out"
+  fi
+  printf '%s\n' "$out"
 }
 
 is_private_ipv4() {
@@ -363,7 +401,9 @@ build_service_env() {
   [[ "$THINKING" != 1 ]] || fargs+=" --thinking"
   [[ -z "$FRONT_EXTRA_ARGS" ]] || fargs+=" $FRONT_EXTRA_ARGS"
 
-  export FLEET="$FLEET_FILE"
+  local resolved_fleet
+  resolved_fleet=$(resolve_fleet_file)
+  export FLEET="$resolved_fleet"
   export DSGB10_ADDR="$addrs"
   export DSGB10_PORT="$PORT"
   [[ "$PORT" != 8888 ]] || export DSGB10_PROD=1

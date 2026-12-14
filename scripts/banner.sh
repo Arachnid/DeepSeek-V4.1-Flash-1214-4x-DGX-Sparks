@@ -63,6 +63,6 @@ banner() {
   fi
   local fab="${FABRIC_MODE:-switch}"
   local oea_lbl="${OEA:-off}"
-  printf '%s%s%s\n' "$AE_WHITE" "DeepSeek-V4.1-Flash-1214 (native FP8/FP4) | GB10 C++/CUDA + dsfront | by Mia's AI Lab" "$AE_RESET"
+  printf '%s%s%s\n' "$AE_WHITE" "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214} (native FP8/FP4) | GB10 C++/CUDA + dsfront | by Mia's AI Lab" "$AE_RESET"
   printf '%s%s%s\n' "$AE_INK" "4x DGX Spark (sm_121a), TP=4 ($fab) | ${MAX_CTX:-1048576} ctx, ${SLOTS:-16} slots | OEA=${oea_lbl} | API :${PORT:-8888}" "$AE_RESET"
 }

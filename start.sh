@@ -41,6 +41,9 @@ if [[ "$DRY_RUN" == 1 ]]; then
   else
     printf '  WEIGHTS           = missing (AUTO_DOWNLOAD=%s -> would run scripts/prepare-weights.sh for %s)\n' "$AUTO_DOWNLOAD" "$HF_REPO"
   fi
+  printf '  DERISKED          = %s (%s)\n' "$DERISKED" "$HF_REPO"
+  printf '  MODEL_NAME        = %s\n' "$MODEL_NAME"
+  printf '  CHECKPOINT_DIR    = %s\n' "$CHECKPOINT_DIR"
   printf '  FABRIC_MODE       = %s\n' "$FABRIC_MODE"
   printf '  FLEET             = %s\n' "$FLEET"
   printf '  WORKERS           = %s, %s, %s\n' "$WORKER" "$WORKER2" "$WORKER3"
@@ -54,7 +57,7 @@ fi
 
 acquire_lifecycle_lock
 
-log "Starting DeepSeek-V4.1-Flash-1214 (fabric=$FABRIC_MODE, port=$PORT, auth=$API_KEY_FILE)..."
+log "Starting $MODEL_NAME (DERISKED=$DERISKED, fabric=$FABRIC_MODE, port=$PORT, auth=$API_KEY_FILE)..."
 ensure_built
 ensure_weights
 check_cluster_preflight

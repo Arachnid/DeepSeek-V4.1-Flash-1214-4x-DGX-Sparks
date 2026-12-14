@@ -17,11 +17,27 @@
 : "${GID_INDEX:=3}"
 
 # --- Checkpoint and rank weight files ---------------------------------------------------------------------------------
-: "${HF_REPO:=deepseek-ai/DeepSeek-V4.1-Flash-1214}"
-: "${HF_REVISION:=8108c1f477ea07125394e8be834696f6f9b13cfe}"
-: "${MODEL_NAME:=DeepSeek-V4.1-Flash-1214}"
-: "${CHECKPOINT_DIR:=$HOME/models/hf/DeepSeek-V4.1-Flash-1214}"
-: "${WEIGHTS_SUBDIR:=ds41f-1214}"   # stored at ~/dsgb10/{weights,engram}/$WEIGHTS_SUBDIR on every rank
+: "${DERISKED:=0}"                  # 0 = deepseek-ai/DeepSeek-V4.1-Flash-1214; 1 = Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
+if [[ "$DERISKED" == 1 ]]; then
+  : "${HF_REPO:=Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
+  : "${HF_REVISION:=a90bf9f56582918d29be7de47ed4b6f2b53ffce2}"
+  : "${MODEL_NAME:=DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
+  : "${CHECKPOINT_DIR:=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
+  : "${WEIGHTS_SUBDIR:=ds41f-1214-derisked}" # stored at ~/dsgb10/{weights,engram}/$WEIGHTS_SUBDIR on every rank
+elif [[ "$DERISKED" == 0 ]]; then
+  : "${HF_REPO:=deepseek-ai/DeepSeek-V4.1-Flash-1214}"
+  : "${HF_REVISION:=8108c1f477ea07125394e8be834696f6f9b13cfe}"
+  : "${MODEL_NAME:=DeepSeek-V4.1-Flash-1214}"
+  : "${CHECKPOINT_DIR:=$HOME/models/hf/DeepSeek-V4.1-Flash-1214}"
+  : "${WEIGHTS_SUBDIR:=ds41f-1214}"   # stored at ~/dsgb10/{weights,engram}/$WEIGHTS_SUBDIR on every rank
+else
+  printf '[E_CONFIG] DERISKED must be 0 or 1 (got: %s)\n' "$DERISKED" >&2
+  exit 1
+fi
+if [[ "$DERISKED" == 1 && "$CHECKPOINT_DIR" == "$HOME/models/hf/DeepSeek-V4.1-Flash-1214" ]]; then
+  printf '[E_CONFIG] DERISKED=1 cannot reuse the regular CHECKPOINT_DIR (%s); remove CHECKPOINT_DIR from scripts/local.sh or set a separate path.\n' "$CHECKPOINT_DIR" >&2
+  exit 1
+fi
 : "${FLEET_FILE:=$HOME/fleet.conf}"
 
 # --- Endpoint ---------------------------------------------------------------------------------------------------------

@@ -88,6 +88,7 @@ Place your fleet topology at `~/fleet.conf` (see [`ds41f-4xgx10-switchless/fleet
 ```bash
 ./start.sh              # 200G RoCE switch (auto-builds & auto-downloads/converts 1214 if missing)
 ./start.sh restart      # restart with updated settings (keeps sessions)
+DERISKED=1 ./start.sh   # serve Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
 ./status.sh             # supervisor status, /health, and live /metrics
 ./stop.sh               # graceful stop, archive logs, verify all 4 Sparks clean
 ./stop.sh --forget      # stop and clear kept sessions on every rank
@@ -144,8 +145,9 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `PORT` | `8888` | HTTP listen port (`DSGB10_PROD=1` set automatically for `8888`) |
 | `API_KEY_FILE` | `none` | `none` for keyless LAN serving, or path to a `chmod 600` key file |
 | `LISTEN_ADDRS` | `auto` | `auto` binds loopback + all non-Docker local IPv4 addresses |
-| `MODEL_NAME` | `DeepSeek-V4.1-Flash-1214` | Served model ID returned by `/v1/models` |
-| `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local Hugging Face checkpoint directory |
+| `DERISKED` | `0` | `0`: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214); `1`: [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) |
+| `MODEL_NAME` | `DeepSeek-V4.1-Flash-1214` | Served model ID (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8` when `DERISKED=1`) |
+| `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
 | `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |

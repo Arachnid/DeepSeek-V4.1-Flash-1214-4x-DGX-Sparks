@@ -15,7 +15,8 @@ API_KEY_FILE=none                   # or ~/api-key (chmod 600) to require Bearer
 LISTEN_ADDRS=auto                   # auto binds loopback + LAN + ConnectX-7 + Tailscale IPv4 addresses
 
 # --- Checkpoint & fleet -----------------------------------------------------------------------------------------------
-CHECKPOINT_DIR="$HOME/models/hf/DeepSeek-V4.1-Flash-1214"
+# DERISKED=1                        # 0 (default) = deepseek-ai/DeepSeek-V4.1-Flash-1214; 1 = Blackfrost-Research DERISKED-FP8
+# CHECKPOINT_DIR="$HOME/models/hf/DeepSeek-V4.1-Flash-1214"  # derived automatically from DERISKED when unset
 # FLEET_FILE="$HOME/fleet.conf"     # generated automatically if absent; set explicitly for custom ring IPs
 
 # --- Serving options --------------------------------------------------------------------------------------------------

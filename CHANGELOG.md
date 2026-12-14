@@ -2,6 +2,11 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## 2026-12-14 — `DERISKED=0|1` Weight Selection Flag
+
+- **DERISKED weight toggle (`scripts/{config,common,banner}.sh`, `start.sh`, `scripts/local.sh.example`, `README.md`):**
+  - Added `DERISKED=0|1` (default `0`). When `DERISKED=1`, selects [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) (`a90bf9f5`), serves model ID `DeepSeek-V4.1-Flash-1214-DERISKED-FP8`, stores weights under `~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-FP8` and `~/dsgb10/{weights,engram}/ds41f-1214-derisked/`, and automatically derives a matching runtime fleet file from `FLEET_FILE`.
+
 ## 2026-12-14 — Images & Video Enabled by Default (Up to 50 Images/Frames)
 
 - **Vision & video side-encoder (`scripts/{config,common}.sh`, `start.sh`, `stop.sh`, `status.sh`):**
