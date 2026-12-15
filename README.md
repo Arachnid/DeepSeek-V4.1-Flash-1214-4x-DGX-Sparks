@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="CHANGELOG.md"><strong>v1.1</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><a href="CHANGELOG.md"><strong>v1.2</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -33,28 +33,29 @@ What you get with `./start.sh`:
 
 ## Performance
 
-Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=1`, `OEA=off`).
+Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_GCOUPLE=0`, `DSGB10_BATCH_EXACT=1`, `OEA=off`).
 
 ### Decode (Prose, `temperature=1.0`, thinking on)
 
 | Concurrency | Aggregate | Per stream | TTFT |
 |---:|---:|---:|---:|
-| **×1** | **92.1 tok/s** | 92.1 tok/s | 60 ms |
-| **×2** | **124.7 tok/s** | 63.1 tok/s | 83 ms |
-| **×4** | **166.7 tok/s** | 43.5 tok/s | 397 ms |
-| **×8** | **216.8 tok/s** | 28.8 tok/s | 645 ms |
-| **×16** | **299.1 tok/s** | 20.4 tok/s | 1.18 s |
+| **×1** | **99.1 tok/s** | 99.1 tok/s | 54 ms |
+| **×2** | **126.0 tok/s** | 64.1 tok/s | 219 ms |
+| **×4** | **176.1 tok/s** | 45.9 tok/s | 380 ms |
+| **×8** | **226.3 tok/s** | 30.1 tok/s | 596 ms |
+| **×16** | **276.9 tok/s** | 18.8 tok/s | 993 ms |
 
 ### Prefill
 
 | Context | Prefill | TTFT | Tokens |
 |---:|---:|---:|---:|
-| **4K** | **11,636.3 tok/s** | 477 ms | 4,119 |
-| **8K** | **10,811.8 tok/s** | 882 ms | 8,213 |
-| **32K** | **10,832.1 tok/s** | 3.15 s | 32,784 |
-| **64K** | **10,783.9 tok/s** | 6.20 s | 65,550 |
-| **128K** | **10,692.2 tok/s** | 12.38 s | 131,090 |
-| **256K** | **10,561.1 tok/s** | 24.95 s | 262,161 |
+| **4K** | **11,464.9 tok/s** | 476 ms | 4,112 |
+| **8K** | **10,717.0 tok/s** | 884 ms | 8,212 |
+| **16K** | **10,983.9 tok/s** | 1.61 s | 16,401 |
+| **32K** | **10,826.8 tok/s** | 3.15 s | 32,787 |
+| **64K** | **10,827.1 tok/s** | 6.17 s | 65,556 |
+| **128K** | **10,737.9 tok/s** | 12.33 s | 131,095 |
+| **256K** | **10,588.9 tok/s** | 24.88 s | 262,165 |
 
 ### Quality & optional `OEA=4,12,9` (16 concurrent streams, `temperature=0`)
 
