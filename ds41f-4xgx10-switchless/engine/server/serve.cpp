@@ -48,6 +48,7 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "server/weave.h"
 
 #include <poll.h>
 #include <signal.h>
@@ -64,6 +65,8 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -500,6 +503,30 @@ struct Flight {
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
   uint32_t why_done = 0;
+  int turn = 0;  // tokens of its turn decoded so far, when the interleave cut the turn into several runs
+};
+
+// A prompt read in progress (docs/batching.md, the prefill interleave): a flight's first run, or the resume
+// of one whose session lost its slot, from its plan to its first token (Server::begin, chunk, end). Between
+// its chunks its session is in flight and live in its slot with the history read so far, which is the state
+// a cancelled read leaves: other requests' commands run in their own slots meanwhile, and a fork of it
+// starts from what it has read.
+struct Read : weave::Entry {
+  Flight f;
+  bool resume = false;
+  std::vector<int32_t> cont;  // a resume's prompt: the request's, then the tokens sent so far
+  Turn resumed;               // a resume's split (the log splits a request's first run)
+  double t0 = 0;              // its start
+  int q = 0;                  // the restart point: it reads [q, n)
+  int slot = -1;
+  bool all_pf = true;
+  int src_pf = 0;             // WARM: the source's prefill frontier
+  model::SampleOut first{};   // the last chunk's sample
+  int first_row = 0;
+  float ops_gpu_ms = 0;       // its state operations' GPU time, read when another read took the marks
+  double t_chunk = 0, idle_s = 0;  // when its last chunk ended; the time between its chunks, summed
+  const std::vector<int32_t>& prompt() const { return resume ? cont : f.rq.prompt; }
+  Turn& tu() { return resume ? resumed : f.tu; }
 };
 
 // b's drafts and steps added to a's (a request's decode slices)
@@ -520,7 +547,8 @@ class Server {
       : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
-  // one is there), then the front-end's frames, then a run of the requests decoding (run).
+  // one is there), then the front-end's frames, then the work in flight: with prompt reads in progress a
+  // chunk of one and a run of the requests decoding in turn (weave), else a run (run).
   void loop() {
     while (!g_stop) {
       sweep();
@@ -533,13 +561,15 @@ class Server {
         Request rq = std::move(wait_.front());
         wait_.pop_front();
         admit(std::move(rq));
-      } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
+      } else if (io_.pop(e, rot_.empty() && reads_.empty() ? 250 : 0)) {
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
           admit(std::move(e.rq));
         }
+      } else if (!reads_.empty()) {
+        weave();
       } else if (!rot_.empty()) {
         run();
       }
@@ -982,22 +1012,65 @@ class Server {
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
     flying_.insert(h.session_id);
-    if (go(f, false)) {  // it decodes in the next run, first
-      f.t_paused = now_s();
-      rot_.push_front(std::move(f));
+    reads_.emplace_back();
+    const auto it = std::prev(reads_.end());
+    it->f = std::move(f);
+    begin(*it, {});
+    if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
+    while (!chunk(*it)) {
     }
+    settle(it);  // it decodes in the next run, first
   }
 
-  // Flight f's prompt run in a slot: the request's first (resume false), or the resume of a request whose
-  // session lost its slot, which runs the prompt and the tokens sent so far (the session holds them: it
-  // restarts at their last position, exact continuation, one row; `keep`: the sessions whose slots it may
-  // not take). Either way it sends a token, the flight's next to feed, and leaves its session live in the
-  // slot; false when that token (or a cancel) ended the request. The sampler's noise is a function of the
-  // seed and the position, so a request run in pieces samples what a single run would.
-  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}) {
+  // A read that runs whole, at once (prefill first, as every read did before the interleave): one of a
+  // single chunk of prefill_rows (the others wait a second at most, as they did), one with images (their
+  // spans are the model's until the read ends), any with the interleave off. Without CED (--exact) every
+  // read runs whole too: there a remainder of at most small_rows rows runs as a decode step, whose bits are
+  // not the prefill path's, so the chunks' sizes would show in the reply.
+  bool whole(const Read& r) const {
+    return o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty() || r.n - r.q <= o_.prefill_rows;
+  }
+
+  // With reads in progress: a chunk of one of them, then a run of the requests decoding that the
+  // interleave pauses after weave_ms (run, due), and so on (weave.h: which read, and what is next); the
+  // loop takes the front-end's frames between the two, so a request that arrives waits for one chunk at
+  // most. Chunks keep prefill_rows: a chunk's cost is a pass over the weights plus its rows', so smaller
+  // chunks read slower (a read of 120k: 38 % more time in chunks of 2,048 rows).
+  void weave() {
+    if (ws_.decode_due) return run();
+    const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), o_.prefill_rows);
+    if (chunk(*it)) settle(it);
+  }
+
+  // A read that is over (chunk said so, or its client cancelled): its first token, and the flight decodes
+  // in the next run, first, unless that ended it.
+  void settle(std::list<Read>::iterator it) {
+    const bool on = end(*it);
+    Flight f = std::move(it->f);
+    reads_.erase(it);
+    if (!on) return;
+    f.t_paused = now_s();
+    rot_.push_front(std::move(f));
+  }
+
+  // Read r's prompt run in a slot, in three parts: begin (the slot, the plan, the state operations and the
+  // prompt's tokens), chunk until it says the read is over, end (the first token). The flight's first run
+  // (resume false), or the resume of a request whose session lost its slot, which runs the prompt and the
+  // tokens sent so far (the session holds them: it restarts at their last position, exact continuation, one
+  // row; `keep`: the sessions whose slots it may not take). Either way end sends a token, the flight's next
+  // to feed, and leaves its session live in the slot. The sampler's noise is a function of the seed and the
+  // position, so a request run in pieces samples what a single run would. Other requests' commands may run
+  // between the three parts and between chunks (Read); nothing but the read's own chunks touches its slot's
+  // state, but for a fork of its session, which saves what the read has reached.
+  // begin: false when the request ended here (a resume cancelled, or out of context).
+  bool begin(Read& r, const std::set<uint64_t>& keep) {
+    Flight& f = r.f;
+    const bool resume = r.resume;
     const fe::SubmitHeader& h = f.rq.h;
     const double t0 = now_s();
-    std::vector<int32_t> cont;
+    r.t0 = t0;
+    ws_.admit(r);
+    std::vector<int32_t>& cont = r.cont;
     if (resume) {
       if (Io::cancelled(f.rq)) return ended(f, fe::kCancelled);
       cont.reserve(f.rq.prompt.size() + f.out.size());
@@ -1007,8 +1080,7 @@ class Server {
     }
     const std::vector<int32_t>& prompt = resume ? cont : f.rq.prompt;
     const int n = (int)prompt.size();
-    Turn resumed;
-    Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
+    Turn& tu = r.tu();  // the log splits a request's first run
     forget_evicted();
     unspill(h, prompt);
 
@@ -1033,9 +1105,8 @@ class Server {
     const int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
-    const int lvl = reuse_exact();
-    const int src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
-    bool all_pf = true;                    // every row of this run went through the prefill path
+    r.src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
+    r.all_pf = true;               // every row of this run went through the prefill path
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
     if (!resume) {
       f.q = q, f.pl = pl;
@@ -1055,9 +1126,9 @@ class Server {
                         : std::snprintf(from, sizeof from, "a fork of %016llx: common prefix %d ids",
                                         (unsigned long long)h.base_session_id, p);
         if (pl.how == kCold && k > 0 && k < (int)sizeof from) {
-          const int r = first_restart(*src);
-          if (r < 0) std::snprintf(from + k, sizeof from - k, ", and it has no restart point");
-          else if (p < r) std::snprintf(from + k, sizeof from - k, ", under its first restart point %d", r);
+          const int fr = first_restart(*src);
+          if (fr < 0) std::snprintf(from + k, sizeof from - k, ", and it has no restart point");
+          else if (p < fr) std::snprintf(from + k, sizeof from - k, ", under its first restart point %d", fr);
           else std::snprintf(from + k, sizeof from - k, ", and no restart point up to it is usable");
         }
       }
@@ -1148,6 +1219,8 @@ class Server {
         CUDA_CHECK(cudaProfilerStart());
         g_prof = true;
       }
+      if (mark_read_) mark_read_->ops_gpu_ms = m_.mark_ms(0, 1);  // a read in progress: its marks go
+      mark_read_ = &r;
       m_.mark(0);
       issue(c);
       m_.mark(1);
@@ -1163,18 +1236,31 @@ class Server {
       if (!f.rq.spans.empty()) images(f.rq);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
-    // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
-    int pos = q;
-    model::SampleOut first{};
-    int first_row = 0;
-    bool cancelled = false;
-    while (pos < n) {
-      if (Io::cancelled(f.rq)) {
-        cancelled = true;
-        break;
-      }
-      const int R = std::min(o_.prefill_rows, n - pos);
-      const bool last = pos + R == n;
+    r.n = n, r.q = r.pos = q, r.slot = s, r.ced = ced;
+    r.t_chunk = now_s();
+    return true;
+  }
+
+  // The next chunk of r's read, of at most prefill_rows rows; a short remainder as one step. With it, at
+  // once, what may not be parted from it (weave.h). True when the read is over: its last chunk ran (its
+  // sample: r.first), or its client cancelled.
+  bool chunk(Read& r) {
+    Flight& f = r.f;
+    const std::vector<int32_t>& prompt = r.prompt();
+    const int n = r.n, s = r.slot, lvl = reuse_exact();
+    const bool ced = r.ced, resume = r.resume;
+    Session* S = find(f.rq.h.session_id);
+    if (!S || S->slot != s || (int)S->hist.size() != r.pos)
+      die("serve: req %llu: its session is not in slot %d at position %d as its read left it",
+          (unsigned long long)f.rq.h.req_id, s, r.pos);
+    Turn& tu = r.tu();
+    r.idle_s += now_s() - r.t_chunk;
+    for (;;) {
+      if (Io::cancelled(f.rq)) return true;
+      const int pos = r.pos;
+      const weave::Piece pc = weave::piece(r, ws_.pf, o_.prefill_rows, kReplay);
+      const int R = pc.rows;
+      const bool last = pc.last;
       Cmd c{};
       c.slot = s;
       c.pos0 = pos;
@@ -1191,25 +1277,27 @@ class Server {
       // cold run computes as one decode step (so with the level on, a cold short prompt still gives today's reply)
       const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
       if (R <= o_.small_rows && !ced && !img && step_ok) {
-        all_pf = false;
+        r.all_pf = false;
         c.op = kCmdRows;
         std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
         issue(c);
         const uint64_t k = run_rows(m_, c);
-        first = m_.wait(k);
+        r.first = m_.wait(k);
         tu.rows_ms += m_.last_gpu_ms();
-        first_row = R - 1;
+        r.first_row = R - 1;
         S->w = std::max(S->w, pos + R + (m_.spec() ? std::max(dspark::draft_rows(), dspark::draft_rows_batch()) : 0));  // its draft's block keys
       } else {
         c.op = kCmdPrefill;
-        c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0);
+        c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | (pc.fresh ? kPfFresh : 0);
         const int rest = n - pos - R;
-        c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
+        // The next chunk's Engram lookups start now, when it comes next (weave.h): they run while this
+        // chunk computes. A run of the requests decoding may come between the two; they are done by then.
+        c.next = pc.lookahead && (rest > o_.small_rows || ced || !step_ok) ? std::min(o_.prefill_rows, rest) : 0;
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
         const uint64_t k = run_prefill(m_, c);
-        if (k != ~0ull) first = m_.wait(k), first_row = 0;
+        if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0;
         if (!last) m_.drain();  // the last chunk's tail (the draft windows' seeding) drains after tok0 is out
         if (!last) tu.add_split(m_);
         else tu.pending = true;
@@ -1218,8 +1306,31 @@ class Server {
       }
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
-      pos += R;
+      r.pos += R;
+      if (r.pos == n) return true;
+      if (!pc.more) break;
     }
+    r.t_chunk = now_s();
+    return false;
+  }
+
+  // The end of r's read: its first token (the flight's next to feed) sent, the last chunk's tail drained,
+  // the snapshot at the prompt's end. False when that token (or a cancel) ended the request.
+  bool end(Read& r) {
+    Flight& f = r.f;
+    const bool resume = r.resume, ced = r.ced, cancelled = r.pos < r.n;  // chunk ends a read short for a cancel only
+    const fe::SubmitHeader& h = f.rq.h;
+    const int n = r.n, q = r.q, pos = r.pos, s = r.slot;
+    Turn& tu = r.tu();
+    Session* S = find(h.session_id);
+    if (!S || S->slot != s) die("serve: req %llu: its session left slot %d during its read", (unsigned long long)h.req_id, s);
+    if (mark_read_ == &r) {  // else another read's begin took the marks, and read this one's
+      if (!cancelled) r.ops_gpu_ms = m_.mark_ms(0, 1);
+      mark_read_ = nullptr;
+    }
+    if (!resume && r.idle_s >= 0.005)
+      std::printf("serve: req %llu read: %d rows in %d chunks, %.1f ms between them (other requests' reads and "
+                  "decode steps)\n", (unsigned long long)h.req_id, pos - q, tu.chunks, 1e3 * r.idle_s);
     if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
@@ -1228,9 +1339,9 @@ class Server {
       m_.set_images(0, nullptr, nullptr, nullptr);
     }
     // WARM: [0, pos) is the prefill path's when this run was, from a restart at or below the source's frontier
-    S->pf = all_pf && q <= src_pf ? pos : std::min(src_pf, q);
+    S->pf = r.all_pf && q <= r.src_pf ? pos : std::min(r.src_pf, q);
     const double t_first = now_s();
-    if (resume) f.resume_s += t_first - t0;
+    if (resume) f.resume_s += t_first - r.t0;
     else f.t_first = t_first;
     if (ced && !cancelled) S->dec_lo = n - kReplay;
     auto drain = [&] {
@@ -1244,11 +1355,11 @@ class Server {
     }
 
     // ---- the token, the next to feed; then the last chunk's tail drains
-    const int32_t tok0 = first.row[first_row].token;
-    tokens(f.rq, first, first_row);
+    const int32_t tok0 = r.first.row[r.first_row].token;
+    tokens(f.rq, r.first, r.first_row);
     f.out.push_back(tok0);
     drain();
-    tu.ops_gpu_ms = m_.mark_ms(0, 1);
+    tu.ops_gpu_ms = r.ops_gpu_ms;
     if (tu.pending) tu.add_split(m_);  // the last chunk's
     tu.tail_ms = 1e3 * (now_s() - t_first);
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
@@ -1330,6 +1441,16 @@ class Server {
 
   static constexpr uint32_t kPaused = ~0u, kTurn = ~0u - 1;  // a run's ends that are not the request's
 
+  // the interleave's pause of a run is due (run)
+  bool due() const { return weave_until_ > 0 && now_s() >= weave_until_; }
+  // A run's end `why` for flight f after `sampled` tokens, with its turn counted (weave.h): a turn that the
+  // interleave paused (woven) goes on in the next run, until its tokens add up to a turn's.
+  uint32_t turn_end(Flight& f, bool turns, bool woven, int sampled, uint32_t why) const {
+    if (turns && woven && why == kPaused) return weave::turn_spent(f.turn, o_.slice, sampled) ? kTurn : kPaused;
+    f.turn = 0;
+    return why;
+  }
+
   // A run: the requests at the front of the turns, as many as there are slots, each with its session live
   // in its slot (one that lost its slot resumes first, in a slot taken from a request further back), decode
   // together (batch_loop, a row of each per step) or one alone (the speculative loop, with drafts). Each runs
@@ -1351,16 +1472,37 @@ class Server {
         continue;
       }
       f.paused_s += now_s() - f.t_paused;
-      if (!live && !go(f, true, keep)) continue;
+      if (!live) {  // its session lost its slot: the prompt and the tokens sent so far, read from the store
+        reads_.emplace_back();
+        const auto rd = std::prev(reads_.end());
+        rd->f = std::move(f);
+        rd->resume = true;
+        if (!begin(*rd, keep)) {  // it ended
+          reads_.erase(rd);
+          continue;
+        }
+        if (!whole(*rd)) continue;  // a long one (the store lost the session): its chunks take their turns
+        while (!chunk(*rd)) {
+        }
+        const bool on = end(*rd);
+        f = std::move(rd->f);
+        reads_.erase(rd);
+        if (!on) continue;
+      }
       keep.insert(f.rq.h.session_id);
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
-    if (fl.empty()) return;
+    if (fl.empty()) return ws_.ran();
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
+    // the interleave: with reads in progress the run pauses after weave_ms, for a read's next chunk
+    weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
     else decode_batch(fl, turns, why);
+    weave_until_ = 0;
+    // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is
+    if (!io_.submit_waiting()) ws_.ran();
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
@@ -1394,7 +1536,7 @@ class Server {
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
-    c.max_new = turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
+    c.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
     c.limit = m_.slot_ctx(S->slot);
     c.n_stop = (int)f.rq.stop.size();
     std::copy(f.rq.stop.begin(), f.rq.stop.end(), c.stop);
@@ -1411,7 +1553,7 @@ class Server {
     const double t_dec = now_s();
     issue(c);
     std::vector<int32_t> samples;
-    bool ctl = false, cancel = false, pause = false;
+    bool ctl = false, cancel = false, pause = false, woven = false;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
@@ -1426,6 +1568,9 @@ class Server {
       if (!ctl && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
+      } else if (!ctl && due()) {  // the interleave: it pauses for a read's next chunk
+        m_.set_ctl(1);
+        ctl = pause = woven = true;
       }
     });
     if (ctl) m_.set_ctl(0);
@@ -1440,12 +1585,13 @@ class Server {
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    return cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
-           : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
-           : e.why == kEndContext                          ? fe::kContext
-           : (int)f.out.size() >= max_new                  ? fe::kLength
-           : pause                                         ? kPaused
-                                                           : kTurn;
+    const uint32_t why = cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
+                         : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
+                         : e.why == kEndContext                          ? fe::kContext
+                         : (int)f.out.size() >= max_new                  ? fe::kLength
+                         : pause                                         ? kPaused
+                                                                         : kTurn;
+    return turn_end(f, turns, woven, e.sampled, why);
   }
 
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
@@ -1464,7 +1610,7 @@ class Server {
       BatchEntry& x = e[k];
       x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back();
       const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
-      x.max_new = turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
+      x.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
       x.limit = m_.slot_ctx(S[k]->slot), x.snap_every = o_.snap_every;
       x.n_stop = (int)f.rq.stop.size();
       std::copy(f.rq.stop.begin(), f.rq.stop.end(), x.stop);
@@ -1488,6 +1634,7 @@ class Server {
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
     uint32_t ctl = 0;
+    bool woven = false;  // the interleave paused the batch, not an arrival
     std::vector<std::vector<int32_t>> samples(n);
     std::vector<char> cancel(n, 0);
     // DSGB10_END_EARLY: the requests of this run whose DONE went out already (ended or cancelled). Their sessions stay
@@ -1518,8 +1665,12 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      if (!(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
+      if (!(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible())) {
         m_.set_ctl(ctl |= kCtlPause);
+      } else if (!(ctl & kCtlPause) && due()) {  // the interleave: the batch pauses for a read's next chunk
+        m_.set_ctl(ctl |= kCtlPause);
+        woven = true;
+      }
     };
     std::vector<BatchEnd> end(n);
     std::vector<DecodeEnd> dend;
@@ -1557,6 +1708,7 @@ class Server {
                : (int)f.out.size() >= max_new                  ? fe::kLength
                : x.why == kEndPause                            ? kPaused
                                                                : kTurn;
+      why[k] = turn_end(f, turns, woven, x.sampled, why[k]);
       if (f.t_done > 0 && why[k] != f.why_done) {  // never: its DONE went out with the reason the run's end gives
         std::printf("serve: req %llu: DONE went out early with reason %u, the run ended it with %u\n",
                     (unsigned long long)f.rq.h.req_id, f.why_done, why[k]);
@@ -1592,8 +1744,12 @@ class Server {
   }
 
   // Paused requests that their client cancelled, or that the server's stop ends, end now, not at their
-  // turn; so do requests waiting for a slot.
+  // turn; so do requests waiting for a slot, and reads in progress (not at their next chunk).
   void sweep() {
+    for (auto it = reads_.begin(); it != reads_.end();) {
+      const auto cur = it++;
+      if (Io::cancelled(cur->f.rq)) settle(cur);
+    }
     for (auto it = wait_.begin(); it != wait_.end();) {
       if (!Io::cancelled(*it)) {
         ++it;
@@ -1689,6 +1845,10 @@ class Server {
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
+  std::list<Read> reads_;       // prompt reads in progress, the oldest first (their sessions are in flight)
+  Read* mark_read_ = nullptr;   // the read whose state operations the model's marks time (Model::mark)
+  weave::Sched ws_;             // whose chunk is next, and when the requests decoding have a run
+  double weave_until_ = 0;      // the interleave pauses the run in progress at this time (0: no pause)
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot
   std::set<uint64_t> flying_, later_;  // the sessions in flight; RELEASEs of them, applied at their end
@@ -1701,6 +1861,7 @@ class Server {
 
 int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o) {
   if (o.prefill_rows / o.snap_every > kMaxSnaps) die("serve: more than %d snapshots per prefill chunk", kMaxSnaps);
+  if (o.prefill_rows < kReplay) die("serve: prefill chunks of %d rows, fewer than CED's replay", o.prefill_rows);
   signal(SIGPIPE, SIG_IGN);
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
@@ -1719,6 +1880,9 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
+  if (o.weave_ms > 0 && o.ced)
+    std::printf("serve: prefill interleave: reads of more than %d rows run in chunks between the other requests' "
+                "work, %d ms of decode steps after each\n", o.prefill_rows, o.weave_ms);
   Server s(m, ring, wd, o, io, budget);
   s.load_kept();
   s.loop();
