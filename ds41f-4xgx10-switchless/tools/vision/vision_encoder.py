@@ -19,7 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
-from collections import OrderedDict
+import gc
 import hashlib
 import json
 import os
@@ -328,49 +328,59 @@ def handle(req):
     limit, total = row_limit(req), 0
     global _cache_bytes
     out, blobs = [], []
+    encoded = False
     with _lock:
-        for k, r in enumerate(recs, 1):
-            raw = fetch(r)
-            key = hashlib.sha256(raw).digest()
-            hit = _cache.get(key)
-            if hit is not None:  # the rows of an image already sent: no ViT, no rows copied again
-                total += hit["rows"]
-                if total > limit:
+        try:
+            for k, r in enumerate(recs, 1):
+                raw = fetch(r)
+                key = hashlib.sha256(raw).digest()
+                hit = _cache.get(key)
+                if hit is not None:  # the rows of an image already sent: no ViT, no rows copied again
+                    total += hit["rows"]
+                    if total > limit:
+                        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                          % (limit, k, len(recs), total))
+                    _cache.move_to_end(key)
+                    blobs.append(hit["blob"])
+                    out.append({"rows": hit["rows"], "hash": hit["hash"], "grid": hit["grid"], "ms": 0.0,
+                                "bytes": len(raw), "cached": True})
+                    log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({hit['rows']} rows) cached "
+                        f"[{len(_cache)} images, {_cache_bytes / 2**20:.0f} MiB]")
+                    continue
+                t0 = time.time()
+                patches, types, grid = measure_with_recovery(raw)
+                total += types.numel()
+                if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
                     raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                       % (limit, k, len(recs), total))
-                _cache.move_to_end(key)
-                blobs.append(hit["blob"])
-                out.append({"rows": hit["rows"], "hash": hit["hash"], "grid": hit["grid"], "ms": 0.0,
-                            "bytes": len(raw), "cached": True})
-                log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({hit['rows']} rows) cached "
-                    f"[{len(_cache)} images, {_cache_bytes / 2**20:.0f} MiB]")
-                continue
-            t0 = time.time()
-            patches, types, grid = measure_with_recovery(raw)
-            total += types.numel()
-            if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
-                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, len(recs), total))
-            span, g = encode(patches, types, grid)
-            assert span.shape[0] == types.numel(), (span.shape, types.numel())
-            torch.cuda.synchronize()
-            ms = 1e3 * (time.time() - t0)
-            blob = span.view(torch.int16).cpu().numpy().tobytes()
-            blobs.append(blob)
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(key[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
-            if a.cache_mb > 0 and key not in _cache and len(blob) <= (a.cache_mb << 20):
-                if _mem_avail_mib() < 4096:
-                    _cache.clear()
-                    _cache_bytes = 0
-                else:
-                    _cache[key] = {"rows": span.shape[0], "hash": int.from_bytes(key[:8], "little"), "grid": g,
-                                   "blob": blob}
-                    _cache_bytes += len(blob)
-                    while _cache_bytes > (a.cache_mb << 20) and _cache:
-                        _, evicted = _cache.popitem(last=False)
-                        _cache_bytes -= len(evicted["blob"])
+                encoded = True
+                span, g = encode(patches, types, grid)
+                assert span.shape[0] == types.numel(), (span.shape, types.numel())
+                torch.cuda.synchronize()
+                ms = 1e3 * (time.time() - t0)
+                rows = span.shape[0]
+                blob = span.view(torch.int16).cpu().numpy().tobytes()
+                del patches, types, span
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": int.from_bytes(key[:8], "little"), "grid": g, "ms": round(ms, 1),
+                            "bytes": len(raw)})
+                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+                if a.cache_mb > 0 and key not in _cache and len(blob) <= (a.cache_mb << 20):
+                    if _mem_avail_mib() < 4096:
+                        _cache.clear()
+                        _cache_bytes = 0
+                    else:
+                        _cache[key] = {"rows": rows, "hash": int.from_bytes(key[:8], "little"), "grid": g,
+                                       "blob": blob}
+                        _cache_bytes += len(blob)
+                        while _cache_bytes > (a.cache_mb << 20) and _cache:
+                            _, evicted = _cache.popitem(last=False)
+                            _cache_bytes -= len(evicted["blob"])
+        finally:
+            if encoded:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
     return out, b"".join(blobs)
 
 
