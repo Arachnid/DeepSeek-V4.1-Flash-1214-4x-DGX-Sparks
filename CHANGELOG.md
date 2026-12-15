@@ -2,15 +2,23 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
-## Unreleased — Prefix Reuse for Image Turns (`#8`)
+## v1.3 (2026-12-15)
 
-- **Image turns reuse their prefix (`frontend/src/{session,server}.rs`, `engine/server/serve.cpp`, `docs/vision.md`):**
-  - Ported upstream [`Picom-code/pico-dgx-ds4#41`](https://github.com/Picom-code/pico-dgx-ds4/pull/41) (`@imadcat`, a rebase of `@thkempka`'s `#9`). A request with images now plans against the session table like a text request (`plan_images`), reusing a prefix only when every image span inside it has the same `(start, rows, sha256)`; the session is kept (`kFlagKeep`), so an agent's next turn no longer re-prefills its whole transcript once a screenshot is in it.
-  - `serve.cpp images()` broadcasts and injects only the spans that end after the reused prefix; a fully reused turn sends no image rows over the ring.
-  - Integrated with this tree's `fork_pins`/`PlanGuard` and eviction-on-`finish()`: the image path takes the same `PlanGuard` as the text path, and `finish_images()` returns evicted sessions for release.
-  - The session table file format is bumped `DSFT0001` → `DSFT0002` (sessions carry their spans); the first start after upgrading refuses the old table, which costs one cold turn per conversation.
-- **Encoder span-row cache (`tools/vision/vision_encoder.py`, `scripts/{config,common}.sh`):**
-  - `--cache-mb` (new `VISION_CACHE_MB`, default `1024`, `0` = off) keeps encoded rows by image sha256 in host RAM (evicted on low `MemAvailable`), so a repeated image skips the ViT. Tests: `tools/vision/test_encoder_cache.py`.
+- **Copy-draft `cudaGraphLaunch` hang fix & watchdog hardening (`#9`, `b0fb9d8`, `69c7035`, `b4f6ffe`):**
+  - Fixed the solo copy-draft `cudaGraphLaunch` deadlock when `DSGB10_DRAFT1=4` and `DSGB10_DRAFT_MAXB=4` clamped `draft1_min()` to `0` (`engine/model/spec.cu`, `scripts/common.sh` `DSGB10_DRAFT1=5`), restoring the `11,489`-node copy graph.
+  - Kept single-switch topology in `cgraphs[ctx]` when `cert_b == 0` (`spec.cu`).
+  - Replaced L1-cacheable `cert.fb_flag` access in `k_sample` with L2-coherent `atomicExch` (`sample.cu`) and expanded nesting-safe `WatchdogGuard` coverage across graph launches and `issue()` (`cmd.h`, `cmd.cpp`, `serve.cpp`).
+- **Image turns reuse their prefix (`#8`, closes `#4`, `frontend/src/{session,server,vision}.rs`, `engine/server/serve.cpp`, `docs/vision.md`):**
+  - Ported upstream [`Picom-code/pico-dgx-ds4#41`](https://github.com/Picom-code/pico-dgx-ds4/pull/41) (`@imadcat`, rebase of `@thkempka`'s `#9`, fixed & verified by `@habituallyidle`). A request with images now plans against the session table (`plan_images`), reusing a prefix only when every image span inside it has the same `(start, rows, sha256)`; the session is kept (`kFlagKeep`) and `serve.cpp images()` skips broadcasting reused spans over the ring.
+  - Session table format bumped `DSFT0001` → `DSFT0002` (first start after upgrading drops old table cleanly).
+- **Prefill interleave (`#7`, `engine/server/{serve,weave}.*`, `engine/model/prefill.cu`):**
+  - Added `--weave-ms` (default `250`, `0` = off) so multi-chunk prompt reads interleave with concurrent decode steps instead of blocking active streams (`@habituallyidle`).
+- **Vision robustness & memory cleanup (`#13`, `93d1e11`):**
+  - Added isolated truncated-JPEG recovery subprocess (`tools/vision/jpeg_recovery.py`, `@Suoriks`).
+  - Unified encoder span-row cache under `--cache-mb` (`VISION_CACHE_MB=1024`, `0` = off) with low-`MemAvailable` eviction, and released PyTorch CUDA activation cache (`gc.collect()` + `torch.cuda.empty_cache()`) after non-cached encodes.
+- **Operations & tooling (`#10`, `#11`, `93d1e11`):**
+  - Added 2 ms sleep + 10 s rate-limited log in `serve.cpp` when all flights in `rot_` wait on slots, plus `scripts/hang-capture.sh` (`@njs-io`).
+  - Made `scripts/fleet.sh` honor `FLEET_FILE` from `scripts/local.sh` (`@njs-io`) and imported `client` in `tools/validate/validate.py` so `API_KEY` / `API_KEY_FILE` is sent automatically.
 
 ## v1.2 (2026-12-15)
 
