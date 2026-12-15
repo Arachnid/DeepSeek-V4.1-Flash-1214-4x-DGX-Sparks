@@ -1284,7 +1284,14 @@ class Server {
     for (;;) {
       if (Io::cancelled(f.rq)) return true;
       const int pos = r.pos;
-      const int cr = active_chunk_rows(has_decoders);
+      int cr = active_chunk_rows(has_decoders);
+      // Replay-aware CED cap: when active decoders exist and this chunk would be the final CED
+      // chunk (which pays ~75 ms of CED replay on top of encoder rows), split so the final CED
+      // chunk is at most 512 rows, keeping total chunk + replay under ~170 ms.
+      if (has_decoders && ced && cr > 512 && r.n - pos > 512 && r.n - pos <= cr) {
+        const int lead = r.n - pos - 512;
+        if (lead >= kReplay) cr = lead;
+      }
       const weave::Piece pc = weave::piece(r, ws_.pf, cr, kReplay);
       const int R = pc.rows;
       const bool last = pc.last;
@@ -1568,7 +1575,7 @@ class Server {
     const int planned_steps = !reads_.empty() && o_.weave_ms > 0 ? std::max(2, (o_.weave_ms + 19) / 38)
                               : grace_until_ > 0                 ? 2
                                                                  : 0;
-    if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
+    if (fl.size() == 1) why[0] = decode_one(fl[0], turns, planned_steps);
     else decode_batch(fl, turns, why, planned_steps);
     weave_until_ = 0;
     // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is
@@ -1595,7 +1602,7 @@ class Server {
 
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
   // next token on. Its end (fe::k*), or kPaused / kTurn.
-  uint32_t decode_one(Flight& f, bool turns) {
+  uint32_t decode_one(Flight& f, bool turns, int planned_steps = 0) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find(h.session_id);
     const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1, max_new = (int)h.max_new_tokens;
@@ -1615,6 +1622,7 @@ class Server {
     c.handle = S->h;
     c.snap_every = o_.snap_every;
     c.spec = o_.spec;
+    c.max_steps = o_.spec ? planned_steps : 0;
     c.spec_drafts = o_.spec_drafts;
     c.spec_thresh = o_.spec_thresh;
     std::copy(o_.spec_cost, o_.spec_cost + 3, c.spec_cost);
@@ -1640,7 +1648,7 @@ class Server {
       if (!ctl && grace_over && pending_admission() && admissible()) {  // a new request: this one pauses for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
-      } else if (!ctl && due()) {  // the interleave: it pauses for a read's next chunk
+      } else if (!ctl && c.max_steps <= 0 && due()) {  // fallback wall-clock interleave pause
         m_.set_ctl(1);
         ctl = pause = woven = true;
       }
@@ -1657,6 +1665,8 @@ class Server {
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
+    const bool planned_pause = e.why == kEndPause;
+    if (planned_pause) pause = woven = true;
     const uint32_t why = e.why == kEndNumerical                              ? fe::kError
                          : cancel || (e.why == kEndCancel && !pause)         ? fe::kCancelled
                          : e.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop

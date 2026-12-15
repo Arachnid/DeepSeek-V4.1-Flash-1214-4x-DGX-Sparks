@@ -1695,16 +1695,43 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         let pace_cap_ms: f64 = std::env::var("DSGB10_SSE_PACE_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(24) as f64;
-        let mut pending: std::collections::VecDeque<(Event, Instant)> = std::collections::VecDeque::new();
-        let mut last_send: Option<Instant> = None;
-        let mut last_step_at: Option<Instant> = None;
+            .unwrap_or(24)
+            .min(40) as f64;
+        let max_hold = Duration::from_millis(35);
+        let mut pending: std::collections::VecDeque<(Event, tokio::time::Instant)> = std::collections::VecDeque::new();
+        let mut last_send: Option<tokio::time::Instant> = None;
+        let mut last_step_at: Option<tokio::time::Instant> = None;
         let mut cur_burst: f64 = 0.0;
         let mut step_ema_ms: f64 = 38.0;
         let mut burst_ema: f64 = 2.0;
         let mut next_send: tokio::time::Instant = tokio::time::Instant::now();
         let mut out = Vec::new();
         let mut finished: Option<Result<End, String>> = None;
+        let compute_deadline = |front_ts: tokio::time::Instant,
+                                queue_len: usize,
+                                prev_send: Option<tokio::time::Instant>,
+                                s_ema: f64,
+                                b_ema: f64| -> tokio::time::Instant {
+            let now = tokio::time::Instant::now();
+            let hard = front_ts + max_hold;
+            let Some(prev) = prev_send else {
+                return now;
+            };
+            let target_ms = if queue_len > 8 {
+                2.0
+            } else {
+                (s_ema / b_ema.max(1.0)).clamp(6.0, pace_cap_ms)
+            };
+            // Bounded 1-event reserve: when only 1 event is queued and steps are slow (>28 ms),
+            // allow a modest half-step cushion (still strictly capped by `hard = front_ts + 35 ms`)
+            // so singleton steps don't expose raw 40-50 ms GPU gaps.
+            let desired = if queue_len == 1 && s_ema > 28.0 {
+                prev + Duration::from_secs_f64((target_ms * 1.15).min(pace_cap_ms) / 1e3)
+            } else {
+                prev + Duration::from_secs_f64(target_ms / 1e3)
+            };
+            desired.min(hard)
+        };
         loop {
             // If stream is finished, flush all pending events immediately without pacing.
             if let Some(end) = finished.take() {
@@ -1745,11 +1772,35 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
                 continue;
             }
+            // Due-sender priority: if the front event's deadline has already passed, send it before polling gen.
+            if !pending.is_empty() && tokio::time::Instant::now() >= next_send {
+                if let Some((ev, _)) = pending.pop_front() {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                    last_send = Some(tokio::time::Instant::now());
+                    if let Some((_, front_ts)) = pending.front() {
+                        next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
+                    }
+                    continue;
+                }
+            }
             tokio::select! {
                 biased;
                 _ = tx.closed() => return, // client disconnected: drop gen to cancel immediately
+                _ = tokio::time::sleep_until(next_send), if !pending.is_empty() => {
+                    if let Some((ev, _)) = pending.pop_front() {
+                        if tx.send(ev).await.is_err() {
+                            return;
+                        }
+                        last_send = Some(tokio::time::Instant::now());
+                        if let Some((_, front_ts)) = pending.front() {
+                            next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
+                        }
+                    }
+                }
                 end = gen.next(&mut out) => {
-                    let now = Instant::now();
+                    let now = tokio::time::Instant::now();
                     let mut lp_once = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
                         Some(std::mem::take(&mut gen.stream_logprobs))
                     } else {
@@ -1770,14 +1821,14 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                     if added > 0 {
                         match last_step_at {
                             Some(prev) => {
-                                let dt_ms = prev.elapsed().as_secs_f64() * 1e3;
+                                let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1e3;
                                 if dt_ms > 8.0 {
-                                    // New verify step arrived; update EMA (ignore prefill pauses >120 ms).
+                                    // New verify step arrived; update paired EMAs (ignore prefill pauses >120 ms).
                                     if dt_ms <= 120.0 {
                                         step_ema_ms = 0.8 * step_ema_ms + 0.2 * dt_ms;
-                                    }
-                                    if cur_burst > 0.0 {
-                                        burst_ema = 0.8 * burst_ema + 0.2 * cur_burst;
+                                        if cur_burst > 0.0 {
+                                            burst_ema = 0.8 * burst_ema + 0.2 * cur_burst;
+                                        }
                                     }
                                     cur_burst = added as f64;
                                     last_step_at = Some(now);
@@ -1791,42 +1842,14 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                             }
                         }
                         if last_send.is_none() || urgent {
-                            next_send = tokio::time::Instant::now();
-                        } else if pending.len() == added {
-                            // Queue was empty: schedule next send relative to last_send.
-                            let target_ms = if pending.len() > 8 {
-                                2.0
-                            } else {
-                                (step_ema_ms / burst_ema.max(1.0)).clamp(6.0, pace_cap_ms)
-                            };
-                            let gap = Duration::from_secs_f64(target_ms / 1e3);
-                            let wait = gap.saturating_sub(last_send.unwrap().elapsed());
-                            next_send = tokio::time::Instant::now() + wait;
+                            // FIFO urgent flush: flush any queued events up to and including urgent start.
+                            next_send = now;
+                        } else if let Some((_, front_ts)) = pending.front() {
+                            next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
                         }
                     }
                     if end.is_some() {
                         finished = end;
-                    }
-                }
-                _ = tokio::time::sleep_until(next_send), if !pending.is_empty() => {
-                    if let Some((ev, _enqueued)) = pending.pop_front() {
-                        if tx.send(ev).await.is_err() {
-                            return;
-                        }
-                        let sent_at = Instant::now();
-                        last_send = Some(sent_at);
-                        if let Some((_, front_ts)) = pending.front() {
-                            // Cap max intentional hold at 35 ms; drain copy-draft bursts (>8 queued) at 2 ms.
-                            let age_ms = front_ts.elapsed().as_secs_f64() * 1e3;
-                            let target_ms = if age_ms >= 35.0 {
-                                0.0
-                            } else if pending.len() > 8 {
-                                2.0
-                            } else {
-                                (step_ema_ms / burst_ema.max(1.0)).clamp(6.0, pace_cap_ms)
-                            };
-                            next_send = tokio::time::Instant::now() + Duration::from_secs_f64(target_ms / 1e3);
-                        }
                     }
                 }
             }

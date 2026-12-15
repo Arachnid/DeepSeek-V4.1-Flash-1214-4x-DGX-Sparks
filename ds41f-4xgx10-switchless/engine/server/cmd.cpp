@@ -355,6 +355,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
+    if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, e.why = kEndPause;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
     if (!stop && cs && e.sampled >= enter_after && cs->ready(enter)) {
       // copy drafts (DSGB10_COPY_SW): the step queued behind this one runs and its tokens count; the change comes after it
@@ -405,7 +406,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && !sw_wait && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
+    if (c.ahead && !sw_wait && (c.max_steps <= 0 || launched < c.max_steps) && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
       verify(o.next_pos0 + o.next_rows + kD), ++launched;
     g_t_launch.push_back(now_s());
   }
@@ -881,7 +882,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       {0, 18700, 22100, 25700, 31400, 36000, 39200, 42200, 44300, 45300, 48100, 50500, 51600, 54000, 54800, 57500, 59000},
       {0, 18700, 22100, 25700, 31400, 37000, 40200, 42800, 45600, 46800, 49800, 52200, 53400, 56000, 57200, 59600, 61200},
   };
-  double btok = 0.0, bms = 0.0;
+  // Persist deterministic aggregate rate estimates across woven resumes (keyed by batch size n).
+  // Updated identically on all 4 ranks from deterministic step counts and kBatchCostUs.
+  static double g_btok[model::ops::kMaxSess + 1] = {};
+  static double g_bms[model::ops::kMaxSess + 1] = {};
+  double& btok = g_btok[std::min(n, (int)model::ops::kMaxSess)];
+  double& bms = g_bms[std::min(n, (int)model::ops::kMaxSess)];
   auto launch = [&](bool given, bool ahead) {
     model::SpecBatch b;
     Step s;
