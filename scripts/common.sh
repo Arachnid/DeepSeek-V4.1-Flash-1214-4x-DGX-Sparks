@@ -372,7 +372,7 @@ build_service_env() {
   else
     unset DSGB10_END_EARLY || true
   fi
-  eargs+=" --setenv DSGB10_DRAFT1=4 --setenv DSGB10_WIDE=64 --setenv DSGB10_WIDE_COST=24,2.2,57,1.1"
+  eargs+=" --setenv DSGB10_DRAFT1=5 --setenv DSGB10_WIDE=64 --setenv DSGB10_WIDE_COST=24,2.2,57,1.1"
   eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
   eargs+=" --setenv DSGB10_CF_MLP=$CF_MLP_FILE --setenv DSGB10_CF_ALPHA=1.0"
   eargs+=" --setenv DSGB10_CERT=1 --setenv DSGB10_CERT_DELTA=8.5"

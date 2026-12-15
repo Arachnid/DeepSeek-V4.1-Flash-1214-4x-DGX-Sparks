@@ -50,7 +50,7 @@ int draft1_min() {
   static const int t = [] {
     const char* e = getenv("DSGB10_DRAFT1");
     const int v = e ? atoi(e) : 0;
-    return v > dspark::batch_ents() ? std::min(v, (int)dspark::kWideEnts) : 0;
+    return v > 0 ? std::min(std::max(v, dspark::batch_ents() + 1), (int)dspark::kWideEnts) : 0;
   }();
   return t;
 }
