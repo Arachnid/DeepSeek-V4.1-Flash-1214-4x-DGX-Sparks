@@ -405,6 +405,13 @@ impl SessionTable {
             if n == 0 {
                 continue;
             }
+            // a session with another image inside the shared text is not a candidate: it would hide one
+            // with the same text and this request's images
+            if let Some((spans, _)) = images {
+                if !spans_agree(&s.spans, spans, s.ends.partition_point(|&x| x <= n)) {
+                    continue;
+                }
+            }
             let in_place = !s.busy && n + PROMPT_SLACK >= s.prompt_len;
             let key = (n, in_place, s.last_used, id);
             if top.map_or(true, |(bid, bn, bip, blu)| key > (bn, bip, blu, bid)) {
@@ -853,6 +860,27 @@ mod tests {
         let have = &t.sessions[&plan.session_id].ids;
         assert!(plan2.reused <= have.len(), "reused {} of {} ids", plan2.reused, have.len());
         assert_eq!(plan2.ids[..plan2.reused], have[..plan2.reused], "the reused ids are the session's own");
+    }
+
+    #[test]
+    fn a_session_with_another_image_does_not_hide_this_images_session() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(8, 1 << 20);
+        let p1 = format!("<｜System｜>You answer about screenshots.<｜User｜>what is this?{}<｜Assistant｜>", crate::encoding::IMAGE_PLACEHOLDER);
+        let gen = tok.encode("A screenshot.");
+        let (ids, mine) = with_images(&tok, &p1, &[5], &[7]);
+        let (first, _) = t.plan_images(&p1, &tok, &mine, &ids);
+        t.finish_images(first.session_id, &p1, &first.ids, &mine, &gen, &tok);
+        // the same text around another image of the same size, used later
+        let (_, other) = with_images(&tok, &p1, &[5], &[8]);
+        let (second, _) = t.plan_images(&p1, &tok, &other, &ids);
+        assert_eq!((second.reused, second.base_session_id), (0, 0), "another image: nothing reused");
+        t.finish_images(second.session_id, &p1, &second.ids, &other, &gen, &tok);
+        let p2 = format!("{p1}A screenshot.<｜User｜>and this?</think>");
+        let (ids2, spans2) = with_images(&tok, &p2, &[5], &[7]);
+        let (plan, _) = t.plan_images(&p2, &tok, &spans2, &ids2);
+        assert_eq!(plan.session_id, first.session_id, "the first image's session continues in place");
+        assert!(plan.reused >= (mine[0].0 + mine[0].1) as usize, "with its image: {}", plan.reused);
     }
 
     #[test]
