@@ -540,8 +540,10 @@ class Server {
         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
           admit(std::move(e.rq));
         }
-      } else if (!rot_.empty()) {
-        run();
+      } else if (!rot_.empty() && !run()) {
+        // nothing was admissible: wait a moment instead of spinning on the same state. Only an event
+        // can change it, and io_.pop above (non-blocking while the rotation holds requests) brings it.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
     }
     // the stop ends what is paused or held with an error (Io::stopping): "the server is stopping"
@@ -1337,7 +1339,7 @@ class Server {
   // to its end, or until a new request that can have a slot pauses them all (prefill first), or, while
   // requests wait for a slot, for a turn of o_.slice tokens. Then they wait again: the paused ones first, in
   // their order, those whose turn is over last.
-  void run() {
+  bool run() {  // whether anything ran: a flight was admitted to a slot and decoded
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
     std::deque<Flight> later;  // big_slots: flights that need a big slot while every one is in this run
@@ -1357,7 +1359,21 @@ class Server {
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
-    if (fl.empty()) return;
+    if (fl.empty()) {
+      // every flight in the rotation waits for a slot that fits none of them: a request whose need
+      // (prompt + max_new_tokens) exceeds every slot's context, or whose session's slot a flying
+      // request holds. Only an event can change this (a submit, a release, a cancel), so say so once
+      // in a while: otherwise the engine serves, the log is silent, and loop() re-checks the same
+      // state as fast as it can on a core of its own.
+      if (unix_now() - rot_wait_log_ >= 10.0) {
+        int mx = 0;
+        for (const Flight& f : rot_) mx = std::max(mx, need_clamped(f.rq));
+        rot_wait_log_ = unix_now();
+        std::printf("serve: %zu request(s) wait in the rotation: no slot fits (need up to %d positions, the biggest slot holds %d)\n",
+                    rot_.size(), mx, m_.slot_ctx(0));
+      }
+      return false;
+    }
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
@@ -1370,6 +1386,7 @@ class Server {
       else finish(fl[k], why[k]);
     }
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
+    return true;
   }
 
   // Session S's history for a run that feeds the flight's next token at pos: the positions before it (one
@@ -1693,6 +1710,7 @@ class Server {
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
+  double rot_wait_log_ = 0;     // the last "wait in the rotation" log (unix_now), once per 10 s
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot
   std::set<uint64_t> flying_, later_;  // the sessions in flight; RELEASEs of them, applied at their end

@@ -303,6 +303,50 @@ OpenAI-compatible endpoint, `bench/bench_record.py` (it, with every request reco
 edit` (pi-style coding tasks) and `bench/sparkdash/part.sh` (MiaAI-Lab's sparkDash): their commands are
 in [Reproducing what exists](#reproducing-what-exists); not run on this fleet during the review.
 
+## When a request hangs
+
+A stuck request shows as a front-end that answers but never completes: the client waits on the stream
+forever, `service.sh status` still reports the engine up, rank 0's log goes quiet right after a
+request's first line, and one core sits at 100 % (the engine's waits are busy loops: `wait()` spins on
+a step's completion, and the serve loop spins on a rotation it cannot admit). The ring and the NICs
+are usually innocent: check them only after the capture below says the wait is not on rank 0.
+
+First, while it is still stuck:
+
+```bash
+../scripts/hang-capture.sh       # evidence into ~/dsgb10/logs/hang-<timestamp>; attach the directory
+```
+
+It never stops anything, so it is safe to run before `service.sh stop` - a stop discards the state the
+capture is for. The gdb backtraces and the spinning-threads list are what a fix needs; "it hung" and a
+log alone are not.
+
+Known states that sit like this (December 2026, v1.2):
+
+- **the solo copy-draft path** (upstream issue #9): the reply repeats text of the prompt (writing code
+  or a script, an edit echoing a file), copy steps start, and all four ranks block inside
+  `cudaGraphLaunch` (`launch_verify_batch` <- `spec_batch_loop` <- `decode_loop`, reached through
+  `copy_loop`); all four GPUs spin at ~96 % with low power, there is no `watchdog: step running` line
+  (the watchdog only arms around `wait()`), and rank 0 ignores SIGTERM (stop's `kill -9` after 60 s is
+  what ends it). Switching copy drafts off avoids it and keeps the speculative drafts:
+  `--setenv DSGB10_COPY=0` appended after the recipe's `--setenv DSGB10_COPY=1` (the later value wins).
+- a request paused mid-generation (`batch of N: ... <req> <tokens> paused`) that no later run picks up
+  again, seen under concurrent clients - an agent that submits while another request decodes;
+- a first big prompt (a cold fork of a long session) that never reaches its prefill: the log stops just
+  after `req N restart: ... reused 0 (cold)`.
+
+Until these are fixed, the machinery they sit in can be switched off for a run (the drafts change
+speed, never the tokens):
+
+```bash
+ENGINE_EXTRA_ARGS="--slice 0 --no-spec" ../start-switchless.sh    # or set it in ../scripts/local.sh
+```
+
+`--slice 0` runs every admitted request to its end, with no time-slicing turns; `--no-spec` also drops
+the speculative batches whose last request pauses "to go on alone" and the copy steps, at about half
+the decode speed. For the copy-draft hang alone, `--setenv DSGB10_COPY=0` is the narrower workaround:
+it turns off only the copy steps and keeps the speculative drafts and their decode speed.
+
 ## Status
 
 The rows are in the order the work was done, and each gives its figures as they were measured then, so
