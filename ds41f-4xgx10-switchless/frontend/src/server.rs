@@ -1692,59 +1692,142 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
         }
-        let pace_ms: u64 = std::env::var("DSGB10_SSE_PACE_MS")
+        let pace_cap_ms: f64 = std::env::var("DSGB10_SSE_PACE_MS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(12);
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(24) as f64;
+        let mut pending: std::collections::VecDeque<(Event, Instant)> = std::collections::VecDeque::new();
         let mut last_send: Option<Instant> = None;
+        let mut last_step_at: Option<Instant> = None;
+        let mut cur_burst: f64 = 0.0;
+        let mut step_ema_ms: f64 = 38.0;
+        let mut burst_ema: f64 = 2.0;
+        let mut next_send: tokio::time::Instant = tokio::time::Instant::now();
         let mut out = Vec::new();
+        let mut finished: Option<Result<End, String>> = None;
         loop {
-            let end = tokio::select! {
+            // If stream is finished, flush all pending events immediately without pacing.
+            if let Some(end) = finished.take() {
+                while let Some((ev, _)) = pending.pop_front() {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                match end {
+                    Ok(end) => {
+                        send_all(&tx, wire.finish(&end)).await;
+                    }
+                    Err(e) => {
+                        send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
+                    }
+                }
+                break;
+            }
+            if pace_cap_ms <= 0.0 {
+                let end = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    end = gen.next(&mut out) => end,
+                };
+                let mut lp_once = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
+                    Some(std::mem::take(&mut gen.stream_logprobs))
+                } else {
+                    None
+                };
+                for d in out.drain(..) {
+                    let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
+                    if !send_all(&tx, wire.delta_with_logprobs(d, lp)).await {
+                        return;
+                    }
+                }
+                if end.is_some() {
+                    finished = end;
+                }
+                continue;
+            }
+            tokio::select! {
                 biased;
                 _ = tx.closed() => return, // client disconnected: drop gen to cancel immediately
-                end = gen.next(&mut out) => end,
-            };
-            let lp_batch = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
-                Some(std::mem::take(&mut gen.stream_logprobs))
-            } else {
-                None
-            };
-            let mut lp_once = lp_batch;
-            for d in out.drain(..) {
-                let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
-                let events = wire.delta_with_logprobs(d, lp);
-                if !events.is_empty() {
-                    // Bounded SSE burst pacer: smooth speculative bursts (3-7 tokens arriving in microseconds)
-                    // across the inter-step interval. Never delays the first token, flushes immediately on
-                    // stream completion, and drops spacing to 2 ms on large copy-draft bursts (>8 queued).
-                    if pace_ms > 0 && end.is_none() {
-                        if let Some(prev) = last_send {
-                            let target_ms = if gen.rx.len() > 8 { pace_ms.min(2) } else { pace_ms };
-                            let gap = Duration::from_millis(target_ms);
-                            if let Some(wait) = gap.checked_sub(prev.elapsed()) {
-                                tokio::select! {
-                                    biased;
-                                    _ = tx.closed() => return,
-                                    _ = tokio::time::sleep(wait) => {}
-                                }
-                            }
+                end = gen.next(&mut out) => {
+                    let now = Instant::now();
+                    let mut lp_once = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
+                        Some(std::mem::take(&mut gen.stream_logprobs))
+                    } else {
+                        None
+                    };
+                    let mut urgent = false;
+                    let mut added = 0usize;
+                    for d in out.drain(..) {
+                        if matches!(d, Delta::ToolCallStart(_, _)) {
+                            urgent = true;
+                        }
+                        let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
+                        for ev in wire.delta_with_logprobs(d, lp) {
+                            pending.push_back((ev, now));
+                            added += 1;
                         }
                     }
-                    if !send_all(&tx, events).await {
-                        return; // client gone; dropping gen cancels the request
+                    if added > 0 {
+                        match last_step_at {
+                            Some(prev) => {
+                                let dt_ms = prev.elapsed().as_secs_f64() * 1e3;
+                                if dt_ms > 8.0 {
+                                    // New verify step arrived; update EMA (ignore prefill pauses >120 ms).
+                                    if dt_ms <= 120.0 {
+                                        step_ema_ms = 0.8 * step_ema_ms + 0.2 * dt_ms;
+                                    }
+                                    if cur_burst > 0.0 {
+                                        burst_ema = 0.8 * burst_ema + 0.2 * cur_burst;
+                                    }
+                                    cur_burst = added as f64;
+                                    last_step_at = Some(now);
+                                } else {
+                                    cur_burst += added as f64;
+                                }
+                            }
+                            None => {
+                                last_step_at = Some(now);
+                                cur_burst = added as f64;
+                            }
+                        }
+                        if last_send.is_none() || urgent {
+                            next_send = tokio::time::Instant::now();
+                        } else if pending.len() == added {
+                            // Queue was empty: schedule next send relative to last_send.
+                            let target_ms = if pending.len() > 8 {
+                                2.0
+                            } else {
+                                (step_ema_ms / burst_ema.max(1.0)).clamp(6.0, pace_cap_ms)
+                            };
+                            let gap = Duration::from_secs_f64(target_ms / 1e3);
+                            let wait = gap.saturating_sub(last_send.unwrap().elapsed());
+                            next_send = tokio::time::Instant::now() + wait;
+                        }
                     }
-                    last_send = Some(Instant::now());
+                    if end.is_some() {
+                        finished = end;
+                    }
                 }
-            }
-            match end {
-                None => continue,
-                Some(Ok(end)) => {
-                    send_all(&tx, wire.finish(&end)).await;
-                    break;
-                }
-                Some(Err(e)) => {
-                    send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
-                    break;
+                _ = tokio::time::sleep_until(next_send), if !pending.is_empty() => {
+                    if let Some((ev, _enqueued)) = pending.pop_front() {
+                        if tx.send(ev).await.is_err() {
+                            return;
+                        }
+                        let sent_at = Instant::now();
+                        last_send = Some(sent_at);
+                        if let Some((_, front_ts)) = pending.front() {
+                            // Cap max intentional hold at 35 ms; drain copy-draft bursts (>8 queued) at 2 ms.
+                            let age_ms = front_ts.elapsed().as_secs_f64() * 1e3;
+                            let target_ms = if age_ms >= 35.0 {
+                                0.0
+                            } else if pending.len() > 8 {
+                                2.0
+                            } else {
+                                (step_ema_ms / burst_ema.max(1.0)).clamp(6.0, pace_cap_ms)
+                            };
+                            next_send = tokio::time::Instant::now() + Duration::from_secs_f64(target_ms / 1e3);
+                        }
+                    }
                 }
             }
         }

@@ -553,9 +553,9 @@ class Server {
     while (!g_stop) {
       sweep();
       Event e;
-      if (yield_decode_ && !rot_.empty()) {
-        yield_decode_ = false;
-        grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 150) : 0;
+      const bool should_yield = std::exchange(yield_decode_, false);
+      if (should_yield && !rot_.empty()) {
+        grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 100) : 0;
         run();
         grace_until_ = 0;
       } else if (!ready_.empty()) {
@@ -1027,27 +1027,32 @@ class Server {
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
     const bool had_decoders = !rot_.empty();
     const bool did_prefill = it->n - it->q > o_.small_rows;
-    while (!chunk(*it)) {
+    while (!chunk(*it, had_decoders)) {
     }
     settle(it);  // it decodes in the next run, first
     if (had_decoders && did_prefill && o_.weave_ms > 0) yield_decode_ = true;
   }
 
   // Adaptive chunk size: full prefill_rows when idle, bounded weave_rows when active decodes exist.
-  int active_chunk_rows() const {
-    return (o_.weave_ms > 0 && o_.ced && o_.weave_rows > 0 && !rot_.empty())
+  int active_chunk_rows(bool has_decoders) const {
+    return (o_.weave_ms > 0 && o_.ced && o_.weave_rows > 0 && has_decoders)
                ? std::min(o_.weave_rows, o_.prefill_rows)
                : o_.prefill_rows;
   }
 
   // A read that runs whole, at once (prefill first, as every read did before the interleave): one of a
-  // single chunk (the others wait ~200 ms when adaptive weaving is active), one with images (their
+  // single chunk (the others wait <200 ms when adaptive weaving is active), one with images (their
   // spans are the model's until the read ends), any with the interleave off. Without CED (--exact) every
   // read runs whole too: there a remainder of at most small_rows rows runs as a decode step, whose bits are
   // not the prefill path's, so the chunks' sizes would show in the reply.
-  bool whole(const Read& r) const {
-    return o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty() || r.n - r.q <= active_chunk_rows();
+  bool whole(const Read& r, bool has_decoders) const {
+    if (o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty()) return true;
+    if (ws_.decode_due && has_decoders) return false;
+    return r.n - r.q <= active_chunk_rows(has_decoders);
   }
+  bool whole(const Read& r) const { return whole(r, !rot_.empty()); }
+
+  bool pending_admission() const { return !ready_.empty() || !wait_.empty() || io_.submit_waiting(); }
 
   // With reads in progress: a chunk of one of them, then a run of the requests decoding that the
   // interleave pauses after weave_ms (run, due), and so on (weave.h: which read, and what is next); the
@@ -1058,8 +1063,9 @@ class Server {
       run();
       return;
     }
-    const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows());
-    if (chunk(*it)) settle(it);
+    const bool has_decoders = !rot_.empty();
+    const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows(has_decoders));
+    if (chunk(*it, has_decoders)) settle(it);
   }
 
   // A read that is over (chunk said so, or its client cancelled): its first token, and the flight decodes
@@ -1264,7 +1270,7 @@ class Server {
   // The next chunk of r's read, of at most prefill_rows rows; a short remainder as one step. With it, at
   // once, what may not be parted from it (weave.h). True when the read is over: its last chunk ran (its
   // sample: r.first), or its client cancelled.
-  bool chunk(Read& r) {
+  bool chunk(Read& r, bool has_decoders) {
     Flight& f = r.f;
     const std::vector<int32_t>& prompt = r.prompt();
     const int n = r.n, s = r.slot, lvl = reuse_exact();
@@ -1278,7 +1284,7 @@ class Server {
     for (;;) {
       if (Io::cancelled(f.rq)) return true;
       const int pos = r.pos;
-      const int cr = active_chunk_rows();
+      const int cr = active_chunk_rows(has_decoders);
       const weave::Piece pc = weave::piece(r, ws_.pf, cr, kReplay);
       const int R = pc.rows;
       const bool last = pc.last;
@@ -1524,8 +1530,9 @@ class Server {
           reads_.erase(rd);
           continue;
         }
-        if (!whole(*rd)) continue;  // a long one (the store lost the session): its chunks take their turns
-        while (!chunk(*rd)) {
+        const bool has_dec = !rot_.empty() || !fl.empty();
+        if (!whole(*rd, has_dec)) continue;  // a long one (the store lost the session): its chunks take their turns
+        while (!chunk(*rd, has_dec)) {
         }
         const bool on = end(*rd);
         f = std::move(rd->f);
@@ -1554,13 +1561,18 @@ class Server {
     }
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
-    // the interleave: with reads in progress the run pauses after weave_ms, for a read's next chunk
+    // the interleave: with reads in progress the run pauses after weave_ms, for a read's next chunk;
+    // on batched runs, broadcast a deterministic planned step budget so spec_batch_loop stops ahead-launching
+    // on the final planned step (zero wasted speculative steps per weave pause).
     weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
+    const int planned_steps = !reads_.empty() && o_.weave_ms > 0 ? std::max(2, (o_.weave_ms + 19) / 38)
+                              : grace_until_ > 0                 ? 2
+                                                                 : 0;
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
-    else decode_batch(fl, turns, why);
+    else decode_batch(fl, turns, why, planned_steps);
     weave_until_ = 0;
     // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is
-    if (!io_.submit_waiting()) ws_.ran();
+    if (!io_.submit_waiting() || grace_until_ > 0) ws_.ran();
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
@@ -1625,7 +1637,7 @@ class Server {
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
       const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
-      if (!ctl && grace_over && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
+      if (!ctl && grace_over && pending_admission() && admissible()) {  // a new request: this one pauses for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
       } else if (!ctl && due()) {  // the interleave: it pauses for a read's next chunk
@@ -1658,7 +1670,7 @@ class Server {
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
   // (spec_batch_loop, B3) when the server has them and the batch is small enough for a draft each; with
   // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
-  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why) {
+  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, int planned_steps = 0) {
     const int n = (int)fl.size();
     const bool drafts = o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
@@ -1683,6 +1695,7 @@ class Server {
     c.n = n;
     c.slot = e[0].slot;
     c.flags = o_.spec ? kBatchSolo : 0;
+    c.max_steps = drafts ? planned_steps : 0;
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;
@@ -1727,9 +1740,9 @@ class Server {
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
       const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
-      if (!(ctl & kCtlPause) && grace_over && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible())) {
+      if (!(ctl & kCtlPause) && grace_over && pending_admission() && (ends || gone > 0 || admissible())) {
         m_.set_ctl(ctl |= kCtlPause);
-      } else if (!(ctl & kCtlPause) && due()) {  // the interleave: the batch pauses for a read's next chunk
+      } else if (!(ctl & kCtlPause) && c.max_steps <= 0 && due()) {  // fallback wall-clock interleave pause
         m_.set_ctl(ctl |= kCtlPause);
         woven = true;
       }

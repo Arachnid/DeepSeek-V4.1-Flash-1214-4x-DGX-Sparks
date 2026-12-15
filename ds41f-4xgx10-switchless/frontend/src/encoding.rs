@@ -1478,19 +1478,18 @@ impl StreamParser {
             Phase::ExpectCall if self.pos >= rest.len() => {}
             Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
                 if self.call_open {
+                    // Truncated mid-invocation (e.g. max_tokens): flush any un-emitted string tail
+                    // without fabricating a closing `"` / `}` or incrementing `self.calls`, so
+                    // finish_reason stays `"length"` instead of claiming a completed tool call.
                     if self.streaming_str_param && self.stream_param_pos < rest.len() {
                         let tail = &rest[self.stream_param_pos..];
                         if !tail.is_empty() {
                             out.push(Delta::ToolCallArgs(self.calls, json_escape_inner(tail)));
                         }
-                        out.push(Delta::ToolCallArgs(self.calls, "\"".into()));
                         self.streaming_str_param = false;
                     }
-                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
-                    out.push(Delta::ToolCallEnd(self.calls));
                     self.call_open = false;
                     self.seen_params.clear();
-                    self.calls += 1;
                 } else {
                     // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
                     let raw = self.unparsed(&rest);
@@ -1616,6 +1615,21 @@ impl StreamParser {
             return false;
         }
         n < 2 || stops.iter().any(|s| s.starts_with(&gap[2..]) || gap[2..].starts_with(s))
+    }
+
+    /// Abort an already-opened incremental tool call on malformed grammar without fabricating a
+    /// completed call or duplicating already-streamed fragments as plain content.
+    fn abort_open_call(&mut self) {
+        self.call_open = false;
+        self.streaming_str_param = false;
+        self.seen_params.clear();
+        self.buf.clear();
+        self.pos = 0;
+        self.scan = 0;
+        self.auth_think_end.clear();
+        self.auth_eos.clear();
+        self.auth_dsml.clear();
+        self.phase = Phase::Raw;
     }
 
     fn fail(&mut self, out: &mut Vec<Delta>) {
@@ -1768,7 +1782,11 @@ impl StreamParser {
                     if self.call_open {
                         if !self.streaming_str_param {
                             if let Some((pname, is_str, consumed)) = match_param_header(&self.buf[self.pos..]) {
-                                if is_str && !self.seen_params.iter().any(|k| k == &pname) {
+                                if self.seen_params.iter().any(|k| k == &pname) {
+                                    self.abort_open_call();
+                                    return;
+                                }
+                                if is_str {
                                     let sep = if self.param_count > 0 { ", " } else { "" };
                                     out.push(Delta::ToolCallArgs(
                                         self.calls,
@@ -1784,12 +1802,15 @@ impl StreamParser {
                             match self.find_stop(&[PARAM_END]) {
                                 Some((p, s)) => {
                                     let seg = &self.buf[self.stream_param_pos..p];
-                                    let val_end = if seg.ends_with("<\n") {
-                                        seg.len() - 2
+                                    let Some(val_end) = (if seg.ends_with("<\n") {
+                                        Some(seg.len() - 2)
                                     } else if seg.ends_with('<') {
-                                        seg.len() - 1
+                                        Some(seg.len() - 1)
                                     } else {
-                                        seg.len()
+                                        None
+                                    }) else {
+                                        self.abort_open_call();
+                                        return;
                                     };
                                     let tail = &seg[..val_end];
                                     let frag = if tail.is_empty() {
@@ -1827,24 +1848,21 @@ impl StreamParser {
                         match self.find_stop(&[PARAM_END]) {
                             Some((p, s)) => {
                                 let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
-                                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
-                                    out.push(Delta::ToolCallEnd(self.calls));
-                                    self.call_open = false;
-                                    self.seen_params.clear();
-                                    self.calls += 1;
-                                    self.fail(out);
-                                    continue;
+                                    self.abort_open_call();
+                                    return;
                                 };
-                                if !self.seen_params.iter().any(|k| k == &pname) {
-                                    let sep = if self.param_count > 0 { ", " } else { "" };
-                                    let val_json = if flag == "true" { to_json(&Value::String(value)) } else { value };
-                                    out.push(Delta::ToolCallArgs(
-                                        self.calls,
-                                        format!("{sep}{}: {val_json}", to_json(&Value::String(pname.clone()))),
-                                    ));
-                                    self.seen_params.push(pname);
-                                    self.param_count += 1;
+                                if self.seen_params.iter().any(|k| k == &pname) {
+                                    self.abort_open_call();
+                                    return;
                                 }
+                                let sep = if self.param_count > 0 { ", " } else { "" };
+                                let val_json = if flag == "true" { to_json(&Value::String(value)) } else { value };
+                                out.push(Delta::ToolCallArgs(
+                                    self.calls,
+                                    format!("{sep}{}: {val_json}", to_json(&Value::String(pname.clone()))),
+                                ));
+                                self.seen_params.push(pname);
+                                self.param_count += 1;
                                 self.pos = p + s.len();
                                 self.scan = self.pos;
                                 self.phase = Phase::AfterParam;
@@ -1877,11 +1895,8 @@ impl StreamParser {
                         Some((p, s)) => {
                             if &self.buf[self.pos..p] != ">\n" {
                                 if self.call_open {
-                                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
-                                    out.push(Delta::ToolCallEnd(self.calls));
-                                    self.call_open = false;
-                                    self.seen_params.clear();
-                                    self.calls += 1;
+                                    self.abort_open_call();
+                                    return;
                                 }
                                 self.fail(out);
                                 continue;
@@ -1907,11 +1922,8 @@ impl StreamParser {
                         None => {
                             if !self.gap_can_be_ok(&stops) {
                                 if self.call_open {
-                                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
-                                    out.push(Delta::ToolCallEnd(self.calls));
-                                    self.call_open = false;
-                                    self.seen_params.clear();
-                                    self.calls += 1;
+                                    self.abort_open_call();
+                                    return;
                                 }
                                 self.fail(out);
                                 continue;
@@ -2132,6 +2144,45 @@ mod tests {
         assert_eq!(parsed["path"], "/tmp/a.py");
         assert_eq!(parsed["content"], "def f(x):\n    return \"hi\" + str(x)\n");
         assert_eq!(parsed["count"], 3);
+    }
+
+    #[test]
+    fn stream_parser_incremental_tool_call_edge_cases() {
+        // 1. Truncation mid-parameter must NOT synthesize a completed call or increment tool_calls_seen()
+        let truncated = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">partial code";
+        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut deltas = Vec::new();
+        p.push(truncated, &mut deltas);
+        p.finish(&mut deltas);
+        assert_eq!(p.tool_calls_seen(), 0, "truncated tool call must not count as completed");
+        assert!(!deltas.iter().any(|d| matches!(d, Delta::ToolCallEnd(_))));
+
+        // 2. Angle brackets, escaped quotes, and multi-call output reconstruct byte-identically
+        let calls = render_tool_calls(&[
+            (json!("write_file"), json!({"path": "/tmp/a.py", "content": "if a < b and x > y:\n    print(\"hi \\\"there\\\"\")\n"})),
+            (json!("run"), json!({"cmd": "python3 /tmp/a.py"})),
+        ]);
+        let mut p2 = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut d2 = Vec::new();
+        for ch in calls.chars() {
+            let mut b = [0u8; 4];
+            p2.push(ch.encode_utf8(&mut b), &mut d2);
+        }
+        p2.finish(&mut d2);
+        assert_eq!(p2.tool_calls_seen(), 2);
+        let mut args0 = String::new();
+        let mut args1 = String::new();
+        for d in d2 {
+            match d {
+                Delta::ToolCallArgs(0, f) => args0.push_str(&f),
+                Delta::ToolCallArgs(1, f) => args1.push_str(&f),
+                _ => {}
+            }
+        }
+        let v0: Value = serde_json::from_str(&args0).unwrap();
+        let v1: Value = serde_json::from_str(&args1).unwrap();
+        assert_eq!(v0["content"], "if a < b and x > y:\n    print(\"hi \\\"there\\\"\")\n");
+        assert_eq!(v1["cmd"], "python3 /tmp/a.py");
     }
 
     #[test]

@@ -435,6 +435,9 @@ impl Out {
     }
 
     fn close(&mut self, ev: &mut Vec<Value>) {
+        if let Some((index, _, _, _)) = self.open_tool.take() {
+            ev.push(json!({"type": "content_block_stop", "index": index}));
+        }
         let Some(kind) = self.open.take() else { return };
         let index = self.blocks.len() - 1;
         if kind == Kind::Thinking {
@@ -498,8 +501,8 @@ impl Out {
                 if let Some((index, id, name, args)) = self.open_tool.take() {
                     if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&args) {
                         self.blocks[index]["input"] = input;
+                        self.written.push((id, name, args));
                     }
-                    self.written.push((id, name, args));
                     ev.push(json!({"type": "content_block_stop", "index": index}));
                 }
             }

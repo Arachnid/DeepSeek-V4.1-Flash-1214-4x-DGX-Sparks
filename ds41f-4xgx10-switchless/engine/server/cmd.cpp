@@ -984,7 +984,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   for (int k = 0; k < n; ++k) any_live |= live[k] != 0;
   if (any_live) {
     launch(true, false);
-    if (c.ahead && fits()) launch(false, true);
+    if (c.ahead && (c.max_steps <= 0 || n_launch < c.max_steps) && fits()) launch(false, true);
   }
   uint64_t prev_id = 0;
   int prev_R = 0;
@@ -1081,7 +1081,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
-      if (!stop && (o.ctl & kCtlPause)) stop = true, d.why = kEndPause;
+      if (!stop && ((o.ctl & kCtlPause) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, d.why = kEndPause;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
@@ -1141,7 +1141,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       launch(false, false);
       late_rows(q.back());
     }
-    if (c.ahead && !sw_exit && q.size() == 1 && fits()) launch(false, true);
+    if (c.ahead && !sw_exit && (c.max_steps <= 0 || n_launch < c.max_steps) && q.size() == 1 && fits()) launch(false, true);
     g_t_launch.push_back(now_s());
   }
   m.use_slot(slot0);

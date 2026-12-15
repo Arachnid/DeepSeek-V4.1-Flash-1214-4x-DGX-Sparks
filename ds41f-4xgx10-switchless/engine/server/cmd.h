@@ -101,6 +101,7 @@ struct Cmd {
   int32_t n_stop = 0;   // kCmdDecode: ids that end the loop
   int32_t stop[kMaxStop] = {};
   int32_t ahead = 1;       // kCmdDecode: queue the next step before the current one ends (0: diagnostics)
+  int32_t max_steps = 0;   // kCmdSpecBatch: planned step budget for woven runs (0: unbounded; stops ahead-launch cleanly)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
   int32_t handle = -1;     // the session whose window snapshots are taken
