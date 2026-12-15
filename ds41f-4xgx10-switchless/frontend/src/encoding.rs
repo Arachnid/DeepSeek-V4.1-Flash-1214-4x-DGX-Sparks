@@ -1285,6 +1285,31 @@ pub fn parse_message_from_completion_text(text: &str, mode: ThinkingMode, enc: E
 
 // ------------------------------------------------------------------ streaming parser
 
+/// Escape a string slice as JSON string contents (without outer quotes).
+fn json_escape_inner(s: &str) -> String {
+    let j = to_json(&Value::String(s.to_string()));
+    j[1..j.len() - 1].to_string()
+}
+
+/// Match the opening header of a DSML parameter: ` name="<pname>" string="(true|false)">`.
+/// Returns `(pname, is_str, bytes_consumed)` as soon as the header is complete.
+fn match_param_header(s: &str) -> Option<(String, bool, usize)> {
+    let rest = s.strip_prefix(" name=\"")?;
+    let mut from = 0;
+    while let Some(p) = rest[from..].find("\" string=\"") {
+        let name_end = from + p;
+        let after = &rest[name_end + 10..];
+        for (flag, is_str) in [("true", true), ("false", false)] {
+            if after.starts_with(flag) && after[flag.len()..].starts_with("\">") {
+                let consumed = " name=\"".len() + name_end + 10 + flag.len() + 2;
+                return Some((rest[..name_end].to_string(), is_str, consumed));
+            }
+        }
+        from = name_end + 1;
+    }
+    None
+}
+
 /// What the model has said so far, split the way the API reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -1292,6 +1317,10 @@ pub enum Delta {
     Content(String),
     /// A complete tool call: (index, name, arguments JSON).
     ToolCall(usize, String, String),
+    /// Incremental tool-call streaming (enabled on live SSE streams):
+    ToolCallStart(usize, String),
+    ToolCallArgs(usize, String),
+    ToolCallEnd(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1345,6 +1374,13 @@ pub struct StreamParser {
     /// When true, structural markers (</think>, EOS, ｜DSML｜) only match at byte offsets that
     /// originated from their actual special-token IDs (ordinary BPE spellings remain content).
     provenance: bool,
+    /// When true, stream tool-call headers and string parameter values incrementally as they decode.
+    stream_tools: bool,
+    call_open: bool,
+    param_count: usize,
+    streaming_str_param: bool,
+    stream_param_pos: usize,
+    seen_params: Vec<String>,
     auth_think_end: Vec<usize>,
     auth_eos: Vec<usize>,
     auth_dsml: Vec<usize>,
@@ -1358,16 +1394,21 @@ impl StreamParser {
 
     /// `tools = false`: DSML in the output is plain content (the request offered no tools).
     pub fn with_tools(mode: ThinkingMode, tools: bool) -> Self {
-        Self::build(mode, tools, false)
+        Self::build(mode, tools, false, false)
     }
 
     /// Live HTTP streaming parser: requires authenticated special-token provenance for structural
     /// delimiters (`</think>`, EOS, `｜DSML｜`).
     pub fn with_tools_provenance(mode: ThinkingMode, tools: bool) -> Self {
-        Self::build(mode, tools, true)
+        Self::build(mode, tools, true, false)
     }
 
-    fn build(mode: ThinkingMode, tools: bool, provenance: bool) -> Self {
+    /// Live HTTP SSE parser with incremental DSML tool-call argument streaming.
+    pub fn with_tools_streaming(mode: ThinkingMode, tools: bool, stream_tools: bool) -> Self {
+        Self::build(mode, tools, true, stream_tools)
+    }
+
+    fn build(mode: ThinkingMode, tools: bool, provenance: bool, stream_tools: bool) -> Self {
         StreamParser {
             tools,
             phase: if mode == ThinkingMode::Thinking {
@@ -1384,6 +1425,12 @@ impl StreamParser {
             name: String::new(),
             args: Vec::new(),
             provenance,
+            stream_tools,
+            call_open: false,
+            param_count: 0,
+            streaming_str_param: false,
+            stream_param_pos: 0,
+            seen_params: Vec::new(),
             auth_think_end: Vec::new(),
             auth_eos: Vec::new(),
             auth_dsml: Vec::new(),
@@ -1430,10 +1477,26 @@ impl StreamParser {
             // Cut off right after a complete call (or the block marker): parse_tool_calls accepts that.
             Phase::ExpectCall if self.pos >= rest.len() => {}
             Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
-                // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
-                let raw = self.unparsed(&rest);
-                if !raw.trim().is_empty() && !CALLS_END.starts_with(raw.trim_start_matches(['>', '\n'])) {
-                    out.push(Delta::Content(raw));
+                if self.call_open {
+                    if self.streaming_str_param && self.stream_param_pos < rest.len() {
+                        let tail = &rest[self.stream_param_pos..];
+                        if !tail.is_empty() {
+                            out.push(Delta::ToolCallArgs(self.calls, json_escape_inner(tail)));
+                        }
+                        out.push(Delta::ToolCallArgs(self.calls, "\"".into()));
+                        self.streaming_str_param = false;
+                    }
+                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
+                    out.push(Delta::ToolCallEnd(self.calls));
+                    self.call_open = false;
+                    self.seen_params.clear();
+                    self.calls += 1;
+                } else {
+                    // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
+                    let raw = self.unparsed(&rest);
+                    if !raw.trim().is_empty() && !CALLS_END.starts_with(raw.trim_start_matches(['>', '\n'])) {
+                        out.push(Delta::Content(raw));
+                    }
                 }
             }
             _ => {}
@@ -1675,9 +1738,24 @@ impl StreamParser {
                         };
                         self.name = name;
                         if s == PARAM_START {
+                            if self.stream_tools {
+                                out.push(Delta::ToolCallStart(self.calls, std::mem::take(&mut self.name)));
+                                out.push(Delta::ToolCallArgs(self.calls, "{".into()));
+                                self.call_open = true;
+                                self.param_count = 0;
+                                self.streaming_str_param = false;
+                                self.seen_params.clear();
+                            }
                             self.pos = p + s.len();
                             self.scan = self.pos;
                             self.phase = Phase::Param;
+                        } else if self.stream_tools {
+                            out.push(Delta::ToolCallStart(self.calls, std::mem::take(&mut self.name)));
+                            out.push(Delta::ToolCallArgs(self.calls, "{}".into()));
+                            out.push(Delta::ToolCallEnd(self.calls));
+                            self.calls += 1;
+                            self.consume(p + s.len());
+                            self.phase = Phase::ExpectCall;
                         } else {
                             self.emit_call(out);
                             self.consume(p + s.len());
@@ -1686,28 +1764,125 @@ impl StreamParser {
                     }
                     None => return,
                 },
-                Phase::Param => match self.find_stop(&[PARAM_END]) {
-                    Some((p, s)) => {
-                        let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
-                            self.fail(out);
-                            continue;
-                        };
-                        if self.args.iter().any(|(k, _, _)| *k == pname) {
-                            self.fail(out);
-                            continue;
+                Phase::Param => {
+                    if self.call_open {
+                        if !self.streaming_str_param {
+                            if let Some((pname, is_str, consumed)) = match_param_header(&self.buf[self.pos..]) {
+                                if is_str && !self.seen_params.iter().any(|k| k == &pname) {
+                                    let sep = if self.param_count > 0 { ", " } else { "" };
+                                    out.push(Delta::ToolCallArgs(
+                                        self.calls,
+                                        format!("{sep}{}: \"", to_json(&Value::String(pname.clone()))),
+                                    ));
+                                    self.seen_params.push(pname);
+                                    self.streaming_str_param = true;
+                                    self.stream_param_pos = self.pos + consumed;
+                                }
+                            }
                         }
-                        self.args.push((pname, value, flag));
-                        self.pos = p + s.len();
-                        self.scan = self.pos;
-                        self.phase = Phase::AfterParam;
+                        if self.streaming_str_param {
+                            match self.find_stop(&[PARAM_END]) {
+                                Some((p, s)) => {
+                                    let seg = &self.buf[self.stream_param_pos..p];
+                                    let val_end = if seg.ends_with("<\n") {
+                                        seg.len() - 2
+                                    } else if seg.ends_with('<') {
+                                        seg.len() - 1
+                                    } else {
+                                        seg.len()
+                                    };
+                                    let tail = &seg[..val_end];
+                                    let frag = if tail.is_empty() {
+                                        "\"".to_string()
+                                    } else {
+                                        format!("{}\"", json_escape_inner(tail))
+                                    };
+                                    out.push(Delta::ToolCallArgs(self.calls, frag));
+                                    self.param_count += 1;
+                                    self.streaming_str_param = false;
+                                    self.pos = p + s.len();
+                                    self.scan = self.pos;
+                                    self.phase = Phase::AfterParam;
+                                    continue;
+                                }
+                                None => {
+                                    // Hold back enough bytes so we never split `<\n/｜DSML｜ parameter`.
+                                    let hold = PARAM_END.len() + 2;
+                                    if self.buf.len() > self.stream_param_pos + hold {
+                                        let mut safe_end = self.buf.len() - hold;
+                                        while safe_end > self.stream_param_pos && !self.buf.is_char_boundary(safe_end) {
+                                            safe_end -= 1;
+                                        }
+                                        if safe_end > self.stream_param_pos {
+                                            let chunk = &self.buf[self.stream_param_pos..safe_end];
+                                            out.push(Delta::ToolCallArgs(self.calls, json_escape_inner(chunk)));
+                                            self.stream_param_pos = safe_end;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        // Non-string parameter (`string="false"`): emit whole once PARAM_END arrives.
+                        match self.find_stop(&[PARAM_END]) {
+                            Some((p, s)) => {
+                                let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
+                                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
+                                    out.push(Delta::ToolCallEnd(self.calls));
+                                    self.call_open = false;
+                                    self.seen_params.clear();
+                                    self.calls += 1;
+                                    self.fail(out);
+                                    continue;
+                                };
+                                if !self.seen_params.iter().any(|k| k == &pname) {
+                                    let sep = if self.param_count > 0 { ", " } else { "" };
+                                    let val_json = if flag == "true" { to_json(&Value::String(value)) } else { value };
+                                    out.push(Delta::ToolCallArgs(
+                                        self.calls,
+                                        format!("{sep}{}: {val_json}", to_json(&Value::String(pname.clone()))),
+                                    ));
+                                    self.seen_params.push(pname);
+                                    self.param_count += 1;
+                                }
+                                self.pos = p + s.len();
+                                self.scan = self.pos;
+                                self.phase = Phase::AfterParam;
+                            }
+                            None => return,
+                        }
+                    } else {
+                        match self.find_stop(&[PARAM_END]) {
+                            Some((p, s)) => {
+                                let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
+                                    self.fail(out);
+                                    continue;
+                                };
+                                if self.args.iter().any(|(k, _, _)| *k == pname) {
+                                    self.fail(out);
+                                    continue;
+                                }
+                                self.args.push((pname, value, flag));
+                                self.pos = p + s.len();
+                                self.scan = self.pos;
+                                self.phase = Phase::AfterParam;
+                            }
+                            None => return,
+                        }
                     }
-                    None => return,
-                },
+                }
                 Phase::AfterParam => {
                     let stops = [PARAM_START, CALL_END];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if &self.buf[self.pos..p] != ">\n" {
+                                if self.call_open {
+                                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
+                                    out.push(Delta::ToolCallEnd(self.calls));
+                                    self.call_open = false;
+                                    self.seen_params.clear();
+                                    self.calls += 1;
+                                }
                                 self.fail(out);
                                 continue;
                             }
@@ -1715,6 +1890,14 @@ impl StreamParser {
                                 self.pos = p + s.len();
                                 self.scan = self.pos;
                                 self.phase = Phase::Param;
+                            } else if self.call_open {
+                                out.push(Delta::ToolCallArgs(self.calls, "}".into()));
+                                out.push(Delta::ToolCallEnd(self.calls));
+                                self.call_open = false;
+                                self.seen_params.clear();
+                                self.calls += 1;
+                                self.consume(p + s.len());
+                                self.phase = Phase::ExpectCall;
                             } else {
                                 self.emit_call(out);
                                 self.consume(p + s.len());
@@ -1723,6 +1906,13 @@ impl StreamParser {
                         }
                         None => {
                             if !self.gap_can_be_ok(&stops) {
+                                if self.call_open {
+                                    out.push(Delta::ToolCallArgs(self.calls, "}".into()));
+                                    out.push(Delta::ToolCallEnd(self.calls));
+                                    self.call_open = false;
+                                    self.seen_params.clear();
+                                    self.calls += 1;
+                                }
                                 self.fail(out);
                                 continue;
                             }
@@ -1858,6 +2048,7 @@ mod tests {
                 Delta::Reasoning(s) => r.push_str(&s),
                 Delta::Content(s) => c.push_str(&s),
                 Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) | Delta::ToolCallEnd(_) => {}
             }
         }
         assert_eq!(r, whole.reasoning_content);
@@ -1899,6 +2090,48 @@ mod tests {
                 THINK_END,
             ]
         );
+    }
+
+    #[test]
+    fn stream_parser_incremental_tool_calls() {
+        let calls = render_tool_calls(&[(
+            json!("write_file"),
+            json!({"path": "/tmp/a.py", "content": "def f(x):\n    return \"hi\" + str(x)\n", "count": 3}),
+        )]);
+        let text = format!("Writing file.{calls}");
+        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut deltas = Vec::new();
+        // Feed 1 char at a time to exercise incremental escaping & holdback boundaries.
+        for ch in text.chars() {
+            let mut b = [0u8; 4];
+            p.push(ch.encode_utf8(&mut b), &mut deltas);
+        }
+        p.finish(&mut deltas);
+        let mut content = String::new();
+        let mut name = String::new();
+        let mut args = String::new();
+        let mut arg_chunks = 0usize;
+        let mut ended = false;
+        for d in deltas {
+            match d {
+                Delta::Content(s) => content.push_str(&s),
+                Delta::ToolCallStart(0, n) => name = n,
+                Delta::ToolCallArgs(0, f) => {
+                    args.push_str(&f);
+                    arg_chunks += 1;
+                }
+                Delta::ToolCallEnd(0) => ended = true,
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        assert_eq!(content, "Writing file.");
+        assert_eq!(name, "write_file");
+        assert!(ended);
+        assert!(arg_chunks >= 5, "expected incremental argument deltas, got {arg_chunks}");
+        let parsed: Value = serde_json::from_str(&args).expect("valid streamed JSON arguments");
+        assert_eq!(parsed["path"], "/tmp/a.py");
+        assert_eq!(parsed["content"], "def f(x):\n    return \"hi\" + str(x)\n");
+        assert_eq!(parsed["count"], 3);
     }
 
     #[test]

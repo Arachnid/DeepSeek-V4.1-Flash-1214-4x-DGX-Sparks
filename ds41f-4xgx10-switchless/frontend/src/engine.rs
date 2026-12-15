@@ -74,15 +74,17 @@ impl EngineClient {
     /// Send a request (its req_id is assigned here). Events arrive on the receiver; the last one is
     /// always Done.
     pub fn submit(&self, mut s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
-        s.req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
+        let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
+        s.req_id = req_id;
+        let n_top = if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 };
+        // Encode the submit frame (including large prompts and image row buffers) before locking
+        // `conn`, so encoding never blocks incoming token dispatch for other active sessions.
+        let encoded = Frame::Submit(s).encode();
         let (tx, rx) = mpsc::unbounded_channel();
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
-        let req_id = s.req_id;
-        c.pending.insert(req_id, Pending { tx, n_top: if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 } });
-        // encoded from the request itself, which is dropped with it: a request with images carries their
-        // rows (10 KiB each), and a clone here was one more copy of them
-        if wtx.send(Frame::Submit(s).encode()).is_err() {
+        c.pending.insert(req_id, Pending { tx, n_top });
+        if wtx.send(encoded).is_err() {
             c.pending.remove(&req_id);
             return Err("engine not connected".into());
         }

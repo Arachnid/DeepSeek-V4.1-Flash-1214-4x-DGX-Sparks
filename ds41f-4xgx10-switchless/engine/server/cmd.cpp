@@ -781,7 +781,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   int n_launch = 0;
   if (copy && ext) {
     src[0] = ext;
-  } else if (copy) {
+  } else if (copy && (n == 1 || kn.shared > 0)) {
     own.resize(n);
     for (int k = 0; k < n; ++k)
       if (e[k].max_new >= 1 && e[k].pos0 < e[k].limit && copy_init(m, e[k].slot, e[k].pos0, e[k].token, own[k])) src[k] = &own[k];

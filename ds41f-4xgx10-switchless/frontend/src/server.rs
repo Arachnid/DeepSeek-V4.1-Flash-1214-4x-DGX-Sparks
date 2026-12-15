@@ -1283,7 +1283,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_provenance(p.mode, p.tools),
+        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1414,7 +1414,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_provenance(p.mode, p.tools),
+        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1536,6 +1536,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
             Delta::Reasoning(s) => reasoning.push_str(&s),
             Delta::Content(s) => content.push_str(&s),
             Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
+            Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) | Delta::ToolCallEnd(_) => {}
         }
     }
     let mut message = json!({"role": "assistant",
@@ -1613,6 +1614,13 @@ impl Wire for OpenAiWire {
             Delta::ToolCall(i, name, args) => {
                 json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, args)]})
             }
+            Delta::ToolCallStart(i, name) => {
+                json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, String::new())]})
+            }
+            Delta::ToolCallArgs(i, frag) => {
+                json!({"tool_calls": [{"index": i, "function": {"arguments": frag}}]})
+            }
+            Delta::ToolCallEnd(_) => return Vec::new(),
         };
         let lp_val = match lp {
             Some(v) if !v.is_empty() => json!({"content": v}),
@@ -1684,9 +1692,18 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
         }
+        let pace_ms: u64 = std::env::var("DSGB10_SSE_PACE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12);
+        let mut last_send: Option<Instant> = None;
         let mut out = Vec::new();
         loop {
-            let end = gen.next(&mut out).await;
+            let end = tokio::select! {
+                biased;
+                _ = tx.closed() => return, // client disconnected: drop gen to cancel immediately
+                end = gen.next(&mut out) => end,
+            };
             let lp_batch = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
                 Some(std::mem::take(&mut gen.stream_logprobs))
             } else {
@@ -1695,8 +1712,28 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
             let mut lp_once = lp_batch;
             for d in out.drain(..) {
                 let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
-                if !send_all(&tx, wire.delta_with_logprobs(d, lp)).await {
-                    return; // client gone; dropping gen cancels the request
+                let events = wire.delta_with_logprobs(d, lp);
+                if !events.is_empty() {
+                    // Bounded SSE burst pacer: smooth speculative bursts (3-7 tokens arriving in microseconds)
+                    // across the inter-step interval. Never delays the first token, flushes immediately on
+                    // stream completion, and drops spacing to 2 ms on large copy-draft bursts (>8 queued).
+                    if pace_ms > 0 && end.is_none() {
+                        if let Some(prev) = last_send {
+                            let target_ms = if gen.rx.len() > 8 { pace_ms.min(2) } else { pace_ms };
+                            let gap = Duration::from_millis(target_ms);
+                            if let Some(wait) = gap.checked_sub(prev.elapsed()) {
+                                tokio::select! {
+                                    biased;
+                                    _ = tx.closed() => return,
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            }
+                        }
+                    }
+                    if !send_all(&tx, events).await {
+                        return; // client gone; dropping gen cancels the request
+                    }
+                    last_send = Some(Instant::now());
                 }
             }
             match end {

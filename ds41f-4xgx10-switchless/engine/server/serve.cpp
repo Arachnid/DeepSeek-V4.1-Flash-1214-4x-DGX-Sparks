@@ -553,7 +553,12 @@ class Server {
     while (!g_stop) {
       sweep();
       Event e;
-      if (!ready_.empty()) {
+      if (yield_decode_ && !rot_.empty()) {
+        yield_decode_ = false;
+        grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 150) : 0;
+        run();
+        grace_until_ = 0;
+      } else if (!ready_.empty()) {
         Request rq = std::move(ready_.front());
         ready_.pop_front();
         admit(std::move(rq));
@@ -1020,31 +1025,40 @@ class Server {
     it->f = std::move(f);
     begin(*it, {});
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
+    const bool had_decoders = !rot_.empty();
+    const bool did_prefill = it->n - it->q > o_.small_rows;
     while (!chunk(*it)) {
     }
     settle(it);  // it decodes in the next run, first
+    if (had_decoders && did_prefill && o_.weave_ms > 0) yield_decode_ = true;
+  }
+
+  // Adaptive chunk size: full prefill_rows when idle, bounded weave_rows when active decodes exist.
+  int active_chunk_rows() const {
+    return (o_.weave_ms > 0 && o_.ced && o_.weave_rows > 0 && !rot_.empty())
+               ? std::min(o_.weave_rows, o_.prefill_rows)
+               : o_.prefill_rows;
   }
 
   // A read that runs whole, at once (prefill first, as every read did before the interleave): one of a
-  // single chunk of prefill_rows (the others wait a second at most, as they did), one with images (their
+  // single chunk (the others wait ~200 ms when adaptive weaving is active), one with images (their
   // spans are the model's until the read ends), any with the interleave off. Without CED (--exact) every
   // read runs whole too: there a remainder of at most small_rows rows runs as a decode step, whose bits are
   // not the prefill path's, so the chunks' sizes would show in the reply.
   bool whole(const Read& r) const {
-    return o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty() || r.n - r.q <= o_.prefill_rows;
+    return o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty() || r.n - r.q <= active_chunk_rows();
   }
 
   // With reads in progress: a chunk of one of them, then a run of the requests decoding that the
   // interleave pauses after weave_ms (run, due), and so on (weave.h: which read, and what is next); the
   // loop takes the front-end's frames between the two, so a request that arrives waits for one chunk at
-  // most. Chunks keep prefill_rows: a chunk's cost is a pass over the weights plus its rows', so smaller
-  // chunks read slower (a read of 120k: 38 % more time in chunks of 2,048 rows).
+  // most.
   void weave() {
     if (ws_.decode_due) {
       run();
       return;
     }
-    const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), o_.prefill_rows);
+    const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows());
     if (chunk(*it)) settle(it);
   }
 
@@ -1264,7 +1278,8 @@ class Server {
     for (;;) {
       if (Io::cancelled(f.rq)) return true;
       const int pos = r.pos;
-      const weave::Piece pc = weave::piece(r, ws_.pf, o_.prefill_rows, kReplay);
+      const int cr = active_chunk_rows();
+      const weave::Piece pc = weave::piece(r, ws_.pf, cr, kReplay);
       const int R = pc.rows;
       const bool last = pc.last;
       Cmd c{};
@@ -1299,7 +1314,7 @@ class Server {
           const int rest = n - pos - R;
           // The next chunk's Engram lookups start now, when it comes next (weave.h): they run while this
           // chunk computes. A run of the requests decoding may come between the two; they are done by then.
-          c.next = pc.lookahead && (rest > o_.small_rows || ced || !step_ok) ? std::min(o_.prefill_rows, rest) : 0;
+          c.next = pc.lookahead && (rest > o_.small_rows || ced || !step_ok) ? std::min(cr, rest) : 0;
           for (int i = 0; i < c.n_snaps; ++i)
             if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
           issue(c);
@@ -1473,8 +1488,8 @@ class Server {
   bool due() const { return weave_until_ > 0 && now_s() >= weave_until_; }
   // A run's end `why` for flight f after `sampled` tokens, with its turn counted (weave.h): a turn that the
   // interleave paused (woven) goes on in the next run, until its tokens add up to a turn's.
-  uint32_t turn_end(Flight& f, bool turns, bool woven, int sampled, uint32_t why) const {
-    if (turns && woven && why == kPaused) return weave::turn_spent(f.turn, o_.slice, sampled) ? kTurn : kPaused;
+  uint32_t turn_end(Flight& f, bool turns, bool /*woven*/, int sampled, uint32_t why) const {
+    if (turns && why == kPaused) return weave::turn_spent(f.turn, o_.slice, sampled) ? kTurn : kPaused;
     f.turn = 0;
     return why;
   }
@@ -1609,7 +1624,8 @@ class Server {
       }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
-      if (!ctl && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
+      const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
+      if (!ctl && grace_over && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
       } else if (!ctl && due()) {  // the interleave: it pauses for a read's next chunk
@@ -1710,7 +1726,8 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      if (!(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible())) {
+      const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
+      if (!(ctl & kCtlPause) && grace_over && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible())) {
         m_.set_ctl(ctl |= kCtlPause);
       } else if (!(ctl & kCtlPause) && due()) {  // the interleave: the batch pauses for a read's next chunk
         m_.set_ctl(ctl |= kCtlPause);
@@ -1897,6 +1914,8 @@ class Server {
   Read* mark_read_ = nullptr;   // the read whose state operations the model's marks time (Model::mark)
   weave::Sched ws_;             // whose chunk is next, and when the requests decoding have a run
   double weave_until_ = 0;      // the interleave pauses the run in progress at this time (0: no pause)
+  double grace_until_ = 0;      // brief decode grace window after a whole() admission while arrivals queue
+  bool yield_decode_ = false;   // true after a whole() prefill so active decoders run before the next admission
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot
   std::set<uint64_t> flying_, later_;  // the sessions in flight; RELEASEs of them, applied at their end
@@ -1929,8 +1948,10 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
   if (o.weave_ms > 0 && o.ced)
-    std::printf("serve: prefill interleave: reads of more than %d rows run in chunks between the other requests' "
-                "work, %d ms of decode steps after each\n", o.prefill_rows, o.weave_ms);
+    std::printf("serve: prefill interleave: reads run in chunks (%d rows idle, %d rows while decoding), "
+                "%d ms of decode steps after each\n",
+                o.prefill_rows, o.weave_rows > 0 ? std::min(o.weave_rows, o.prefill_rows) : o.prefill_rows,
+                o.weave_ms);
   Server s(m, ring, wd, o, io, budget);
   s.load_kept();
   s.loop();

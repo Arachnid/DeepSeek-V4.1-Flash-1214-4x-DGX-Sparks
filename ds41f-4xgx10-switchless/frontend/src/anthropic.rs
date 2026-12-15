@@ -412,11 +412,13 @@ pub(crate) struct Out {
     calls: usize,
     /// the tool calls written since `take_calls` was last asked: (id, name, the model's arguments)
     written: Vec<(String, String, String)>,
+    /// incrementally streamed tool_use block currently open: (block_index, id, name, args_buf)
+    open_tool: Option<(usize, String, String, String)>,
 }
 
 impl Out {
     pub(crate) fn new(hex: &str, model: String) -> Self {
-        Out { id: format!("msg_{hex}"), model, blocks: Vec::new(), open: None, calls: 0, written: Vec::new() }
+        Out { id: format!("msg_{hex}"), model, blocks: Vec::new(), open: None, calls: 0, written: Vec::new(), open_tool: None }
     }
 
     /// The opaque signature of a thinking block. Nothing checks it: clients only keep it and send it
@@ -464,16 +466,42 @@ impl Out {
             Delta::Reasoning(s) => {
                 self.open(Kind::Thinking, &mut ev);
                 let index = self.blocks.len() - 1;
-                let b = &mut self.blocks[index]["thinking"];
-                *b = json!(format!("{}{s}", b.as_str().unwrap_or("")));
+                if let Value::String(dst) = &mut self.blocks[index]["thinking"] {
+                    dst.push_str(&s);
+                }
                 ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": s}}));
             }
             Delta::Content(s) => {
                 self.open(Kind::Text, &mut ev);
                 let index = self.blocks.len() - 1;
-                let b = &mut self.blocks[index]["text"];
-                *b = json!(format!("{}{s}", b.as_str().unwrap_or("")));
+                if let Value::String(dst) = &mut self.blocks[index]["text"] {
+                    dst.push_str(&s);
+                }
                 ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": s}}));
+            }
+            Delta::ToolCallStart(_, name) => {
+                self.close(&mut ev);
+                let id = format!("toolu_{}_{}", &self.id[4..], self.calls);
+                self.calls += 1;
+                let index = self.blocks.len();
+                ev.push(json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}));
+                self.blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": {}}));
+                self.open_tool = Some((index, id, name, String::new()));
+            }
+            Delta::ToolCallArgs(_, frag) => {
+                if let Some((index, _, _, ref mut buf)) = self.open_tool {
+                    buf.push_str(&frag);
+                    ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": frag}}));
+                }
+            }
+            Delta::ToolCallEnd(_) => {
+                if let Some((index, id, name, args)) = self.open_tool.take() {
+                    if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&args) {
+                        self.blocks[index]["input"] = input;
+                    }
+                    self.written.push((id, name, args));
+                    ev.push(json!({"type": "content_block_stop", "index": index}));
+                }
             }
             Delta::ToolCall(_, name, args) => {
                 match serde_json::from_str::<Value>(&args) {
