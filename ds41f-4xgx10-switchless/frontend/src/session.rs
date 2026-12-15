@@ -535,6 +535,7 @@ impl SessionTable {
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
+            spans: Vec::new(),
             prompt_len: 0,
             busy: false,
             last_used: clock,

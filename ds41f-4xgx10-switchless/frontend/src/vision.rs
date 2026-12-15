@@ -180,7 +180,8 @@ fn spans(h: &Value, n_records: usize, max_rows: usize) -> Result<(Vec<u32>, Vec<
             return Err("image encoder: bad span".into());
         }
         rows.push(r as u32);
-        hashes.push(i.get("hash").and_then(Value::as_u64).unwrap_or(0));
+        // the image's identity for prefix reuse (session.rs): without it two images of one size would pass for one
+        hashes.push(i.get("hash").and_then(Value::as_u64).ok_or("image encoder: hash")?);
     }
     let total: usize = rows.iter().map(|&r| r as usize).sum();
     if total > max_rows {
