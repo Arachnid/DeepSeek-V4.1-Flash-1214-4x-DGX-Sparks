@@ -180,6 +180,7 @@ See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and li
   - [`@MiaAI-Lab`](https://github.com/MiaAI-Lab) — PRs [`#4`](https://github.com/Picom-code/pico-dgx-ds4/pull/4), [`#5`](https://github.com/Picom-code/pico-dgx-ds4/pull/5), and [`#6`](https://github.com/Picom-code/pico-dgx-ds4/pull/6) (thinking options, 100-image requests, video input), plus the `DeepSeek-V4.1-Flash-1214` recipe harness (`start.sh`, `start-switchless.sh`, `stop.sh`, `status.sh`, `scripts/`).
 - **Validation suite (`tools/validate/`, Apache-2.0):** Eduardo Florencio (`anthropiccheck.py`), Alexbob0 (`end_of_turn.py`), and Mia's AI Lab (`validate.py`, `toolcheck.py`, `prompt_reuse.py`, `prefix_fanout.py`, `needle.py`, `client.py`, `checklib.py`).
 - **Published methods implemented in `pico-dgx-ds4` stack4:** DeepSeek's DSpark (arXiv 2607.05147), Carryover Drafting (arXiv 2609.14717), certhead by Nick Harris ([`nickharris808/certhead`](https://github.com/nickharris808/certhead)), CSV-Decode (arXiv 2511.21702), FR-Spec (arXiv 2502.14856), and TVP (arXiv 2611.00588).
+- **Clean-room `v1.2` audit reference:** Christopher Owen ([`@christopherowen`](https://github.com/christopherowen)) authored [`christopherowen/spark-ds41f`](https://github.com/christopherowen/spark-ds41f), whose audit surfaced several (not all) of the `v1.2` reliability, validation, and ops concepts; zero code was copied (see [`CREDITS.md`](CREDITS.md)).
 
 ## Licence
 
