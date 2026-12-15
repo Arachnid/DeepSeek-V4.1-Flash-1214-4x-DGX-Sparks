@@ -1,8 +1,18 @@
 # The fleet file for the scripts (fleet/homelab.conf says what each key means), read as the engine reads
 # it (engine/comm/fleet.cpp): KEY=value lines and # comments; an unknown key, a key twice or any other
 # line is an error. Sourced by ringlock.sh (so by run4.sh, ring.sh and service.sh) and engine/comm/run4.sh.
-# FLEET=FILE in the environment names another fleet file; the default is this project's own.
-FLEET=${FLEET:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/fleet/homelab.conf}
+# FLEET=FILE in the environment names another fleet file; else scripts/local.sh's FLEET_FILE, the site
+# config the start scripts read (so a bare service.sh, run4.sh or ring.sh call reaches the same fleet
+# as ./start-switchless.sh and ./status.sh); else this project's own fleet/homelab.conf.
+if [ -z "${FLEET:-}" ]; then
+  _fleet_site="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../scripts" 2>/dev/null && pwd)/local.sh"
+  if [ -z "${FLEET_FILE:-}" ] && [ -f "$_fleet_site" ]; then
+    # shellcheck source=/dev/null
+    . "$_fleet_site"
+  fi
+  FLEET=${FLEET_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/fleet/homelab.conf}
+  unset _fleet_site
+fi
 
 # fleet_load FILE: every key as FLEET_<KEY> (FLEET_GID_INDEX, FLEET_RANK1_SSH, ...), and FLEET_WORKERS:
 # ranks 1-3's SSH addresses. 1, saying why on stderr, if FILE is not a fleet file the scripts can use.
