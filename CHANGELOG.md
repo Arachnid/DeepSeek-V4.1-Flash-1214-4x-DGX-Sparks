@@ -4,6 +4,8 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
 ## v1.2 (2026-12-15)
 
+*Note: All `v1.2` code was written clean-room from scratch for this C++/CUDA and Rust engine — zero code was copied from external repositories. All decode/prefill kernel optimizations were developed independently; several (not all) of the reliability, validation, and operational feature ideas below were surfaced by auditing Christopher Owen's [`christopherowen/spark-ds41f`](https://github.com/christopherowen/spark-ds41f) (see [`CREDITS.md`](CREDITS.md)).*
+
 ### Correctness, Reliability & Production Hardening
 
 - **Strict batch invariance (`8/8` `C=8 == solo`):**
