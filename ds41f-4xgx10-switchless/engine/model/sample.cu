@@ -540,8 +540,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     *counter = 0;
     __threadfence_system();
     if (cert.fb_flag) {
-      const uint32_t need_fb = cert_on ? *cert.fb_flag : 0u;
-      *cert.fb_flag = 0u;
+      const uint32_t raw_fb = atomicExch(cert.fb_flag, 0u);
+      const uint32_t need_fb = cert_on ? raw_fb : 0u;
       if (cert.has_hfb) {
         const unsigned val = need_fb ? (cert.fb_switch ? (R <= kLowRows ? 1u : 2u) : 1u) : 0u;
         cudaGraphSetConditional(cert.h_fb, val);

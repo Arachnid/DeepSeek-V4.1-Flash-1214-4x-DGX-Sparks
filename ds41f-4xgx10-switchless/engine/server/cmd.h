@@ -26,6 +26,18 @@ struct Watchdog {
   ~Watchdog();
 };
 
+// Arms Watchdog for the scope if not already armed (safe for nested calls).
+struct WatchdogGuard {
+  Watchdog& wd;
+  bool active;
+  explicit WatchdogGuard(Watchdog& w) : wd(w), active(w.started.load() == 0) {
+    if (active) wd.started = now_s();
+  }
+  ~WatchdogGuard() {
+    if (active) wd.started = 0;
+  }
+};
+
 // A session's state operation (model.h state_*), applied by every rank in order.
 enum : int32_t {
   kStSave = 1,     // state_save(h, a, b)
