@@ -323,13 +323,11 @@ log alone are not.
 
 Known states that sit like this (December 2026, v1.2):
 
-- **the solo copy-draft path** (upstream issue #9): the reply repeats text of the prompt (writing code
-  or a script, an edit echoing a file), copy steps start, and all four ranks block inside
-  `cudaGraphLaunch` (`launch_verify_batch` <- `spec_batch_loop` <- `decode_loop`, reached through
-  `copy_loop`); all four GPUs spin at ~96 % with low power, there is no `watchdog: step running` line
-  (the watchdog only arms around `wait()`), and rank 0 ignores SIGTERM (stop's `kill -9` after 60 s is
-  what ends it). Switching copy drafts off avoids it and keeps the speculative drafts:
-  `--setenv DSGB10_COPY=0` appended after the recipe's `--setenv DSGB10_COPY=1` (the later value wins).
+- **the solo copy-draft path** (issue #9 — **fixed in `b4f6ffe`**, with watchdog coverage added in `b0fb9d8`):
+  on unpatched `v1.2` (`2f87081`), when the reply repeated text of the prompt, copy steps started and all four ranks
+  blocked inside `cudaGraphLaunch` because `DSGB10_DRAFT1=4` with `DSGB10_DRAFT_MAXB=4` clamped `draft1_min()` to `0`.
+  If running an older build, `--setenv DSGB10_COPY=0` avoids it while keeping speculative drafts; on current `main`,
+  copy drafts work cleanly with `DSGB10_COPY=1`.
 - a request paused mid-generation (`batch of N: ... <req> <tokens> paused`) that no later run picks up
   again, seen under concurrent clients - an agent that submits while another request decodes;
 - a first big prompt (a cold fork of a long session) that never reaches its prefill: the log stops just
