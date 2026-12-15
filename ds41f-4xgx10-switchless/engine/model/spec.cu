@@ -251,8 +251,8 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
       for (int i = 0; i < body - kDecodeRows; ++i) j += (xmask >> i) & 1;
       body = xbase + j;
     }
-    int head_body = body;
     if (cert_b > 0) {
+      int head_body = body;
       bool ok = d->rows >= 1 && d->rows <= cert_b;
       for (int r = 0; ok && r < d->rows; ++r)
         ok = cert_row_ok(d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)]);
@@ -260,9 +260,9 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
       if (cert_active) *cert_active = ok ? 1u : 0u;
       if (cert_fb_flag) *cert_fb_flag = 0u;
       cudaGraphSetConditional(h_fb, 0u);
+      cudaGraphSetConditional(h_head, (unsigned)head_body);
     }
     cudaGraphSetConditional(hsw, (unsigned)body);
-    cudaGraphSetConditional(h_head, (unsigned)head_body);
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
@@ -1367,9 +1367,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle hsw, h_head, h_fb{}, hpass;
+  cudaGraphConditionalHandle hsw, h_head{}, h_fb{}, hpass;
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hsw, g, 0, 0));
-  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hpass, g, 0, 0));
   // DIAGNOSTICS (the batch graph's first instantiation failed on the ring, 2026-10-13): --bgraph-bodies N
   // captures N switch bodies only; --bgraph-noif runs the entries' accepts without if nodes (every entry's,
@@ -1388,7 +1387,11 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     if ((xmask >> i) & 1) xrows[xbodies++] = ops::wide_bucket_rows(i);
   const int cert_b = (cert.on && head_coded && !cg) ? std::min(pb, kDecodeRows) : 0;
   const int cert_base = pb + xbodies;
-  if (cert_b > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
+  const bool split_head = cert_b > 0;
+  if (split_head) {
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
+  }
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
   const bool batch_acc = !copyt && !noif;  // neon: batched accept_batch() replaces 16 sequential If-node accepts
   IfHandles hif{}, hchk{};
@@ -1422,30 +1425,17 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
     g_xbody = b >= pb;  // copy drafts: the exact wide kernels in these bodies only (norm_nt)
     g_ctail = copyt;
-    forward_body(R, ctx, 0, nullptr, 0);
+    if (split_head) {
+      forward_body(R, ctx, 0, nullptr, 0);
+    } else {
+      forward_rows(R, ctx, 0, nullptr, 0);
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+                  R > kDecodeRows ? kMaxRows : kDecodeRows);
+    }
     g_xbody = false, g_ctail = false;
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   mh_on = false;
-  // LM head + sample switch: 0..pb+xbodies-1 plain/wide, cert_base..cert_base+cert_b-1 certified R=1..16
-  cudaGraphNodeParams hp{};
-  hp.type = cudaGraphNodeTypeConditional;
-  hp.conditional.handle = h_head;
-  hp.conditional.type = cudaGraphCondTypeSwitch;
-  hp.conditional.size = pb + xbodies + cert_b;
-  cudaGraphNode_t hsw_node;
-  CUDA_CHECK(cudaGraphAddNode(&hsw_node, g, &sw, nullptr, 1, &hp));
-  for (int b = 0; b < pb + xbodies + cert_b; ++b) {
-    const bool is_cert = b >= cert_base;
-    const int R = is_cert ? (b - cert_base + 1)
-                          : (b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
-    forward_head(R, is_cert, 0, nullptr, 0);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                R > kDecodeRows ? kMaxRows : kDecodeRows,
-                is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{});
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  }
   size_t nodes = 0;
   if (xbodies && rank == 0 && gmap.empty()) {
     std::fprintf(stderr, "model: DSGB10_EXACT_SOLO=%d: %d exact bodies (", xmask, xbodies);
@@ -1458,12 +1448,34 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaGraphGetNodes(cp.conditional.phGraph_out[b], nullptr, &k));
     nodes += k;
   }
-  for (int b = 0; b < pb + xbodies + cert_b; ++b) {
-    size_t k = 0;
-    CUDA_CHECK(cudaGraphGetNodes(hp.conditional.phGraph_out[b], nullptr, &k));
-    nodes += k;
+  std::vector<cudaGraphNode_t> tail(1, sw);
+  if (split_head) {
+    // LM head + sample switch: 0..pb+xbodies-1 plain/wide, cert_base..cert_base+cert_b-1 certified R=1..16
+    cudaGraphNodeParams hp{};
+    hp.type = cudaGraphNodeTypeConditional;
+    hp.conditional.handle = h_head;
+    hp.conditional.type = cudaGraphCondTypeSwitch;
+    hp.conditional.size = pb + xbodies + cert_b;
+    cudaGraphNode_t hsw_node;
+    CUDA_CHECK(cudaGraphAddNode(&hsw_node, g, &sw, nullptr, 1, &hp));
+    for (int b = 0; b < pb + xbodies + cert_b; ++b) {
+      const bool is_cert = b >= cert_base;
+      const int R = is_cert ? (b - cert_base + 1)
+                            : (b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows));
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
+      forward_head(R, is_cert, 0, nullptr, 0);
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+                  R > kDecodeRows ? kMaxRows : kDecodeRows,
+                  is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{});
+      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    }
+    for (int b = 0; b < pb + xbodies + cert_b; ++b) {
+      size_t k = 0;
+      CUDA_CHECK(cudaGraphGetNodes(hp.conditional.phGraph_out[b], nullptr, &k));
+      nodes += k;
+    }
+    tail.assign(1, hsw_node);
   }
-  std::vector<cudaGraphNode_t> tail(1, hsw_node);
   // Certified top-p fallback switch (0: skip, 1: R<=8 masked invert, 2: R=9..16 masked invert)
   if (cert_b > 0) {
     cudaGraphNodeParams fbp{};
