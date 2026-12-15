@@ -134,6 +134,12 @@ while the frame is written. A body of inline images is still copied while its re
 is why the body limit stays at 64 MiB unless `--max-body-mb` raises it. Images given by URL cost the
 front-end nothing of this: the encoder fetches them.
 
+If Pillow reports a truncated JPEG, the encoder retries that image once before running the ViT.
+The helper `jpeg_recovery.py` runs in a separate process, applies EXIF orientation and returns RGB
+pixels as a PNG. Missing pixels may be incomplete or padded. Set `VISION_RECOVER_TRUNCATED_JPEG=0`
+to reject truncated images instead. Recovery accepts at most 16 MiB and 16 million pixels per JPEG,
+with a 24 MiB PNG limit and a 15-second timeout. The embedding cache still uses the original bytes.
+
 The encoder's request limits have CPU tests that need only torch (no model, no GPU):
 `python3 -m unittest discover -s tools/vision -p test_encoder_limits.py -v`.
 

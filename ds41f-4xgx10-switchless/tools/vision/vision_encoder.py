@@ -37,6 +37,8 @@ from types import SimpleNamespace
 import torch
 from PIL import Image
 
+from jpeg_recovery import recover_truncated_jpeg
+
 Image.MAX_IMAGE_PIXELS = 40_000_000  # PIL refuses images over twice this (decompression bombs)
 
 p = argparse.ArgumentParser()
@@ -319,6 +321,21 @@ def _cache_put(digest: bytes, rows: int, grid: tuple, blob: bytes):
     _embed_cache_bytes += len(blob)
 
 
+def measure_with_recovery(raw: bytes):
+    """Keep the original bytes as the cache key and retry only the failed image."""
+    try:
+        return measure(raw)
+    except OSError as exc:
+        if not str(exc).startswith("image file is truncated"):
+            raise
+        if os.getenv("VISION_RECOVER_TRUNCATED_JPEG", "1") != "1":
+            raise
+        png = recover_truncated_jpeg(raw)
+        if png is None:
+            raise
+        return measure(png)
+
+
 def handle(req):
     global _embed_cache_bytes
     recs = req.get("images") or []
@@ -345,7 +362,7 @@ def handle(req):
                             "bytes": len(raw), "cached": True})
                 log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) CACHED in {ms:.1f} ms")
                 continue
-            patches, types, grid = measure(raw)
+            patches, types, grid = measure_with_recovery(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
                 raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"

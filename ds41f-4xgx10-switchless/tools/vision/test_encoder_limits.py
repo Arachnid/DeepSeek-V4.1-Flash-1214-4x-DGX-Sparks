@@ -16,6 +16,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -92,7 +93,8 @@ class RowLimitTests(unittest.TestCase):
         self.assertEqual(len(data), 100 * 8 * 2)
 
     def test_rows_over_the_cap_stop_at_the_image_that_crosses_it(self):
-        with self.assertRaises(self.enc.TooManyRows) as e:
+        # These call counts describe cold images, even when the fixture repeats the same bytes.
+        with patch.object(self.enc, "_CACHE_CAP_BYTES", 0), self.assertRaises(self.enc.TooManyRows) as e:
             self.enc.handle({"images": [image(30)] * 3 + [image(11)] + [image(30)] * 6})
         self.assertEqual(str(e.exception), "at most 100 image tokens per request; the first 4 of 10 images already take 101")
         self.assertEqual(len(self.enc.measured), 4, "the six images after it are not even read")
@@ -100,6 +102,7 @@ class RowLimitTests(unittest.TestCase):
 
     def test_41_full_size_images_cost_40_encodes(self):
         enc = load_encoder(max_rows=40000)
+        enc._CACHE_CAP_BYTES = 0
         with self.assertRaises(enc.TooManyRows) as e:
             enc.handle({"images": [image(994)] * 41})
         self.assertEqual(str(e.exception), "at most 40000 image tokens per request; the first 41 of 41 images already take 40754")
