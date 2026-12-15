@@ -23,8 +23,10 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def load_encoder(max_rows=100):
-    """vision_encoder imported against a stand-in checkpoint directory, with --max-rows MAX_ROWS."""
+def load_encoder(max_rows=100, cache_mb=0):
+    """vision_encoder imported against a stand-in checkpoint directory, with --max-rows MAX_ROWS and
+    --cache-mb CACHE_MB. The limit tests pass 0 (default): they count ViT calls and rows read, which a
+    cache would short-circuit, and the module keeps its cache across the tests of one class."""
     model = tempfile.mkdtemp(prefix="vision-test-model-")
     os.makedirs(os.path.join(model, "inference"))
     with open(os.path.join(model, "inference", "config.json"), "w") as f:
@@ -42,7 +44,8 @@ def load_encoder(max_rows=100):
     saved = {k: sys.modules.get(k) for k in ("image_processor", "vision", "vision_encoder")}
     sys.modules.update({"image_processor": ip, "vision": vision})
     sys.modules.pop("vision_encoder", None)
-    argv, sys.argv = sys.argv, ["vision_encoder.py", "--model", model, "--max-rows", str(max_rows)]
+    argv, sys.argv = sys.argv, ["vision_encoder.py", "--model", model, "--max-rows", str(max_rows),
+                                "--cache-mb", str(cache_mb)]
     sys.path.insert(0, HERE)
     try:
         import vision_encoder as enc
@@ -94,7 +97,7 @@ class RowLimitTests(unittest.TestCase):
 
     def test_rows_over_the_cap_stop_at_the_image_that_crosses_it(self):
         # These call counts describe cold images, even when the fixture repeats the same bytes.
-        with patch.object(self.enc, "_CACHE_CAP_BYTES", 0), self.assertRaises(self.enc.TooManyRows) as e:
+        with patch.object(self.enc.a, "cache_mb", 0), self.assertRaises(self.enc.TooManyRows) as e:
             self.enc.handle({"images": [image(30)] * 3 + [image(11)] + [image(30)] * 6})
         self.assertEqual(str(e.exception), "at most 100 image tokens per request; the first 4 of 10 images already take 101")
         self.assertEqual(len(self.enc.measured), 4, "the six images after it are not even read")
@@ -102,7 +105,7 @@ class RowLimitTests(unittest.TestCase):
 
     def test_41_full_size_images_cost_40_encodes(self):
         enc = load_encoder(max_rows=40000)
-        enc._CACHE_CAP_BYTES = 0
+        enc.a.cache_mb = 0
         with self.assertRaises(enc.TooManyRows) as e:
             enc.handle({"images": [image(994)] * 41})
         self.assertEqual(str(e.exception), "at most 40000 image tokens per request; the first 41 of 41 images already take 40754")

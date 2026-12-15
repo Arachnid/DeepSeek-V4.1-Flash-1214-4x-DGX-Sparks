@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,6 +55,7 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+p.add_argument("--cache-mb", type=int, default=1024)      # span rows kept per image hash; 0: off
 a = p.parse_args()
 
 sys.path.insert(0, os.path.join(a.model, "inference"))
@@ -90,6 +92,13 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+
+# Span rows by image content: the ViT is the expensive part (~0.3-1.2 s per image) and the prompt
+# cache never covers it, so an image encoded once is served from here when it comes back - a
+# transcript re-sent every turn would otherwise re-encode the same figures again and again. Keyed
+# on the same sha256 the reply carries as "hash", ordered by use, evicted oldest-first.
+_cache = OrderedDict()
+_cache_bytes = 0
 
 
 def log(*x):
@@ -286,12 +295,6 @@ def row_limit(req):
     return limit
 
 
-_CACHE_CAP_BYTES = int(os.environ.get("VISION_CACHE_MIB", "128")) * (1 << 20)
-_CACHE_MAX_ENTRY = int(os.environ.get("VISION_CACHE_MAX_ENTRY_MIB", "16")) * (1 << 20)
-_embed_cache: "OrderedDict[bytes, tuple[int, tuple, bytes]]" = OrderedDict()
-_embed_cache_bytes = 0
-
-
 def _mem_avail_mib():
     try:
         with open("/proc/meminfo") as f:
@@ -301,24 +304,6 @@ def _mem_avail_mib():
     except Exception:
         pass
     return 999999
-
-
-def _cache_put(digest: bytes, rows: int, grid: tuple, blob: bytes):
-    global _embed_cache_bytes
-    if _CACHE_CAP_BYTES <= 0 or len(blob) > _CACHE_MAX_ENTRY:
-        return
-    if _mem_avail_mib() < 4096:
-        _embed_cache.clear()
-        _embed_cache_bytes = 0
-        return
-    if digest in _embed_cache:
-        _embed_cache.move_to_end(digest)
-        return
-    while _embed_cache and _embed_cache_bytes + len(blob) > _CACHE_CAP_BYTES:
-        _, (_, _, old) = _embed_cache.popitem(last=False)
-        _embed_cache_bytes -= len(old)
-    _embed_cache[digest] = (rows, grid, blob)
-    _embed_cache_bytes += len(blob)
 
 
 def measure_with_recovery(raw: bytes):
@@ -337,31 +322,30 @@ def measure_with_recovery(raw: bytes):
 
 
 def handle(req):
-    global _embed_cache_bytes
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
+    global _cache_bytes
     out, blobs = [], []
     with _lock:
         for k, r in enumerate(recs, 1):
-            t0 = time.time()
             raw = fetch(r)
-            h = hashlib.sha256(raw).digest()
-            hit = _embed_cache.get(h) if _CACHE_CAP_BYTES > 0 else None
-            if hit is not None:
-                _embed_cache.move_to_end(h)
-                rows, g, blob = hit
-                total += rows
+            key = hashlib.sha256(raw).digest()
+            hit = _cache.get(key)
+            if hit is not None:  # the rows of an image already sent: no ViT, no rows copied again
+                total += hit["rows"]
                 if total > limit:
                     raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                       % (limit, k, len(recs), total))
-                ms = 1e3 * (time.time() - t0)
-                blobs.append(blob)
-                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                _cache.move_to_end(key)
+                blobs.append(hit["blob"])
+                out.append({"rows": hit["rows"], "hash": hit["hash"], "grid": hit["grid"], "ms": 0.0,
                             "bytes": len(raw), "cached": True})
-                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) CACHED in {ms:.1f} ms")
+                log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({hit['rows']} rows) cached "
+                    f"[{len(_cache)} images, {_cache_bytes / 2**20:.0f} MiB]")
                 continue
+            t0 = time.time()
             patches, types, grid = measure_with_recovery(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -372,11 +356,21 @@ def handle(req):
             torch.cuda.synchronize()
             ms = 1e3 * (time.time() - t0)
             blob = span.view(torch.int16).cpu().numpy().tobytes()
-            _cache_put(h, span.shape[0], g, blob)
             blobs.append(blob)
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+            out.append({"rows": span.shape[0], "hash": int.from_bytes(key[:8], "little"), "grid": g, "ms": round(ms, 1),
                         "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+            if a.cache_mb > 0 and key not in _cache and len(blob) <= (a.cache_mb << 20):
+                if _mem_avail_mib() < 4096:
+                    _cache.clear()
+                    _cache_bytes = 0
+                else:
+                    _cache[key] = {"rows": span.shape[0], "hash": int.from_bytes(key[:8], "little"), "grid": g,
+                                   "blob": blob}
+                    _cache_bytes += len(blob)
+                    while _cache_bytes > (a.cache_mb << 20) and _cache:
+                        _, evicted = _cache.popitem(last=False)
+                        _cache_bytes -= len(evicted["blob"])
     return out, b"".join(blobs)
 
 
@@ -445,5 +439,6 @@ if __name__ == "__main__":
         load()
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)
-    log(f"listening on {a.host}:{a.port}")
+    log(f"listening on {a.host}:{a.port}; image cache {a.cache_mb} MiB" if a.cache_mb > 0
+        else f"listening on {a.host}:{a.port}; image cache off")
     srv.serve_forever()

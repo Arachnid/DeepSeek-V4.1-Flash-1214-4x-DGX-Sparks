@@ -43,7 +43,7 @@ class JpegRecoveryTests(unittest.TestCase):
 
     def test_strict_first_then_recover_and_reuse_original_hash(self):
         enc = self.enc
-        enc._CACHE_CAP_BYTES = 1 << 20
+        enc.a.cache_mb = 1
         enc._mem_avail_mib = lambda: 8192
         with self.assertRaisesRegex(OSError, "image file is truncated"):
             strict_measure(self.short)
@@ -64,7 +64,7 @@ class JpegRecoveryTests(unittest.TestCase):
         with self.assertRaises(self.enc.TooManyRows):
             self.enc.handle({"images": [record(self.short)], "max_rows": 2})
         self.assertEqual(self.enc.calls, [])
-        self.assertFalse(self.enc._embed_cache)
+        self.assertFalse(self.enc._cache)
 
     def test_recovery_applies_exif_orientation(self):
         out = io.BytesIO()
@@ -101,7 +101,7 @@ class JpegRecoveryTests(unittest.TestCase):
         with patch.object(jpeg_recovery.subprocess, "run", side_effect=subprocess.TimeoutExpired("helper", 15)):
             with self.assertRaisesRegex(OSError, "image file is truncated"):
                 self.enc.handle({"images": [record(self.short)]})
-        self.assertFalse(self.enc._embed_cache)
+        self.assertFalse(self.enc._cache)
         self.assertIsNone(jpeg_recovery.recover_truncated_jpeg(b"\xff\xd8broken"))
 
 
