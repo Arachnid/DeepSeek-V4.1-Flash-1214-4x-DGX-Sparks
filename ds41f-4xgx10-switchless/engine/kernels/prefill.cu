@@ -1735,9 +1735,28 @@ bool moe_prefill_fuses(int M) {
   return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;
 }
 
+bool moe_p24a_out_ptrs(void* ws, int M, int E, int rq, float** ymoe, float** ysum) {
+  static const int pf_w2_p24a =
+      std::getenv("DSGB10_PF_W2_P24A") ? std::atoi(std::getenv("DSGB10_PF_W2_P24A")) : 0;
+  if (pf_w2_p24a <= 0 || moe_prefill_fuses(M) || M < 1024) return false;
+  const MoePWs b = carve(ws, M, E);
+  const int B = pf_w2_p24a;
+  const size_t P = (size_t)M * kTopK, maxt128 = (size_t)E + P / 128 + 1;
+  size_t off = align256((size_t)M * B * 256 * 4) + align256((size_t)M * B * 4) + align256(maxt128 * 16) +
+               align256(4) + align256(4) + align256(P);
+  const size_t need_y = align256((size_t)4 * rq * kDimP * 4);
+  const size_t need_s = align256((size_t)rq * kDimP * 4);
+  const size_t dout_bytes = P * kDimP * 2;
+  if (off + need_y + need_s > dout_bytes) return false;
+  uint8_t* ptr = reinterpret_cast<uint8_t*>(b.dout);
+  *ymoe = reinterpret_cast<float*>(ptr + off);
+  *ysum = reinterpret_cast<float*>(ptr + off + need_y);
+  return true;
+}
+
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks) {
-  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 4)
+  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8)
     die("moe_combine_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
   const MoePWs b = carve(ws, M, E);
   CombRsArgs a{b.dout, b.shout, b.pos_srt, M, rq, col0, cols, out, ld_out};
@@ -1773,7 +1792,7 @@ __global__ void __launch_bounds__(256) k_moe_prep_p24a(const int* __restrict__ o
                                                         const int* __restrict__ pos_srt, int M,
                                                         int4* __restrict__ tiles128, int* __restrict__ ntiles128,
                                                         uint32_t* __restrict__ work_ctr,
-                                                        uint8_t* __restrict__ perm_slot) {
+                                                        uint8_t* __restrict__ perm_slot, int n_ctrs = 1) {
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     int nt = 0;
@@ -1782,7 +1801,7 @@ __global__ void __launch_bounds__(256) k_moe_prep_p24a(const int* __restrict__ o
       for (int m0 = 0; m0 < cnt; m0 += 128) tiles128[nt++] = make_int4(e, o0 + m0, min(128, cnt - m0), cnt);
     }
     *ntiles128 = nt;
-    *work_ctr = 0u;
+    for (int i = 0; i < n_ctrs; ++i) work_ctr[i] = 0u;
   }
   if (tid < M) {
 #pragma unroll
@@ -1795,12 +1814,17 @@ __global__ void __launch_bounds__(256) k_moe_prep_p24a(const int* __restrict__ o
 // hiding 100% of DRAM latency with ZERO weight-prefetch registers (REG:128, STACK:0).
 constexpr int kDownP24aSmem = 65536 + 128 * kKB2P + 16 * kP2P * 8 * 4 + 128 * 4 + 128 + 16;  // ~73.5 KiB <= 99 KiB
 
-template <bool H, bool CS>
+template <bool H, bool CS, bool DMR = false>
 __global__ __maxnreg__(128) void k_moe_down_p24a(
     MoePArgs a, const int4* __restrict__ tiles128, const int* __restrict__ ntiles128,
     uint32_t* __restrict__ work_ctr, const uint8_t* __restrict__ perm_slot, float* __restrict__ band,
-    uint32_t* __restrict__ tickets, int cb256_0, int ncb256, int B) {
+    uint32_t* __restrict__ tickets, int cb256_0, int ncb256, int B,
+    comm::DevChannel ch = {}, uint32_t* __restrict__ band_done = nullptr,
+    const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
   constexpr int M_TILE = 128, N_TILE = 256, NS = kP2P, ST = 3;
+  uint64_t s0_dmr = 0;
+  if constexpr (DMR) s0_dmr = comm::next_seq(ch);
+  __shared__ bool sm_last_tile;
   extern __shared__ __align__(16) uint8_t dsm[];
   // Union (65,536 B): 3-stage smA[3][128*64] (24 KiB) + smB[3][16*512] (24 KiB) = 48 KiB, reused as sO[128][256] bf16 (64 KiB)
   uint8_t* smA = dsm;                                      // [ST][128][64]
@@ -1919,17 +1943,11 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
 #pragma unroll
         for (int blk = 0; blk < 2; ++blk) {
           const int unit = 2 * p + blk;
-          uint32_t b0[4], b1[4], sfb[4];
-          {
-            e2m1x8_expand((&w0.x)[blk], b0[0], b1[0]);
-            e2m1x8_expand((&w0.x)[2 + blk], b0[1], b1[1]);
-            e2m1x8_expand((&w1.x)[blk], b0[2], b1[2]);
-            e2m1x8_expand((&w1.x)[2 + blk], b0[3], b1[3]);
-            sfb[0] = (sw0 >> (8 * blk)) & 0xFFu;
-            sfb[1] = (sw0 >> (8 * (2 + blk))) & 0xFFu;
-            sfb[2] = (sw1 >> (8 * blk)) & 0xFFu;
-            sfb[3] = (sw1 >> (8 * (2 + blk))) & 0xFFu;
-          }
+          uint32_t b0[4], b1[4];
+          e2m1x8_expand((&w0.x)[blk], b0[0], b1[0]);
+          e2m1x8_expand((&w0.x)[2 + blk], b0[1], b1[1]);
+          e2m1x8_expand((&w1.x)[blk], b0[2], b1[2]);
+          e2m1x8_expand((&w1.x)[2 + blk], b0[3], b1[3]);
 #pragma unroll
           for (int mi = 0; mi < 4; ++mi) {
             if (mi >= mt) break;
@@ -1938,9 +1956,17 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
             const uint2 lo = *reinterpret_cast<const uint2*>(A_cur + r * 64 + off);
             const uint2 hi = *reinterpret_cast<const uint2*>(A_cur + (r + 8) * 64 + off);
             const uint32_t sfa = sS[(r + 8 * (lane & 1)) * kKB2P + unit];
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni)
-              mma_e4m3_e2m1(acc[mi][ni], lo.x, hi.x, lo.y, hi.y, b0[ni], b1[ni], sfa, sfb[ni]);
+            if (blk == 0) {
+              mma_e4m3_e2m1_bid<0, 0>(acc[mi][0], lo.x, hi.x, lo.y, hi.y, b0[0], b1[0], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 2>(acc[mi][1], lo.x, hi.x, lo.y, hi.y, b0[1], b1[1], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 0>(acc[mi][2], lo.x, hi.x, lo.y, hi.y, b0[2], b1[2], sfa, sw1);
+              mma_e4m3_e2m1_bid<0, 2>(acc[mi][3], lo.x, hi.x, lo.y, hi.y, b0[3], b1[3], sfa, sw1);
+            } else {
+              mma_e4m3_e2m1_bid<0, 1>(acc[mi][0], lo.x, hi.x, lo.y, hi.y, b0[0], b1[0], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 3>(acc[mi][1], lo.x, hi.x, lo.y, hi.y, b0[1], b1[1], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 1>(acc[mi][2], lo.x, hi.x, lo.y, hi.y, b0[2], b1[2], sfa, sw1);
+              mma_e4m3_e2m1_bid<0, 3>(acc[mi][3], lo.x, hi.x, lo.y, hi.y, b0[3], b1[3], sfa, sw1);
+            }
           }
         }
       }
@@ -1985,6 +2011,19 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const uint32_t tk_base = (uint32_t)g_idx * 6u;
     const bool is_last_grp = (g_idx == n_groups - 1);
     const int band_col = loc * N_TILE;
+    uint64_t s_dmr = 0;
+    float* sb_dmr = nullptr;
+    if constexpr (DMR) {
+      s_dmr = s0_dmr + (uint64_t)g_idx;
+      sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
+      if (g_idx >= 3) {
+        if (tid == 0) {
+          const uint32_t need = (uint32_t)(g_idx - 2);
+          while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
+        }
+        __syncthreads();
+      }
+    }
     for (int half = 0; half < 2; ++half) {
       const int r_base = half * 64;
       const int h_valid = min(64, max(0, rows - r_base));
@@ -2064,7 +2103,18 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
             a0.z = __fadd_rn(a0.z, bf16_lo(sv0.y)); a0.w = __fadd_rn(a0.w, bf16_hi(sv0.y));
             a1.x = __fadd_rn(a1.x, bf16_lo(sv1.x)); a1.y = __fadd_rn(a1.y, bf16_hi(sv1.x));
             a1.z = __fadd_rn(a1.z, bf16_lo(sv1.y)); a1.w = __fadd_rn(a1.w, bf16_hi(sv1.y));
-            float4* out_f4 = reinterpret_cast<float4*>(a.y + (size_t)tok * kDimP + col_global);
+            int dst_tok = tok;
+            if constexpr (DMR) {
+              if (ab_remap) {
+                const int qh = rq >> 1, mh = qh << 2;
+                const int half_id = tok >= mh;
+                const int t_in = tok - half_id * mh;
+                const int rr = t_in / qh;
+                dst_tok = rr * rq + half_id * qh + (t_in - rr * qh);
+              }
+            }
+            float4* out_f4 = DMR ? reinterpret_cast<float4*>(sb_dmr + (size_t)dst_tok * N_TILE)
+                                 : reinterpret_cast<float4*>(a.y + (size_t)tok * kDimP + col_global);
             stg_cg_f4(out_f4 + lane, a0, pol_ef);
             stg_cg_f4(out_f4 + lane + 32, a1, pol_ef);
             if (is_last_grp) {
@@ -2084,30 +2134,86 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
       }
     }
     __syncthreads();
+    if constexpr (DMR) {
+      if (tid == 0) {
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        sm_last_tile = (atomicAdd(band_done + g_idx, 1u) == (uint32_t)(nt - 1));
+      }
+      __syncthreads();
+      if (sm_last_tile) {
+        if (4 * rq > a.M) {
+          const int pad_rows = 4 * rq - a.M;
+          for (int i = tid; i < pad_rows * (N_TILE / 4); i += 512) {
+            const int r = i / (N_TILE / 4), c4 = i % (N_TILE / 4);
+            reinterpret_cast<float4*>(sb_dmr + (size_t)(a.M + r) * N_TILE)[c4] = make_float4(0.f, 0.f, 0.f, 0.f);
+          }
+          __syncthreads();
+        }
+        if (tid == 0) {
+          asm volatile("fence.acq_rel.sys;" ::: "memory");
+          comm::Flag* f = ch.post[comm::slot(s_dmr)];
+          comm::st_relaxed_sys_u32(&f->nbytes, (uint32_t)((size_t)4 * rq * N_TILE * 4));
+          comm::st_relaxed_sys_u32(&f->op, comm::kOpReduceScatter);
+          comm::st_release_sys(&f->seq, s_dmr);
+        }
+      }
+    }
   }
+}
+
+__global__ void __launch_bounds__(256) k_rs_finish_bf16_all(comm::DevChannel ch, int n_bands, int rq,
+                                                            __nv_bfloat16* __restrict__ out, size_t ld_out,
+                                                            uint32_t* __restrict__ rs_arr,
+                                                            uint32_t* __restrict__ rs_consumed) {
+  const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  const uint32_t pl = (uint32_t)((size_t)rq * 64);  // 256 cols / 4 floats per thread = 64
+  const size_t qoff = (size_t)ch.rank * (size_t)rq * 256 * 4;
+  for (int bi = 0; bi < n_bands; ++bi) {
+    const uint64_t s = s0 + (uint64_t)bi;
+    comm::wait_all(ch, s);
+    const int col0 = bi * 256;
+    for (uint32_t j = t0; j < pl; j += stride) {
+      const float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+      const int r = (int)(j >> 6), col = col0 + (int)((j & 63u) << 2);
+      *reinterpret_cast<uint2*>(out + (size_t)r * ld_out + col) =
+          make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+      if (atomicAdd(rs_arr + bi, 1u) == gridDim.x - 1) st_rel_gpu_u32(rs_consumed, (uint32_t)(bi + 1));
+    }
+  }
+  comm::finish_grid(ch, s0 + (uint64_t)(n_bands - 1));
 }
 
 // P3.3: 96x192x128 384-thread (2x6 warps) 2-stage cp.async MoE W1/W3 + exact SwiGLU + act_quant.
 // 3x less xq traffic & 1.5x less W1/W3 traffic than 64x64 k_moe_up_p; 0-ULP bit-identical hq/hs.
 __global__ void __launch_bounds__(1024) k_moe_prep_96(const int* __restrict__ off, int E, int4* __restrict__ tiles96,
                                                       int* __restrict__ ntiles96) {
-  __shared__ int cnt[1024];
+  __shared__ int cnt[1024], ord[1024];
   const int tid = threadIdx.x;
-  if (tid < E) cnt[tid] = off[tid + 1] - off[tid];
+  if (tid < E) cnt[tid] = off[tid + 1] - off[tid], ord[tid] = tid;
   __syncthreads();
-  // Simple single-thread sort/emit (E <= 384, < 0.01 ms; descending count avoids tail stragglers)
+  // Sort active experts by descending count (E <= 384) so hot Zipfian experts launch first (no tail stragglers!)
   if (tid == 0) {
-    // Bucket experts by tile count (0..64+) or emit descending-ish: 2-pass (multi-tile first, single-tile last)
-    int nt = 0;
-    for (int pass = 0; pass < 2; ++pass) {
-      for (int e = 0; e < E; ++e) {
-        const int c = cnt[e];
-        if (c <= 0) continue;
-        const bool multi = (c > 96);
-        if ((pass == 0) != multi) continue;
-        const int o0 = off[e];
-        for (int m0 = 0; m0 < c; m0 += 96) tiles96[nt++] = make_int4(e, o0 + m0, min(96, c - m0), c);
+    int nact = 0;
+    for (int e = 0; e < E; ++e)
+      if (cnt[e] > 0) ord[nact++] = e;
+    for (int i = 1; i < nact; ++i) {
+      const int e = ord[i], c = cnt[e];
+      int j = i - 1;
+      while (j >= 0 && cnt[ord[j]] < c) {
+        ord[j + 1] = ord[j];
+        --j;
       }
+      ord[j + 1] = e;
+    }
+    int nt = 0;
+    for (int i = 0; i < nact; ++i) {
+      const int e = ord[i], c = cnt[e], o0 = off[e];
+      for (int m0 = 0; m0 < c; m0 += 96) tiles96[nt++] = make_int4(e, o0 + m0, min(96, c - m0), c);
     }
     *ntiles96 = nt;
   }
@@ -2459,10 +2565,11 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
                                                                work_ctr, perm_slot);
   CUDA_CHECK(cudaGetLastError());
 
-  using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int);
+  using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
+                     comm::DevChannel, uint32_t*, const uint32_t*, int, int);
   static const K ks[2][2] = {
-      {k_moe_down_p24a<false, false>, k_moe_down_p24a<false, true>},
-      {k_moe_down_p24a<true, false>, k_moe_down_p24a<true, true>},
+      {k_moe_down_p24a<false, false, false>, k_moe_down_p24a<false, true, false>},
+      {k_moe_down_p24a<true, false, false>, k_moe_down_p24a<true, true, false>},
   };
   K fn = ks[h][cs];
   static bool smem_set[2][2] = {};
@@ -2489,12 +2596,125 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
     attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
     cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
   }
-  fn<<<48, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, cb256_0, ncb256, B);
+  fn<<<48, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, cb256_0, ncb256, B,
+                                     comm::DevChannel{}, nullptr, nullptr, 0, 0);
   CUDA_CHECK(cudaGetLastError());
   if (B > 0 && max_persist > 0) {
     attr.accessPolicyWindow.num_bytes = 0;
     cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
   }
+}
+
+void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,
+                      const MoeWeights& w, void* ws, cudaStream_t st) {
+  const MoePWs b = carve(ws, M_full, E);
+  gemm_fp8_swiglu_p(xq + (size_t)row_off * kDimP, xs + (size_t)row_off * (kDimP / 32), M_slice, w.sh_w1, w.sh_s1,
+                    w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, st);
+  const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout + (size_t)row_off * kDimP, kDimP};
+  gemm_fp8_p(b.shq, b.shs, M_slice, &sh2, 1, kInterP, st);
+}
+
+bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
+                       __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
+                       bool ab_remap) {
+  static const int pf_dmr =
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
+  if (!pf_dmr || M < 2048 || moe_prefill_fuses(M)) return false;
+  const size_t band_tx_bytes = (size_t)4 * rq * 256 * 4;
+  if (band_tx_bytes > ch.cap) return false;
+
+  const MoePWs b = carve(ws, M, E);
+  const size_t P = (size_t)M * kTopK, maxt128 = (size_t)E + P / 128 + 1;
+  constexpr int kNBands = kDimP / 256;  // 20 bands of 256 cols
+  uint8_t* ptr = reinterpret_cast<uint8_t*>(b.dout);
+  size_t off = 0;
+  auto take = [&](size_t sz) {
+    uint8_t* r = ptr + off;
+    off += align256(sz);
+    return r;
+  };
+  float* band = reinterpret_cast<float*>(take((size_t)M * 256 * 4));
+  uint32_t* tickets = reinterpret_cast<uint32_t*>(take((size_t)M * 4));
+  int4* tiles128 = reinterpret_cast<int4*>(take(maxt128 * 16));
+  int* ntiles128 = reinterpret_cast<int*>(take(4));
+  // Contiguous zeroed control block: [0]=work_ctr, [1..20]=band_done, [21..40]=rs_arr, [41]=rs_consumed
+  uint32_t* ctrl = reinterpret_cast<uint32_t*>(take((size_t)(2 + 2 * kNBands) * 4));
+  uint32_t* work_ctr = ctrl;
+  uint32_t* band_done = ctrl + 1;
+  uint32_t* rs_arr = ctrl + 1 + kNBands;
+  uint32_t* rs_consumed = ctrl + 1 + 2 * kNBands;
+  uint8_t* perm_slot = take(P);
+  if (off > P * kDimP * 2) return false;
+
+  CUDA_CHECK(cudaMemsetAsync(tickets, 0, (size_t)M * 4, st));
+  k_moe_prep_p24a<<<(M + 255) / 256, 256, 0, st>>>(b.off, E, b.pos_srt, M, tiles128, ntiles128, ctrl, perm_slot,
+                                                   2 + 2 * kNBands);
+  CUDA_CHECK(cudaGetLastError());
+
+  const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
+  const bool h = (l2 & 1) != 0, cs_flag = w.c2.code != nullptr;
+  MoePArgs a{nullptr, nullptr, nullptr, nullptr, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok,
+             b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, 0, kColBlocks, l2, 0, kUpPrefetch};
+
+  using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
+                     comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+  static const K ks[2][2] = {
+      {k_moe_down_p24a<false, false, true>, k_moe_down_p24a<false, true, true>},
+      {k_moe_down_p24a<true, false, true>, k_moe_down_p24a<true, true, true>},
+  };
+  K fn = ks[h][cs_flag];
+  static bool smem_set[2][2] = {};
+  if (!smem_set[h][cs_flag]) {
+    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownP24aSmem));
+    smem_set[h][cs_flag] = true;
+  }
+
+  static size_t max_persist = [] {
+    int v = 0;
+    cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, 0);
+    size_t cap = std::min((size_t)v, (size_t)(13u << 20));
+    if (cap > 0) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap);
+    return cap;
+  }();
+  const size_t band_bytes = (size_t)M * 256 * 4;
+  cudaStreamAttrValue attr{};
+  if (max_persist > 0) {
+    attr.accessPolicyWindow.base_ptr = band;
+    attr.accessPolicyWindow.num_bytes = band_bytes;
+    attr.accessPolicyWindow.hitRatio =
+        band_bytes <= max_persist ? 1.0f : (float)max_persist / (float)band_bytes;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+  }
+
+  static thread_local cudaEvent_t ev_prep = nullptr, ev_done = nullptr;
+  if (!ev_prep) {
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_prep, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
+  }
+  const int rsb = std::getenv("DSGB10_PF_DMR_RSB") ? std::atoi(std::getenv("DSGB10_PF_DMR_RSB")) : 2;
+  const int rsb_use = rsb < 1 ? 1 : rsb > 16 ? 16 : rsb;
+  const int w2_ctas = std::max(16, 48 - rsb_use);
+
+  // Sync cs after prep so ctrl (rs_arr, rs_consumed) is zeroed before k_rs_finish_bf16_all starts!
+  CUDA_CHECK(cudaEventRecord(ev_prep, st));
+  CUDA_CHECK(cudaStreamWaitEvent(cs, ev_prep, 0));
+  k_rs_finish_bf16_all<<<rsb_use, 256, 0, cs>>>(ch, kNBands, rq, out, ld_out, rs_arr, rs_consumed);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaEventRecord(ev_done, cs));
+
+  // ONE single persistent W2 kernel across all 20 bands (zero inter-band grid barriers!)
+  fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
+                                          ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
+  CUDA_CHECK(cudaGetLastError());
+
+  if (max_persist > 0) {
+    attr.accessPolicyWindow.num_bytes = 0;
+    cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+  }
+  CUDA_CHECK(cudaStreamWaitEvent(st, ev_done, 0));
+  return true;
 }
 
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
