@@ -88,6 +88,7 @@ struct Prefill {
   size_t e_seg[2][2] = {};
   int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
+  int e_ag_prepped = -1;  // layer whose Engram allgather was already launched asynchronously on p.cs
   std::vector<uint32_t> ids[2];
   PLayer pl[kLayers];
 };

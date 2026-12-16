@@ -2586,9 +2586,14 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
             stg_cg_f4(acc_f4 + lane, a0, pol_el);
             stg_cg_f4(acc_f4 + lane + 32, a1, pol_el);
           } else {
-            // Add shared expert LAST (0-ULP exact to k_moe_combine!)
-            const uint2 sv0 = *reinterpret_cast<const uint2*>(a.shout + (size_t)tok * kDimP + col_global + 4 * lane);
-            const uint2 sv1 = *reinterpret_cast<const uint2*>(a.shout + (size_t)tok * kDimP + col_global + 128 + 4 * lane);
+            // Add shared expert LAST (0-ULP exact to k_moe_combine!) with L2 evict_first (single-use 123 MB/L)
+            uint2 sv0, sv1;
+            asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                         : "=r"(sv0.x), "=r"(sv0.y)
+                         : "l"(a.shout + (size_t)tok * kDimP + col_global + 4 * lane), "l"(pol_ef));
+            asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                         : "=r"(sv1.x), "=r"(sv1.y)
+                         : "l"(a.shout + (size_t)tok * kDimP + col_global + 128 + 4 * lane), "l"(pol_ef));
             a0.x = __fadd_rn(a0.x, bf16_lo(sv0.x)); a0.y = __fadd_rn(a0.y, bf16_hi(sv0.x));
             a0.z = __fadd_rn(a0.z, bf16_lo(sv0.y)); a0.w = __fadd_rn(a0.w, bf16_hi(sv0.y));
             a1.x = __fadd_rn(a1.x, bf16_lo(sv1.x)); a1.y = __fadd_rn(a1.y, bf16_hi(sv1.x));

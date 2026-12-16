@@ -368,8 +368,14 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   const int e = engram_index(L);
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
-  ops::wait_seq(&p.e_done[2 * set + e], &p.e_wait[2 * set + e], st);
-  comm::allgather(ch, p.e_send[set][e], p.e_gath, p.e_seg[set][e], st);
+  if (p.e_ag_prepped == L) {
+    CUDA_CHECK(cudaEventRecord(p.ev_cs, p.cs));
+    CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_cs, 0));
+    p.e_ag_prepped = -1;
+  } else {
+    ops::wait_seq(&p.e_done[2 * set + e], &p.e_wait[2 * set + e], st);
+    comm::allgather(ch, p.e_send[set][e], p.e_gath, p.e_seg[set][e], st);
+  }
   const int n = p.n;
   if (n == 0) return;
   static const bool pf_engram_dedup =
@@ -544,7 +550,8 @@ void Model::Impl::index_p(int L, int a, int M, bool prepped, bool wpf_ready, boo
       const int max_scan =
           std::min(kstride, ((a + M) / ratio + attn::kScoreAlign) / attn::kScoreAlign * attn::kScoreAlign);
       const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
-      dsk::index_topk_p(q, p.pos_s, ns, ratio, ik, max_scan, kIdxBatch, p.keys, kstride, kIdxTopk, p.topk_mine,
+      const int idx_b = max_scan > 32768 ? 64 : kIdxBatch;
+      dsk::index_topk_p(q, p.pos_s, ns, ratio, ik, max_scan, idx_b, p.keys, kstride, kIdxTopk, p.topk_mine,
                         p.topkey, nullptr, kPoolBlocks, p.pool, p.poolkey, st, a + rank, kRanks);
     }
     int* tmp = p.topk[kIdxSlots - 1];  // layer 36's slot is unused during L < 20 encoder chunks
@@ -621,6 +628,15 @@ static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
   static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   return on && dmr_on && M == 4 * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)4 * Q * 256 * 4 <= ch_cap;
+}
+
+static bool ab_wob3_on(bool p_toa, int L, int M, int Q, size_t ch_cap, int cap, bool has_wp) {
+  static const bool on = !std::getenv("DSGB10_PF_AB_WOB3") || std::atoi(std::getenv("DSGB10_PF_AB_WOB3")) != 0;
+  static const bool pf_attn64 = !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
+  static const bool pf_sum4_fuse =
+      !std::getenv("DSGB10_PF_SUM4_FUSE") || std::atoi(std::getenv("DSGB10_PF_SUM4_FUSE")) != 0;
+  return on && pf_attn64 && pf_sum4_fuse && p_toa && L < 20 && !has_wp && ab_ffn_on(M, Q, ch_cap) &&
+         Q * kRanks <= cap && (Q / 2) >= 256;
 }
 
 static bool ab_wo_on(bool p_toa, int L, int M, int Q, size_t ch_cap, int cap, bool has_wp) {
@@ -820,6 +836,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
           static const bool pf_sum4_fuse =
               !std::getenv("DSGB10_PF_SUM4_FUSE") || std::atoi(std::getenv("DSGB10_PF_SUM4_FUSE")) != 0;
           const bool fuse_s4 = pf_sum4_fuse && n >= 256;
+          const bool defer_wob3 = ab_wob3_on(p.toa, L, M, Q, ch.cap, p.cap, (opt.wave_probe >> L & 1) != 0);
           for (int k = 0; k < kRanks; ++k) {
             if (attn_fp8) {
               dsk::gemm_woa_fp8_pq_p(oq_all + (size_t)k * n * kQ, os_all + (size_t)k * n * (kQ / 32), n,
@@ -832,9 +849,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                               kOGroupRows, nullptr, p.oq, p.os, st);
             }
             if (fuse_s4 && k == kRanks - 1) {
-              const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
-                                     p.sub, kDim};
-              dsk::gemm_fp8_sum4_p(p.oq, p.os, n, bseg, kOPart, p.part, (size_t)Q * kDim, st);
+              if (!defer_wob3) {
+                const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart,
+                                       g.sob + (size_t)k * (kDim / 32) * (kOPart / 32), p.sub, kDim};
+                dsk::gemm_fp8_sum4_p(p.oq, p.os, n, bseg, kOPart, p.part, (size_t)Q * kDim, st);
+              }
             } else {
               const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                      p.part + (size_t)k * Q * kDim, kDim};
@@ -1005,12 +1024,24 @@ void Model::Impl::ffn_p(int L, int M) {
       }
       dsk::sum4_bf16_p(p.part, (size_t)Qh * kDim, (size_t)Qh * kDim, p.sub + (size_t)off * kDim, st);
     };
+    const bool do_wob3 = !do_wo && ab_wob3_on(p.toa, L, M, Q, ch.cap, p.cap, (opt.wave_probe >> L & 1) != 0);
+    auto run_wob3_half = [&](int h) {
+      const PLayer& g = p.pl[L];
+      const int off = h * Qh;
+      constexpr int k = kRanks - 1;
+      const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                             p.sub + (size_t)off * kDim, kDim};
+      dsk::gemm_fp8_sum4_p(p.oq + (size_t)off * kOPart, p.os + (size_t)off * (kOPart / 32), Qh, bseg, kOPart,
+                           p.part + (size_t)off * kDim, (size_t)Q * kDim, st);
+    };
     if (do_wo) run_wo_half(0);
+    else if (do_wob3) run_wob3_half(0);
     run_abnd_gate(0);
     if (prof && do_wo) pev_rec(4, st);
     cs_after(p, st, 0);
     launch_ag(0);
     if (do_wo) run_wo_half(1);
+    else if (do_wob3) run_wob3_half(1);
     run_abnd_gate(1);
     if (prof) pev_rec(5, st);
     // 2. Wait for ag(A), immediately launch ag(B) on p.cs while Half A shared expert runs on st!
@@ -1039,7 +1070,14 @@ void Model::Impl::ffn_p(int L, int M) {
                                 hq_perm))
       die("ab_ffn: dmr(M) unexpectedly declined");
     if (prof) pev_rec(9, st);
-    const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
+    const bool next_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
+    if (next_engram) {
+      const int ne = engram_index(L + 1);
+      ops::wait_seq(&p.e_done[2 * p.e_last + ne], &p.e_wait[2 * p.e_last + ne], p.cs);
+      comm::allgather(ch, p.e_send[p.e_last][ne], p.e_gath, p.e_seg[p.e_last][ne], p.cs);
+      p.e_ag_prepped = L + 1;
+    }
+    const int nL = L + 1 < kLayers && !next_engram ? L + 1 : -1;
     boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
                p.a_comb);
     if (prof) {
