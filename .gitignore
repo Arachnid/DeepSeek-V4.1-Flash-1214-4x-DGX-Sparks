@@ -11,3 +11,5 @@ __pycache__/
 .env
 scripts/local.sh
 fleet.conf
+# local handoff docs
+handoff_v*.md
