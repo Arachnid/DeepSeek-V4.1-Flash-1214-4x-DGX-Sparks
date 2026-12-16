@@ -21,6 +21,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 import argparse
 import gc
 import hashlib
+import io
 import json
 import os
 import socket
@@ -36,7 +37,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 
 from jpeg_recovery import recover_truncated_jpeg
 
@@ -249,11 +250,31 @@ def decode_videos(req):
     return results
 
 
+def _normalize_exif(raw: bytes) -> bytes:
+    """Apply EXIF orientation (tag 274 != 1) before ip.load_image plans the vision grid.
+    Images without a non-identity EXIF orientation pass through unchanged (zero copy).
+    """
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            orient = img.getexif().get(274)
+            if orient in (None, 1):
+                return raw
+            oriented = ImageOps.exif_transpose(img)
+            if oriented.mode != "RGB":
+                oriented = oriented.convert("RGB")
+            buf = io.BytesIO()
+            oriented.save(buf, format="PNG", compress_level=1)
+            return buf.getvalue()
+    except Exception:
+        return raw
+
+
 @torch.inference_mode()
 def measure(raw: bytes):
     """One image read and cut into ViT patches, and the layout of its span (the reference's load_image
     and image_token_types): CPU work. `types.numel()` is the rows the image will take, known here,
     before the ViT has run on it."""
+    raw = _normalize_exif(raw)
     with torch.device("cuda"):  # the same default device as `encode`, as before the two were split
         patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = ip.load_image({"data": raw}, args)
         types = ip.image_token_types(n_llm_h, n_llm_w)
