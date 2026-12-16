@@ -20,6 +20,7 @@
 
 #include "attn/attn_common.cuh"
 #include "common/check.h"
+#include "kernels/common.cuh"
 #include "kernels/pa_common.cuh"
 #include "kernels/prefill_attn.h"
 
@@ -69,6 +70,8 @@ struct PArgs {
   const float* sink;
   float scale;
   uint16_t* out;
+  uint8_t* out_q;
+  uint8_t* out_s;
 };
 
 // block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
@@ -507,6 +510,8 @@ struct P64Args {
   const float* sink;
   float scale;
   uint16_t* out;
+  uint8_t* out_q;
+  uint8_t* out_s;
 };
 
 __device__ __forceinline__ void issue_block64(const P64Args& a, uint8_t* sm, int p, int b, int st) {
@@ -708,6 +713,7 @@ __device__ __forceinline__ void pv_block64(const uint8_t* cod, const uint8_t* sc
   }
 }
 
+template <bool FP8_OUT>
 __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -766,42 +772,51 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
       qk_block64<true>(cod, scl, qhi_base, kg, dg, qa_reg, s);
     else
       qk_block64<false>(cod, scl, qhi_base, kg, dg, qa_reg, s);
+    // Asymmetric score exchange: dg==1 publishes both j=0,1 into hg's 2048 B Sx slice, 1 pair barrier (down from 4!),
+    // and only dg==0 computes scaled/masked scores, block maxima, and softmax probabilities P.
     {
-      float* mine = sx + (w * 32 + lane) * 4;
-      const float* oth = sx + ((w ^ 1) * 32 + lane) * 4;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        *reinterpret_cast<float4*>(mine) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
-        pa::bar_sync(1 + hg * 2 + kg, 64);
-        const float4 p0 = *reinterpret_cast<const float4*>(oth);
-        s[j][0] = __fadd_rn(s[j][0], p0.x);
-        s[j][1] = __fadd_rn(s[j][1], p0.y);
-        s[j][2] = __fadd_rn(s[j][2], p0.z);
-        s[j][3] = __fadd_rn(s[j][3], p0.w);
-        pa::bar_sync(1 + hg * 2 + kg, 64);
+      float* slot_kg = sx + (hg * 4 + kg * 2) * 128;
+      if (dg == 1) {
+        *reinterpret_cast<float4*>(slot_kg + lane * 4) = make_float4(s[0][0], s[0][1], s[0][2], s[0][3]);
+        *reinterpret_cast<float4*>(slot_kg + (32 + lane) * 4) = make_float4(s[1][0], s[1][1], s[1][2], s[1][3]);
+      }
+      pa::bar_sync(1 + hg * 2 + kg, 64);
+      if (dg == 0) {
+        const float4 p0 = *reinterpret_cast<const float4*>(slot_kg + lane * 4);
+        const float4 p1 = *reinterpret_cast<const float4*>(slot_kg + (32 + lane) * 4);
+        s[0][0] = __fadd_rn(s[0][0], p0.x);
+        s[0][1] = __fadd_rn(s[0][1], p0.y);
+        s[0][2] = __fadd_rn(s[0][2], p0.z);
+        s[0][3] = __fadd_rn(s[0][3], p0.w);
+        s[1][0] = __fadd_rn(s[1][0], p1.x);
+        s[1][1] = __fadd_rn(s[1][1], p1.y);
+        s[1][2] = __fadd_rn(s[1][2], p1.z);
+        s[1][3] = __fadd_rn(s[1][3], p1.w);
       }
     }
     float mx0 = -INFINITY, mx1 = -INFINITY;
+    if (dg == 0) {
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+      for (int j = 0; j < 2; ++j)
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int key = 16 * kg + 8 * j + 2 * t + (e & 1);
-        s[j][e] = val[key] ? __fmul_rn(s[j][e], a.scale) : -INFINITY;
-        if (e < 2) mx0 = fmaxf(mx0, s[j][e]);
-        else mx1 = fmaxf(mx1, s[j][e]);
+        for (int e = 0; e < 4; ++e) {
+          const int key = 16 * kg + 8 * j + 2 * t + (e & 1);
+          s[j][e] = val[key] ? __fmul_rn(s[j][e], a.scale) : -INFINITY;
+          if (e < 2) mx0 = fmaxf(mx0, s[j][e]);
+          else mx1 = fmaxf(mx1, s[j][e]);
+        }
+#pragma unroll
+      for (int x = 1; x < 4; x <<= 1) {
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, x));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, x));
       }
-#pragma unroll
-    for (int x = 1; x < 4; x <<= 1) {
-      mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, x));
-      mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, x));
-    }
-    if (dg == 0 && t == 0) {
-      red_m[kg * kHeads + g] = mx0;
-      red_m[kg * kHeads + g + 8] = mx1;
+      if (t == 0) {
+        red_m[kg * kHeads + g] = mx0;
+        red_m[kg * kHeads + g + 8] = mx1;
+      }
     }
     if (lw == 0 && lane == 0) upd[hg] = 0u;
-    pa::bar_sync(9 + hg, 128);  // ensure all 4 warps of hg finished reading Sx[hg] before writing P[hg] into it
+    pa::bar_sync(9 + hg, 128);  // ensure all warps of hg finished reading Sx[hg] before writing P[hg] into it
     auto make_p = [&](float mm0, float mm1) {
       float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
@@ -810,25 +825,25 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
         const float p2 = attn::bfround(expf(__fsub_rn(s[j][2], mm1))), p3 = attn::bfround(expf(__fsub_rn(s[j][3], mm1)));
         sum0 = __fadd_rn(__fadd_rn(sum0, p0), p1);
         sum1 = __fadd_rn(__fadd_rn(sum1, p2), p3);
-        if (dg == 0) {
-          const int col = 16 * kg + 8 * j + 2 * t;
-          *reinterpret_cast<uint32_t*>(ps + g * kPS64 + col) = pa::pack_h2(p0, p1);
-          *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS64 + col) = pa::pack_h2(p2, p3);
-        }
+        const int col = 16 * kg + 8 * j + 2 * t;
+        *reinterpret_cast<uint32_t*>(ps + g * kPS64 + col) = pa::pack_h2(p0, p1);
+        *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS64 + col) = pa::pack_h2(p2, p3);
       }
 #pragma unroll
       for (int x = 1; x < 4; x <<= 1) {
         sum0 = __fadd_rn(sum0, __shfl_xor_sync(0xffffffffu, sum0, x));
         sum1 = __fadd_rn(sum1, __shfl_xor_sync(0xffffffffu, sum1, x));
       }
-      if (dg == 0 && t == 0) {
+      if (t == 0) {
         red_l[kg * kHeads + g] = sum0;
         red_l[kg * kHeads + g + 8] = sum1;
       }
     };
-    if (b > 0) make_p(m0, m1);
-    const bool need_upd = (b == 0 || mx0 > m0 + kLazy || mx1 > m1 + kLazy);
-    if (__any_sync(0xffffffffu, need_upd) && lane == 0) atomicOr(&upd[hg], 1u);
+    if (dg == 0) {
+      if (b > 0) make_p(m0, m1);
+      const bool need_upd = (b == 0 || mx0 > m0 + kLazy || mx1 > m1 + kLazy);
+      if (__any_sync(0xffffffffu, need_upd) && lane == 0) atomicOr(&upd[hg], 1u);
+    }
     pa::bar_sync(9 + hg, 128);
     if (upd[hg]) {
       const float bm0 = fmaxf(red_m[g], red_m[kHeads + g]);
@@ -846,7 +861,7 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
       }
       m0 = mn0;
       m1 = mn1;
-      make_p(m0, m1);
+      if (dg == 0) make_p(m0, m1);
       pa::bar_sync(9 + hg, 128);
     }
     l0 = __fadd_rn(l0, __fadd_rn(red_l[g], red_l[kHeads + g]));
@@ -876,9 +891,36 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
             wv[4 + i] = finish_pair(__fdiv_rn(oh[2 * i][2 * hh + 1], dd), __fdiv_rn(oh[2 * i + 1][2 * hh + 1], dd),
                                     dbase + 8 + 2 * i, tb);
           }
-          uint4* dst = reinterpret_cast<uint4*>(out_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
-          dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-          dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
+          if constexpr (FP8_OUT) {
+            float fv[16];
+            float lmax = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              fv[2 * i] = __uint_as_float(wv[i] << 16);
+              fv[2 * i + 1] = __uint_as_float(wv[i] & 0xFFFF0000u);
+              lmax = fmaxf(lmax, fmaxf(fabsf(fv[2 * i]), fabsf(fv[2 * i + 1])));
+            }
+            const float bmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 1));
+            const uint32_t ex = act_scale_byte(bmax);
+            const float inv = __uint_as_float((254u - ex) << 23);
+            uint32_t q4[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              uint16_t p0, p1;
+              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p0) : "f"(fv[4 * i + 1] * inv), "f"(fv[4 * i] * inv));
+              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p1) : "f"(fv[4 * i + 3] * inv), "f"(fv[4 * i + 2] * inv));
+              q4[i] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+            }
+            uint8_t* oq_g = a.out_q + (size_t)hg * a.grp_stride;
+            uint8_t* os_g = a.out_s + (size_t)hg * (a.grp_stride >> 5);
+            *reinterpret_cast<uint4*>(oq_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase) =
+                make_uint4(q4[0], q4[1], q4[2], q4[3]);
+            if ((t & 1) == 0) os_g[((size_t)r * kHeads + g + 8 * hh) * (kHead >> 5) + (dbase >> 5)] = (uint8_t)ex;
+          } else {
+            uint4* dst = reinterpret_cast<uint4*>(out_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
+            dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
+            dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
+          }
         }
       };
       store_half(2 * lw, o0);
@@ -891,12 +933,13 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
 
 void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, int rows, const float2* table,
                      attn::Window win, attn::Compressed ckv, const int* topk, int kmax, const float* sink64,
-                     uint16_t* out, cudaStream_t s, int win_lo) {
+                     uint16_t* out, cudaStream_t s, int win_lo, uint8_t* out_q, uint8_t* out_s) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
     CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem64));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p64_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem64));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p64_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem64));
     return n;
   }();
   if (kmax % kBlk64 || kmax > kMaxK || (kmax > 0 && !topk) || win_lo < 0) die("sparse_attn_p64: kmax %d", kmax);
@@ -916,7 +959,12 @@ void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, i
   a.sink = sink64;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
-  attn_p64_kernel<<<std::min(rows, nsm), kThreads64, kSmem64, s>>>(a);
+  a.out_q = out_q;
+  a.out_s = out_s;
+  if (out_q && out_s)
+    attn_p64_kernel<true><<<std::min(rows, nsm), kThreads64, kSmem64, s>>>(a);
+  else
+    attn_p64_kernel<false><<<std::min(rows, nsm), kThreads64, kSmem64, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
 

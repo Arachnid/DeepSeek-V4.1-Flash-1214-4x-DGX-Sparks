@@ -313,6 +313,9 @@ void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs,
 // out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
+// FP8 x FP8 GEMM for the 4th wo_b partial with rank-order sum4(((part[0]+part[1])+part[2])+this) fused into epilogue.
+void gemm_fp8_sum4_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg& seg, int K,
+                     const __nv_bfloat16* part, size_t slot, cudaStream_t st);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
@@ -330,6 +333,8 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* 
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
 void gemm_woa_fp8_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                     uint8_t* q, uint8_t* qs, cudaStream_t st);
+void gemm_woa_fp8_pq_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+                       int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st);
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.

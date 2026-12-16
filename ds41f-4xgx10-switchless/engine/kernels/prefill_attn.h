@@ -27,7 +27,8 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
 // sink64: [64] floats (4 groups of 16). Preserves independent per-16-head lazy-max and exact fp16 MMA math.
 void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, int rows, const float2* table,
                      attn::Window win, attn::Compressed ckv, const int* topk, int kmax, const float* sink64,
-                     uint16_t* out, cudaStream_t s, int win_lo = 0);
+                     uint16_t* out, cudaStream_t s, int win_lo = 0, uint8_t* out_q = nullptr,
+                     uint8_t* out_s = nullptr);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
@@ -42,7 +43,7 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 // layer 20: the best pool_k blocks of 8 positions [rows][pool_k].
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
-                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s);
+                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, int pos0 = -1, int pos_stride = 1);
 
 // ---- compressor (prefill_comp.cu) -------------------------------------------------------------------
 // attn::compressor_project as a tensor-core GEMM (x [rows][5120] bf16 -> kv, score fp32 [rows][512];
