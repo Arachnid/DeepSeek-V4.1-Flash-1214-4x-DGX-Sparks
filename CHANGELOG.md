@@ -2,6 +2,18 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.4 (2026-12-16)
+
+- **Concurrent streaming smoothness & zero-freeze prefill scheduling (`35d0b77`, `d5c3add`, `99a8e88`):**
+  - Added **adaptive, replay-aware prefill chunking** (`--weave-rows 1088 --weave-ms 76`): keeps full `8,192`-row chunks when idle (`21.8K` cold prefill `2.4 s`), drops to `1,088` rows while decoders are active, splits final CED chunks `> 512` rows, and yields to active decoders with a brief grace window between consecutive admissions.
+  - Added **deterministic planned weave step budgets** (`Cmd::max_steps`) for both `spec_batch_loop` and `spec_loop` so ahead-of-time speculative verify steps stop cleanly on the final planned step (zero wasted GPU steps per weave pause), persisted deterministic batch rate EMAs (`btok/bms`) across woven resumes, and skipped unused `copy_init()`/`feed()` when `DSGB10_COPY_SHARED=0`.
+  - Added **incremental DSML tool-call streaming** on both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` SSE routes (hardened against truncation, malformed delimiters, and duplicate params): first visible tool-call delta **`3,868 ms → 302 ms`** (`1 → 251` streamed deltas).
+  - Upgraded `dsfront` delivery: encoded `Frame::Submit` outside the shared `conn` mutex, enabled `TCP_NODELAY`, added immediate disconnect cancellation (`tx.closed()`), fixed quadratic string copies in Anthropic block accumulation, and added a decoupled adaptive per-stream SSE jitter buffer (`DSGB10_SSE_PACE_MS=24`, `0` = off, `<= 35 ms` max hold).
+  - Measured live via [`tools/validate/smoothness.py`](tools/validate/smoothness.py) (`DERISKED=1`, `8/8` `concurrent == solo` PASS): steady C=4 max gap **`2,114 ms → 129 ms`** (`16.3×` lower, `0` gaps `> 200 ms`); C=4 during 20K + 3×3.5K prefills max freeze **`2,295 ms → 212 ms`** (`10.8×` lower, `p99` `689 → 195 ms`, `0` gaps `> 500 ms`).
+- **Native `spark-attic` display-carveout support & rank-0 memory headroom (`fb36d28`, `f0702f0`):**
+  - Integrated [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) cleanly in `engine/model/attic.{h,cpp}` (`ATTIC=auto|1|0`): borrows up to **`2,044 MiB/rank` (`+8.0 GiB` cluster-wide)** of unused GB10 display carveout via `SOCK_SEQPACKET` + `SCM_RIGHTS` + `libcuda.so.1` VMM into the contiguous session store without consuming `MemAvailable`. Fails closed silently to `cudaMalloc` when `spark-attic` is not installed or a display is active.
+  - Defaulted `SESSION_MARGIN_GIB=6` with `VISION=1` (`4` with `VISION=0`) in `scripts/{config,common}.sh` so `spark1` keeps comfortable headroom above `dsfront`'s `3,072 MiB` `Protect` threshold even when Engram, session store, and vision are all warm.
+
 ## v1.3 (2026-12-15)
 
 - **Copy-draft `cudaGraphLaunch` hang fix & watchdog hardening (`#9`, `b0fb9d8`, `69c7035`, `b4f6ffe`):**
