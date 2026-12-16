@@ -194,6 +194,50 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free)\n", rank,
               M, (double)(free0 - free1) / 1073741824.0, free1 / 1073741824.0);
+  // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): replicate wq_b, wo_a, and attn_sink across
+  // all 4 ranks (~1.06 GiB/rank) when every rank has >= 6.5 GiB free, eliminating all 20 WO-A all-to-alls and
+  // 17 of 20 Q-LoRA all-gathers while preserving bit-identical rank-order WO-B partials.
+  static const bool want_toa = !std::getenv("DSGB10_PF_TOA") || std::atoi(std::getenv("DSGB10_PF_TOA")) != 0;
+  if (want_toa && opt.n_layers >= 20) {
+    uint64_t f_loc[2] = {(uint64_t)free1, 0};
+    uint64_t f_all[kRanks][2] = {};
+    CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, f_loc, 16, cudaMemcpyHostToDevice, st));
+    comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
+    CUDA_CHECK(cudaMemcpyAsync(f_all, p.gath, sizeof(f_all), cudaMemcpyDeviceToHost, st));
+    sync();
+    uint64_t min_free = f_all[0][0];
+    for (int r = 1; r < kRanks; ++r) min_free = std::min(min_free, f_all[r][0]);
+    if (min_free >= (uint64_t)(6.5 * 1073741824.0)) {
+      const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
+      const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
+      for (int L = 0; L < 20; ++L) {
+        PLayer& g = p.pl[L];
+        g.wqb = dalloc<uint8_t>(kRanks * wqb_b);
+        g.sqb = dalloc<uint8_t>(kRanks * sqb_b);
+        g.woa = dalloc<uint8_t>(kRanks * woa_b);
+        g.soa = dalloc<uint8_t>(kRanks * soa_b);
+        g.sink = dalloc<float>((size_t)kRanks * kHeads);
+      }
+      if (ring) ring->barrier();
+      for (int L = 0; L < 20; ++L) {
+        const LayerW& w = lw[L];
+        PLayer& g = p.pl[L];
+        const comm::AgSeg gt[5] = {{w.wqb, g.wqb, wqb_b},
+                                   {w.sqb, g.sqb, sqb_b},
+                                   {w.woa, g.woa, woa_b},
+                                   {w.soa, g.soa, soa_b},
+                                   {w.sink, g.sink, (size_t)kHeads * sizeof(float)}};
+        comm::allgather_multi(ch, gt, 5, st);
+      }
+      sync();
+      p.toa = true;
+      size_t free2 = 0;
+      CUDA_CHECK(cudaMemGetInfo(&free2, &total));
+      if (rank == 0)
+        std::printf("rank 0: prefill token-owner 64-head attention (DSGB10_PF_TOA=1): %.2f GiB (%.2f GiB free)\n",
+                    (double)(free1 - free2) / 1073741824.0, free2 / 1073741824.0);
+    }
+  }
 }
 
 #ifdef DSGB10_NVTX
@@ -584,7 +628,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
   const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
-  const bool pack_qkv = pf_pack_qkv && M >= 64;
+  const bool toa = p.toa && L < 20 && win_lo < 0 && M >= 64;
+  const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
+  const bool need_q_ag = !toa || (idx_stride && idx_src(L) && M >= 512);
   const bool local_pair = pf_local_pair && ncomp == 2 && (a & 7) == 0 && (M & 1) == 0 && M >= 64 &&
                           (a / 2 + 2 * Q) <= kvs[kv_slot(L)].cap;
   if (n > 0) {
@@ -618,8 +664,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (pack_qkv) {
     uint8_t* const lk0 = p.lin_kv + (size_t)(a - base) * kHead;
     uint8_t* const ls0 = p.lin_sc + (size_t)(a - base) * (kHead / 32);
-    ag[nag++] = {p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora};
-    ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
+    if (need_q_ag) {
+      ag[nag++] = {p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora};
+      ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
+    }
     ag[nag++] = {lk0 + (size_t)r0 * kHead, lk0, (size_t)Q * kHead};
     ag[nag++] = {ls0 + (size_t)r0 * (kHead / 32), ls0, (size_t)Q * (kHead / 32)};
   } else {
@@ -653,14 +701,49 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                            k.compressed(), k.keys(), p.cs);
   }
   // queries: q_norm, act_quant (when not packed), wq_b (+ pure-compute index query prep overlapped with p.cs); then join p.cs
+  static const bool pf_idx_ov = std::getenv("DSGB10_PF_IDX_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_IDX_OVERLAP")) != 0;
+  const bool do_idx_prep = pf_idx_ov && idx_src(L);
+  if (toa) {
+    if (do_idx_prep) index_prep_p(L, M, fuse_wpf);
+    rs_join(p, st);
+    if (idx_src(L)) index_p(L, a, M, do_idx_prep, fuse_wpf);
+    // Ring writeback + snapshot copies only read p.lin_kv/p.lin_sc: overlap on p.cs with all 4 local head groups.
+    cs_after(p, st, 0);
+    ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false, p.cs);
+    for (const auto& sn : snaps) {
+      const size_t off = (size_t)(sn.first - kSnapRows - base);
+      CUDA_CHECK(cudaMemcpyAsync(snap_kv(sn.second, L), p.lin_kv + off * kHead, kSnapKv, cudaMemcpyDeviceToDevice, p.cs));
+      CUDA_CHECK(cudaMemcpyAsync(snap_sc(sn.second, L), p.lin_sc + off * (kHead / 32), kSnapSc, cudaMemcpyDeviceToDevice, p.cs));
+    }
+    if (n > 0) {
+      const int kmax = L < 2 ? 0 : kIdxTopk;
+      const int* tk_r0 = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))] + (size_t)r0 * kIdxTopk;
+      const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
+      const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
+      const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
+      const uint8_t* const qq_loc = p.qq + (size_t)r0 * kQLora;
+      const uint8_t* const qs_loc = p.qs + (size_t)r0 * (kQLora / 32);
+      for (int k = 0; k < kRanks; ++k) {
+        const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q, kQ};
+        dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);
+        dsk::sparse_attn_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink + (size_t)k * kHeads, U(p.o), st, 0);
+        dsk::gemm_woa_p(p.o, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+        const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                               p.part + (size_t)k * Q * kDim, kDim};
+        dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+      }
+      dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
+    rs_join(p, st);
+    return;
+  }
   if (!pack_qkv) {
     attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
     dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
   }
   const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
   dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
-  static const bool pf_idx_ov = std::getenv("DSGB10_PF_IDX_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_IDX_OVERLAP")) != 0;
-  const bool do_idx_prep = pf_idx_ov && idx_src(L);
   if (do_idx_prep) index_prep_p(L, M, fuse_wpf);
   rs_join(p, st);
   if (idx_src(L)) index_p(L, a, M, do_idx_prep, fuse_wpf);

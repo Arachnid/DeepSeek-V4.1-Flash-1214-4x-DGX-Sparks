@@ -353,7 +353,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     } else {
       while (n < maxk && surv[n] >= thresh) ++n;
     }
-    for (int j = 0; j < ops::kDrafts; ++j) ssv[k][j] = surv[j];
+    for (int j = 0; j < ops::kDrafts; ++j) ssv[k][j] = maxk > 0 ? surv[j] : 0.f;
   }
   if (k < ops::kMaxSess) {
     sn[k] = on ? n : -1;
@@ -493,6 +493,28 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   o.next_spos0[k] = P;
   for (int j = 0; j < ops::kSessTok; ++j) o.next_stok[k][j] = s.next_tok[j];
   __threadfence_system();
+}
+
+// Select active sessions that can actually use draft proposals (maxk > 0) after accept updates SpecState.
+// Populates compact bent/pstab tables and sets hpass = Sd (0 = empty no-draft body, 1..bents = draft passes).
+__global__ void k_spec_draft_select(const ops::StepIn* in, const ops::SpecState* ss, int* bent, int* pstab,
+                                    cudaGraphConditionalHandle hpass, int ndb, int skip_zero) {
+  if (threadIdx.x != 0) return;
+  const int ns = min(max(in->nsess, 1), ops::kMaxSess);
+  int Sd = 0;
+  for (int k = 0; k < ns; ++k) {
+    if (!in->sess_on[k]) continue;
+    if (skip_zero) {
+      const int P = ss[k].pos0 + ss[k].count;
+      const int maxk = max(0, min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P));
+      if (maxk <= 0) continue;
+    }
+    bent[Sd] = k;
+    const int sl = in->sess_slot[k];
+    for (int j = 0; j < ndb; ++j) pstab[Sd * ndb + j] = sl;
+    ++Sd;
+  }
+  cudaGraphSetConditional(hpass, (unsigned)Sd);
 }
 
 // ---- copy drafts (spec.h) ------------------------------------------------------------------------------
@@ -1631,19 +1653,28 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     nodes += kn;
     tail.assign(1, wn);
   }
-  // the draft passes over the entries on, after the last accept: a switch over their number S (the
-  // device's: k_spec_in_batch sets S - 1), body S - 1 running passes of at most kBatchEnts entries over
-  // the compact list (bent, pstab), each entry's token its bonus in its SpecState
+  // the draft passes over the entries that can use proposals, after the last accept: k_spec_draft_select
+  // compacts sessions with maxk > 0 into (bent, pstab) and sets hpass = Sd (body 0 = no-draft empty body,
+  // body S = passes over S entries), each entry's token its bonus in its SpecState
   {
+    static const bool skip_zero =
+        !std::getenv("DSGB10_DSPARK_SKIP_ZERO") || std::atoi(std::getenv("DSGB10_DSPARK_SKIP_ZERO")) != 0;
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
+    k_spec_draft_select<<<1, 32, 0, st>>>(in_d, sp.ss, sp.bent, sp.pstab, hpass, dspark::draft_rows_batch(),
+                                          skip_zero ? 1 : 0);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+    tail.assign(deps, deps + nd);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     cudaGraphNodeParams pp{};
     pp.type = cudaGraphNodeTypeConditional;
     pp.conditional.handle = hpass;
     pp.conditional.type = cudaGraphCondTypeSwitch;
-    pp.conditional.size = sp.bents;
+    pp.conditional.size = sp.bents + 1;  // body 0: empty (Sd == 0, skip DSpark completely)
     cudaGraphNode_t psw;
     CUDA_CHECK(cudaGraphAddNode(&psw, g, tail.data(), nullptr, tail.size(), &pp));
     for (int S = 1; S <= sp.bents; ++S) {
-      cudaGraph_t body = pp.conditional.phGraph_out[S - 1];
+      cudaGraph_t body = pp.conditional.phGraph_out[S];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
       // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
       const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::batch_ents();

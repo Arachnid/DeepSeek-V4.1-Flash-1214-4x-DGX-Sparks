@@ -40,12 +40,16 @@ struct PLayer {
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
   uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
   uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): all 4 ranks' wq_b, wo_a, and attn_sink
+  uint8_t *wqb = nullptr, *sqb = nullptr, *woa = nullptr, *soa = nullptr;
+  float* sink = nullptr;
 };
 
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
+  bool toa = false;           // token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20)
   // this rank's rows (row 0 = the chunk's row r0)
   bf16 *x, *mid, *y, *yraw, *sub;
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
