@@ -723,14 +723,33 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
       const uint8_t* const qq_loc = p.qq + (size_t)r0 * kQLora;
       const uint8_t* const qs_loc = p.qs + (size_t)r0 * (kQLora / 32);
-      for (int k = 0; k < kRanks; ++k) {
-        const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q, kQ};
-        dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);
-        dsk::sparse_attn_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink + (size_t)k * kHeads, U(p.o), st, 0);
-        dsk::gemm_woa_p(p.o, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
-        const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
-                               p.part + (size_t)k * Q * kDim, kDim};
-        dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+      static const bool pf_attn64 =
+          !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
+      if (pf_attn64 && n * kRanks <= p.cap) {
+        for (int k = 0; k < kRanks; ++k) {
+          const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + (size_t)k * n * kQ, kQ};
+          dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);
+        }
+        dsk::sparse_attn_p64(U(p.q), (size_t)n * kQ, p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink, U(p.o), st, 0);
+        for (int k = 0; k < kRanks; ++k) {
+          dsk::gemm_woa_p(p.o + (size_t)k * n * kQ, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows,
+                          nullptr, p.oq, p.os, st);
+          const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                                 p.part + (size_t)k * Q * kDim, kDim};
+          dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+        }
+      } else {
+        for (int k = 0; k < kRanks; ++k) {
+          const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q, kQ};
+          dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);
+          dsk::sparse_attn_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink + (size_t)k * kHeads, U(p.o), st,
+                             0);
+          dsk::gemm_woa_p(p.o, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os,
+                          st);
+          const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                                 p.part + (size_t)k * Q * kDim, kDim};
+          dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+        }
       }
       dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);

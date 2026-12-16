@@ -21,6 +21,14 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
                    int win_lo = 0);
 
+// Token-owner 64-head shared-KV sparse attention (CQSP-64): 1 CTA (512 threads = 4 head groups x 4 warps)
+// owns 1 query across all 64 heads, loading each packed KV block once for all 4 head groups (4x less global
+// KV traffic). q_pre / out are group-major: group g in 0..3 starts at base + g * grp_stride (in uint16_t).
+// sink64: [64] floats (4 groups of 16). Preserves independent per-16-head lazy-max and exact fp16 MMA math.
+void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, int rows, const float2* table,
+                     attn::Window win, attn::Compressed ckv, const int* topk, int kmax, const float* sink64,
+                     uint16_t* out, cudaStream_t s, int win_lo = 0);
+
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
 // i < n = (pos[rows-1]+1)/ratio (0 past row r's own length), and with bkeys the block maxima (the row's
