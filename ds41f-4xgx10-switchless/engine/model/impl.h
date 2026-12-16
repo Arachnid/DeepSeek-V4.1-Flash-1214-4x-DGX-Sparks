@@ -361,7 +361,7 @@ struct Model::Impl {
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)
-  void ced_project(int M);
+  void ced_project(int a, int M);
   void ced_keep(int a, int M);
   void ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps);
 

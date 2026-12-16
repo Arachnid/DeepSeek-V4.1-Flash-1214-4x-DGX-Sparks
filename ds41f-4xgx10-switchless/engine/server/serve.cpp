@@ -1569,12 +1569,15 @@ class Server {
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
     // the interleave: with reads in progress the run pauses after weave_ms, for a read's next chunk;
-    // on batched runs, broadcast a deterministic planned step budget so spec_batch_loop stops ahead-launching
-    // on the final planned step (zero wasted speculative steps per weave pause).
+    // broadcast a deterministic planned step budget using measured per-batch-size step duration so
+    // spec_loop / spec_batch_loop stop ahead-launching on the final planned step without overrunning weave_ms.
     weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
-    const int planned_steps = !reads_.empty() && o_.weave_ms > 0 ? std::max(2, (o_.weave_ms + 19) / 38)
-                              : grace_until_ > 0                 ? 2
-                                                                 : 0;
+    const int bs = std::min<int>((int)fl.size(), 16);
+    const double est_step = weave_step_ms_[bs] > 0 ? weave_step_ms_[bs] : (bs == 1 ? 26.0 : 38.0);
+    const int planned_steps = !reads_.empty() && o_.weave_ms > 0
+                                  ? std::clamp((int)std::lround((double)o_.weave_ms / est_step), 1, 6)
+                              : grace_until_ > 0 ? 2
+                                                 : 0;
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns, planned_steps);
     else decode_batch(fl, turns, why, planned_steps);
     weave_until_ = 0;
@@ -1654,7 +1657,9 @@ class Server {
       }
     });
     if (ctl) m_.set_ctl(0);
-    f.dec_s += now_s() - t_dec;
+    const double dec_dt = now_s() - t_dec;
+    f.dec_s += dec_dt;
+    if (e.vsteps > 0 && dec_dt > 0) update_weave_step_ms(1, 1e3 * dec_dt / e.vsteps);
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
     add(f.de, e);
@@ -1811,6 +1816,7 @@ class Server {
     std::vector<double> d;
     for (size_t i = 1; i < g_t_wait.size(); ++i) d.push_back(1e3 * (g_t_wait[i] - g_t_wait[i - 1]));
     std::sort(d.begin(), d.end());
+    if (!d.empty()) update_weave_step_ms(std::min(n, 16), d[d.size() / 2]);
     std::string dr;
     if (drafts) {
       int ver = 0, acc = 0;
@@ -1936,8 +1942,15 @@ class Server {
   std::list<Read> reads_;       // prompt reads in progress, the oldest first (their sessions are in flight)
   Read* mark_read_ = nullptr;   // the read whose state operations the model's marks time (Model::mark)
   weave::Sched ws_;             // whose chunk is next, and when the requests decoding have a run
+  void update_weave_step_ms(int bs, double ms) {
+    if (bs < 1 || bs > 16 || !(ms > 0.0)) return;
+    const double clamped = std::clamp(ms, 15.0, 90.0);
+    weave_step_ms_[bs] = weave_step_ms_[bs] > 0.0 ? 0.35 * clamped + 0.65 * weave_step_ms_[bs] : clamped;
+  }
+
   double weave_until_ = 0;      // the interleave pauses the run in progress at this time (0: no pause)
   double grace_until_ = 0;      // brief decode grace window after a whole() admission while arrivals queue
+  double weave_step_ms_[17] = {};  // measured EMA step duration (ms) by active batch size 1..16
   bool yield_decode_ = false;   // true after a whole() prefill so active decoders run before the next admission
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot

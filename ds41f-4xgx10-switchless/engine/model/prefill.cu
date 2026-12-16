@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -81,8 +82,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)M4 * kDim);
   p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
-  p.qq = dalloc<uint8_t>((size_t)M * kQLora);
-  p.qs = dalloc<uint8_t>((size_t)M * kQLora / 32);
+  p.qq = dalloc<uint8_t>((size_t)M4 * kQLora);
+  p.qs = dalloc<uint8_t>((size_t)M4 * kQLora / 32);
   p.qq_s = dalloc<uint8_t>((size_t)Q * kQLora);
   p.qs_s = dalloc<uint8_t>((size_t)Q * kQLora / 32);
   p.oq = dalloc<uint8_t>((size_t)M * kOPart);
@@ -90,8 +91,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.oqa = dalloc<uint8_t>((size_t)M4 * kOPart);
   p.osa = dalloc<uint8_t>((size_t)M4 * kOPart / 32);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
-  p.lin_kv = dalloc<uint8_t>((size_t)(M + 127) * kHead);
-  p.lin_sc = dalloc<uint8_t>((size_t)(M + 127) * kHead / 32);
+  p.lin_kv = dalloc<uint8_t>((size_t)(M4 + 127) * kHead);
+  p.lin_sc = dalloc<uint8_t>((size_t)(M4 + 127) * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
   p.pos_s = dalloc<int>(Q);
@@ -132,6 +133,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.e_xs = dalloc<uint8_t>((size_t)Q * kEngramK / 32);
   p.e_kv = dalloc<bf16>((size_t)kRanks * Q * kEngramN);
   p.e_part = dalloc<uint8_t>((size_t)kRanks * Q * kEngramPartBytes);
+  p.e_usrc = dalloc<int>((size_t)Q);
+  p.e_umap = dalloc<int>((size_t)Q);
+  p.e_usrc_h = halloc<int>((size_t)2 * Q);
+  p.e_umap_h = halloc<int>((size_t)2 * Q);
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
   uint8_t* tmp = dalloc<uint8_t>((size_t)kHead * kDim * 2);  // a gathered compressor matrix before tiling
@@ -323,14 +328,62 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   comm::allgather(ch, p.e_send[set][e], p.e_gath, p.e_seg[set][e], st);
   const int n = p.n;
   if (n == 0) return;
-  ops::engram_pack(p.e_gath, p.e_off[set][e] + (size_t)p.r0 * kEngramCols, n, p.e_xq, p.e_xs, st);
+  static const bool pf_engram_dedup =
+      !std::getenv("DSGB10_PF_ENGRAM_DEDUP") || std::atoi(std::getenv("DSGB10_PF_ENGRAM_DEDUP")) != 0;
+  int U = n;
+  const int* d_usrc = nullptr;
+  const int* d_umap = nullptr;
+  if (pf_engram_dedup && n >= 64) {
+    // Exact 24-ID row deduplication: identical 24 Engram IDs produce bit-identical packed rows and WKV outputs.
+    // Image tokens all share identical blocked-lookback IDs, collapsing vision spans to 1 unique row automatically.
+    int* const usrc = p.e_usrc_h + (size_t)e * p.Q;
+    int* const umap = p.e_umap_h + (size_t)e * p.Q;
+    uint32_t tab_sz = 128;
+    while (tab_sz < (uint32_t)(n * 2)) tab_sz <<= 1;
+    std::vector<int> ht(tab_sz, -1);
+    const uint32_t mask = tab_sz - 1;
+    const uint32_t* const all_ids = p.ids[set].data();
+    auto row_ids = [&](int i) -> const uint32_t* {
+      return all_ids + ((size_t)(p.r0 + i) * 2 + e) * kEngramCols;
+    };
+    int nu = 0;
+    for (int i = 0; i < n; ++i) {
+      const uint32_t* const id = row_ids(i);
+      uint64_t h = 14695981039346656037ULL;
+      for (int c = 0; c < kEngramCols; ++c) h = (h ^ id[c]) * 1099511628211ULL;
+      uint32_t slot = (uint32_t)((h ^ (h >> 32)) & mask);
+      int found = -1;
+      while (ht[slot] >= 0) {
+        const int u = ht[slot];
+        if (std::memcmp(row_ids(usrc[u]), id, kEngramCols * sizeof(uint32_t)) == 0) {
+          found = u;
+          break;
+        }
+        slot = (slot + 1) & mask;
+      }
+      if (found < 0) {
+        found = nu;
+        usrc[nu++] = i;
+        ht[slot] = found;
+      }
+      umap[i] = found;
+    }
+    if (nu * 100 <= n * 85) {
+      U = nu;
+      CUDA_CHECK(cudaMemcpyAsync(p.e_usrc, usrc, (size_t)U * sizeof(int), cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.e_umap, umap, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, st));
+      d_usrc = p.e_usrc;
+      d_umap = p.e_umap;
+    }
+  }
+  ops::engram_pack(p.e_gath, p.e_off[set][e] + (size_t)p.r0 * kEngramCols, U, p.e_xq, p.e_xs, st, d_usrc);
   const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
   dsk::Fp8Seg seg[kRanks];
   for (int r = 0; r < kRanks; ++r) seg[r] = {g.ewkv + r * wb, g.eskv + r * sb, p.e_kv + (size_t)r * p.Q * kEngramN, kEngramN};
-  dsk::gemm_fp8_p(p.e_xq, p.e_xs, n, seg, kRanks, kEngramK, st);
+  dsk::gemm_fp8_p(p.e_xq, p.e_xs, U, seg, kRanks, kEngramK, st);
   for (int r = 0; r < kRanks; ++r)
     ops::engram_partial(p.x, p.e_kv + (size_t)r * p.Q * kEngramN, w.e_w, r, n, p.e_part + (size_t)r * n * kEngramPartBytes,
-                        st);
+                        st, d_umap);
   if (!img_span.empty())  // vision: image rows pass through (gate * 0), as model.py's token_mask
     img_runs(p.a_cur + p.r0, n, [&](size_t, int i0, int i1) {
       for (int r = 0; r < kRanks; ++r)
@@ -524,46 +577,86 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
   static const bool pf_wpf_fuse = std::getenv("DSGB10_PF_WPF_FUSE") && std::atoi(std::getenv("DSGB10_PF_WPF_FUSE")) != 0;
+  static const bool pf_pack_qkv = !std::getenv("DSGB10_PF_PACK_QKV") || std::atoi(std::getenv("DSGB10_PF_PACK_QKV")) != 0;
+  static const bool pf_local_pair =
+      !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
   const bool fuse_wpf = pf_wpf_fuse && idx_stride && idx_src(L) && L < 20 && !reindex(L) && M >= 512;
+  const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
+  const float2* tab = L < 2 ? rope_plain : rope_yarn;
+  const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
+  const bool pack_qkv = pf_pack_qkv && M >= 64;
+  const bool local_pair = pf_local_pair && ncomp == 2 && (a & 7) == 0 && (M & 1) == 0 && M >= 64 &&
+                          (a / 2 + 2 * Q) <= kvs[kv_slot(L)].cap;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
     dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    if (pack_qkv) {
+      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+      dsk::act_quant(p.qr, n, kQLora, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), st);
+      attn::kv_write(U(p.kvx + (size_t)r0 * kHead), U(w.kv_norm), p.pos + r0, tab, win, nullptr, n, st);
+    }
     if (ncomp) {
       dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
       if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
       else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
+      if (local_pair) {
+        const KvSrc& k = kvs[kv_slot(L)];
+        const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
+        dsk::compressor_emit_p(p.ckvf + (size_t)r0 * kHead, p.cscf + (size_t)r0 * kHead, p.pos + r0, n, cw,
+                               attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn, k.compressed(), k.keys(), st,
+                               false);
+      }
     }
     if (fuse_wpf) {
       dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
       ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
     }
   }
-  comm::AgSeg ag[5] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
-                       {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
-                       {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
-                       {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4},
-                       {}};
-  int nag = 2 + ncomp;
+  comm::AgSeg ag[comm::kMaxAgSegs];
+  int nag = 0;
+  if (pack_qkv) {
+    uint8_t* const lk0 = p.lin_kv + (size_t)(a - base) * kHead;
+    uint8_t* const ls0 = p.lin_sc + (size_t)(a - base) * (kHead / 32);
+    ag[nag++] = {p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora};
+    ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
+    ag[nag++] = {lk0 + (size_t)r0 * kHead, lk0, (size_t)Q * kHead};
+    ag[nag++] = {ls0 + (size_t)r0 * (kHead / 32), ls0, (size_t)Q * (kHead / 32)};
+  } else {
+    ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
+    ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
+  }
+  if (local_pair) {
+    const KvSrc& k = kvs[kv_slot(L)];
+    const attn::Compressed ckv = k.compressed();
+    const attn::IndexKeys ik = k.keys();
+    const size_t j0 = (size_t)(a / 2), jr = (size_t)(r0 / 2), jq = (size_t)(Q / 2);
+    ag[nag++] = {ckv.kv + (j0 + jr) * 256, ckv.kv + j0 * 256, jq * 256};
+    ag[nag++] = {ckv.sc + (j0 + jr) * 32, ckv.sc + j0 * 32, jq * 32};
+    ag[nag++] = {ik.k + (j0 + jr) * 64, ik.k + j0 * 64, jq * 64};
+    ag[nag++] = {ik.sc + (j0 + jr) * 4, ik.sc + j0 * 4, jq * 4};
+  } else if (ncomp) {
+    ag[nag++] = {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
+    if (ncomp > 1) ag[nag++] = {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4};
+  }
   if (fuse_wpf) ag[nag++] = {p.wpf, p.wpf_all, (size_t)Q * kIdxHeads * 4};
   comm::allgather_multi(ch, ag, nag, st);
   // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys.
-  // Overlap ring_copy + kv_write + tensor-core compressor_emit_p on p.cs with q_norm + act_quant + wq_b on st.
-  const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
-  const float2* tab = L < 2 ? rope_plain : rope_yarn;
-  const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
+  // Overlap ring_copy (+ kv_write + compressor_emit_p when not packed/local) on p.cs with wq_b on st.
   cs_after(p, st, 0);
   ring_copy(L, base, a, base, true, p.cs);
-  attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, p.cs);
-  if (ncomp) {
+  if (!pack_qkv) attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, p.cs);
+  if (ncomp && !local_pair) {
     const KvSrc& k = kvs[kv_slot(L)];
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
     dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
                            k.compressed(), k.keys(), p.cs);
   }
-  // queries: q_norm, act_quant, wq_b (+ pure-compute index query prep overlapped with p.cs); then join p.cs
-  attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
-  dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
+  // queries: q_norm, act_quant (when not packed), wq_b (+ pure-compute index query prep overlapped with p.cs); then join p.cs
+  if (!pack_qkv) {
+    attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
+    dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
+  }
   const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
   dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
   static const bool pf_idx_ov = std::getenv("DSGB10_PF_IDX_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_IDX_OVERLAP")) != 0;
@@ -728,19 +821,37 @@ static void ced_copy(Prefill& p, uint8_t* rec, int i, int cnt, bool to_rec, cuda
 
 // Layer 20's compressor for every row of an encoder chunk: on entry y holds this rank's rows' layer-20
 // input (the boundary after layer 19), as the exact path's layer 20 has it.
-void Model::Impl::ced_project(int M) {
+void Model::Impl::ced_project(int a, int M) {
   NVTX_RANGE("ced_project");
   Prefill& p = *pf;
   constexpr int L = 20;
   const LayerW& w = lw[L];
+  const KvSrc& k = kvs[kv_slot(L)];
+  const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
+  static const bool pf_local_pair =
+      !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
+  const bool local_emit = pf_local_pair && (a & 3) == 0 && M >= 64 && (a + 4 * p.rq) <= k.cap;
   if (p.n > 0) {
     dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
+    if (local_emit)
+      dsk::compressor_emit_p(p.ckvf + (size_t)p.r0 * kHead, p.cscf, p.pos + p.r0, p.n, cw,
+                             attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn, k.compressed(), k.keys(), st,
+                             false);
+  }
+  if (local_emit) {
+    const attn::Compressed ckv = k.compressed();
+    const attn::IndexKeys ik = k.keys();
+    const size_t j0 = (size_t)a, jr = (size_t)p.r0, jq = (size_t)p.rq;
+    const comm::AgSeg ag[4] = {{ckv.kv + (j0 + jr) * 256, ckv.kv + j0 * 256, jq * 256},
+                               {ckv.sc + (j0 + jr) * 32, ckv.sc + j0 * 32, jq * 32},
+                               {ik.k + (j0 + jr) * 64, ik.k + j0 * 64, jq * 64},
+                               {ik.sc + (j0 + jr) * 4, ik.sc + j0 * 4, jq * 4}};
+    comm::allgather_multi(ch, ag, 4, st);
+    return;
   }
   const comm::AgSeg ag{p.ckvf + (size_t)p.r0 * kHead, p.ckvf, (size_t)p.rq * kHead * 4};
   comm::allgather_multi(ch, &ag, 1, st);
-  const KvSrc& k = kvs[kv_slot(L)];
-  const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
   dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
                          k.compressed(), k.keys(), st);
 }
@@ -860,7 +971,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + a, st);  // drafter2: feature dump
   if (ced) {
-    ced_project(M);
+    ced_project(a, M);
     ced_keep(a, M);
     if (sp) {  // the replay; of the snapshots only one at its end covers the decoder layers
       std::vector<std::pair<int, uint8_t*>> at_end;

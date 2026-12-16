@@ -202,12 +202,12 @@ void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, f
 
 void compressor_emit_p(const float* kv, const float* score, const int* pos, int rows, const attn::CompressorWeights& w,
                        attn::CompressorCarry carry, const float2* table, attn::Compressed ckv, attn::IndexKeys ik,
-                       cudaStream_t s) {
+                       cudaStream_t s, bool save_carry) {
   if (rows < 1 || (w.ratio != 1 && w.ratio != 2)) die("compressor_emit_p: rows %d ratio %d", rows, w.ratio);
   const int per = kEE * w.ratio;
   emit_p_kernel<<<(rows + per - 1) / per, kEThreads, 0, s>>>(kv, score, pos, rows, w, carry, table, ckv, ik);
   CUDA_CHECK(cudaGetLastError());
-  if (w.ratio > 1) {
+  if (w.ratio > 1 && save_carry) {
     carry_p_kernel<<<rows < 16 ? rows : 16, 128, 0, s>>>(kv, score, pos, rows, carry);
     CUDA_CHECK(cudaGetLastError());
   }

@@ -47,7 +47,7 @@ void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, f
 // runs on tensor cores in another summation order (rare one-step differences in index-key elements).
 void compressor_emit_p(const float* kv, const float* score, const int* pos, int rows, const attn::CompressorWeights& w,
                        attn::CompressorCarry carry, const float2* table, attn::Compressed ckv, attn::IndexKeys ik,
-                       cudaStream_t s);
+                       cudaStream_t s, bool save_carry = true);
 
 // ---- mHC (prefill_mhc.cu) ---------------------------------------------------------------------------
 // hc_fn [24][20480] fp32 as three bf16 parts in MMA fragment order (exact), made once per weight.
