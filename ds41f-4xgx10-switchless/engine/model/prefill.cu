@@ -753,9 +753,15 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         if (prof) pev_rec(2, st);
         dsk::sparse_attn_p64(U(p.q), (size_t)n * kQ, p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink, U(p.o), st, 0);
         if (prof) pev_rec(3, st);
+        static const bool pf_woa_fp8 =
+            !std::getenv("DSGB10_PF_WOA_FP8") || std::atoi(std::getenv("DSGB10_PF_WOA_FP8")) != 0;
         for (int k = 0; k < kRanks; ++k) {
-          dsk::gemm_woa_p(p.o + (size_t)k * n * kQ, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows,
-                          nullptr, p.oq, p.os, st);
+          if (pf_woa_fp8 && n >= 256)
+            dsk::gemm_woa_fp8_p(p.o + (size_t)k * n * kQ, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK,
+                                kOGroupRows, p.oq, p.os, st);
+          else
+            dsk::gemm_woa_p(p.o + (size_t)k * n * kQ, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK,
+                            kOGroupRows, nullptr, p.oq, p.os, st);
           const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                  p.part + (size_t)k * Q * kDim, kDim};
           dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
@@ -915,14 +921,19 @@ void Model::Impl::ffn_p(int L, int M) {
     // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)
     cs_after(p, st, 2);
     dsk::moe_shared_slice(p.yq, p.ys, M, Mh, Mh, kExperts, w.moe, p.moe_ws, p.cs);
+    static const bool pf_ldsm_a =
+        !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
+    const bool hq_perm = pf_ldsm_a && dsk::moe_down_p24a_dmr_can(ch, M, Q);
     dsk::MoePCfg mc;
     mc.phases = 1 | 4;
     mc.side = nullptr;
+    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     rs_join(p, st);  // sh(B) finished long ago during up(M)!
     if (prof) pev_rec(8, st);
     // 4. ONE single FULL-M 1-launch Direct-MR W2 + RS with 4-op ab_remap!
-    if (!dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], true))
+    if (!dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], true,
+                                hq_perm))
       die("ab_ffn: dmr(M) unexpectedly declined");
     if (prof) pev_rec(9, st);
     const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
@@ -976,19 +987,25 @@ void Model::Impl::ffn_p(int L, int M) {
   // reduce-scatter by rows (fp32 sums in rank order, rounded to bf16) run as one kernel on the comm
   // stream under the next group's down; for chunks whose combine runs inside the down kernel
   // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
+  static const bool pf_ldsm_a =
+      !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
+  const bool hq_perm = pf_ldsm_a && dsk::moe_down_p24a_dmr_can(ch, M, Q);
   if (pf_sh_ov) {
     mc.phases = 1 | 4;
     mc.side = nullptr;
+    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     rs_join(p, st);
   } else {
     mc.phases = 1 | 2 | 4;
     mc.side = p.cs;
+    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     mc.side = nullptr;
   }
   if (prof) pev_rec(7, st);
-  const bool dmr = dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1]);
+  const bool dmr =
+      dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, hq_perm);
   float *p24_ymoe = nullptr, *p24_ysum = nullptr;
   const bool p24a = !dmr && dsk::moe_p24a_out_ptrs(p.moe_ws, M, kExperts, Q, &p24_ymoe, &p24_ysum);
   const bool fuses = !dmr && (dsk::moe_prefill_fuses(M) || p24a);

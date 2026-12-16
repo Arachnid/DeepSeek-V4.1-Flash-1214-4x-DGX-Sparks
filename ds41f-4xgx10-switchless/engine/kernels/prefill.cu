@@ -19,11 +19,14 @@
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
 
+#include <cuda.h>
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace dsk {
 
@@ -173,10 +176,13 @@ __device__ __forceinline__ uint2 quant8(const float (&v)[8], uint32_t& e) {
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
   e = act_scale_byte(m);
-  uint32_t b[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) b[i] = quant_e4m3(v[i], e);
-  return make_uint2(b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24, b[4] | b[5] << 8 | b[6] << 16 | b[7] << 24);
+  const float inv = __uint_as_float((254u - e) << 23);
+  uint16_t p0, p1, p2, p3;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p0) : "f"(v[1] * inv), "f"(v[0] * inv));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p1) : "f"(v[3] * inv), "f"(v[2] * inv));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p2) : "f"(v[5] * inv), "f"(v[4] * inv));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p3) : "f"(v[7] * inv), "f"(v[6] * inv));
+  return make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
 }
 
 __device__ __forceinline__ void bf16x8(const uint4& u, float (&v)[8]) {
@@ -406,6 +412,157 @@ struct G16Args {
   float* yf1 = nullptr;
   bool rnd = false;
 };
+
+// Fused MXFP8 x MXFP8 grouped wo_a GEMM: quantizes BF16 x -> e4m3+ue8m0 on-the-fly during K-tile load,
+// runs m16n8k32 e4m3 x e4m3 MMA (214 TF), and fuses BF16 -> block-32 act_quant directly to q/qs (zero DRAM intermediates).
+template <int BM, int BN, int WM, int WN, int STAGES>
+__global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa_fp8(G16Args a) {
+  constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
+  constexpr int MI = WM / 16, NI = WN / 8;
+  constexpr int SA = BM * 64, SB = BN * 64, SSA = BM * 2, STG = SA + SB + SSA;
+  constexpr int BCH = BN * 4 / NTH;
+  static_assert(NI % 2 == 0 && BCH * NTH == BN * 4 && (BM * 8) % NTH == 0, "woa_fp8 tile shape");
+  extern __shared__ __align__(128) uint8_t smem[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int wm = warp % NWM, wn = warp / NWM;
+  const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
+  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+  const int grp = n0 / a.group_rows;
+
+  const uint8_t* bsrc[BCH];
+  uint32_t bdst[BCH];
+#pragma unroll
+  for (int j = 0; j < BCH; ++j) {
+    const int i = tid + j * NTH, r = i >> 2, c = i & 3, n = n0 + r;
+    bsrc[j] = a.W + (size_t)(n >> 3) * KT * 512 + (n & 7) * 64 + 16 * c;
+    bdst[j] = SA + r * 64 + 16 * (c ^ ((r >> 1) & 3));
+  }
+  const uint16_t* sfb_p[NI];
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni) {
+    const int n = n0 + wn * WN + ni * 8;
+    sfb_p[ni] = reinterpret_cast<const uint16_t*>(a.S + (size_t)(n >> 5) * KB);
+  }
+  uint32_t sfb_n[NI];
+  auto load_sfb = [&](int kt) {
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) sfb_n[ni] = __ldg(sfb_p[ni] + kt);
+  };
+  const uint32_t s_base = smem_addr(smem);
+  auto load_b = [&](int kt, int buf) {
+    const uint32_t s0 = s_base + buf * STG;
+#pragma unroll
+    for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j] + (size_t)kt * 512, true);
+  };
+  auto quant_a = [&](int kt, int buf) {
+    uint8_t* smA = smem + buf * STG;
+    uint8_t* smSA = smA + SA + SB;
+    constexpr int APASS = (BM * 8) / NTH;
+#pragma unroll
+    for (int j = 0; j < APASS; ++j) {
+      const int i = tid + j * NTH, r = i >> 3, v = i & 7;
+      const int row = min(m0 + r, M - 1);
+      const uint4 u = __ldg(reinterpret_cast<const uint4*>(
+          a.x + (size_t)row * a.lda + (size_t)grp * K + kt * 64 + v * 8));
+      float f[8];
+      bf16x8(u, f);
+      uint32_t e;
+      const uint2 qv = quant8(f, e);
+      const int c16 = v >> 1, sw = c16 ^ ((r >> 1) & 3);
+      *reinterpret_cast<uint2*>(smA + r * 64 + sw * 16 + (v & 1) * 8) = qv;
+      if ((v & 3) == 0) smSA[r * 2 + (v >> 2)] = (uint8_t)e;
+    }
+  };
+
+  float acc[MI][NI][4];
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
+
+  pdl_launch_dependents();
+  pdl_wait();
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < KT) load_b(s, s);
+    dsk::cp_async_commit();
+    if (s < KT) quant_a(s, s);
+  }
+  load_sfb(0);
+  for (int kt = 0; kt < KT; ++kt) {
+    uint32_t sfb[2][NI];
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni], sfb[1][ni] = sfb_n[ni] >> 8;
+    if (kt + 1 < KT) load_sfb(kt + 1);
+    cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    const int nk = kt + STAGES - 1;
+    if (nk < KT) load_b(nk, nk % STAGES);
+    dsk::cp_async_commit();
+    const uint32_t sa0 = s_base + (kt % STAGES) * STG, sb0 = sa0 + SA;
+    const uint8_t* smSA = smem + (kt % STAGES) * STG + SA + SB;
+#pragma unroll
+    for (int kb = 0; kb < 2; ++kb) {
+      uint32_t af[MI][4], bfr[NI][2], sfa[MI];
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        const int r = wm * WM + mi * 16 + (lane & 7) + 8 * ((lane >> 3) & 1), c = 2 * kb + (lane >> 4);
+        ldsm4(sa0 + r * 64 + 16 * (c ^ ((r >> 1) & 3)), af[mi][0], af[mi][1], af[mi][2], af[mi][3]);
+        sfa[mi] = smSA[(wm * WM + mi * 16 + g + 8 * (lane & 1)) * 2 + kb];
+      }
+#pragma unroll
+      for (int nj = 0; nj < NI / 2; ++nj) {
+        const int r = wn * WN + nj * 16 + (lane & 7) + 8 * (lane >> 4), c = 2 * kb + ((lane >> 3) & 1);
+        ldsm4(sb0 + r * 64 + 16 * (c ^ ((r >> 1) & 3)), bfr[2 * nj][0], bfr[2 * nj][1], bfr[2 * nj + 1][0],
+              bfr[2 * nj + 1][1]);
+      }
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+          mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[mi],
+                        sfb[kb][ni]);
+    }
+    if (nk < KT) quant_a(nk, nk % STAGES);
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+
+  constexpr int LDC = BN + 8;
+  __nv_bfloat16* sC = reinterpret_cast<__nv_bfloat16*>(smem);
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      const int r = wm * WM + mi * 16 + g, c = wn * WN + ni * 8 + 2 * t;
+      *reinterpret_cast<uint32_t*>(&sC[r * LDC + c]) = pack_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
+      *reinterpret_cast<uint32_t*>(&sC[(r + 8) * LDC + c]) = pack_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
+    }
+  __syncthreads();
+  static_assert((BM * (BN / 32)) % (NTH / 4) == 0, "woa_fp8 epilogue passes");
+  for (int u0 = 0; u0 < BM * (BN / 32); u0 += NTH / 4) {
+    const int u = u0 + tid / 4, r = u / (BN / 32), jb = u % (BN / 32), row = m0 + r, c = 32 * jb + 8 * (lane & 3);
+    float v[8];
+    bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+    uint32_t e;
+    const uint2 qv = quant8(v, e);
+    if (row < M) {
+      *reinterpret_cast<uint2*>(a.q + (size_t)row * a.N + n0 + c) = qv;
+      if ((lane & 3) == 0) a.qs[(size_t)row * (a.N / 32) + n0 / 32 + jb] = (uint8_t)e;
+    }
+  }
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES>
+void launch_woa_fp8(const G16Args& a, cudaStream_t st) {
+  constexpr int NTH = BM / WM * (BN / WN) * 32;
+  const size_t smem =
+      std::max<size_t>((size_t)STAGES * (BM * 64 + BN * 64 + BM * 2), (size_t)BM * (BN + 8) * 2);
+  static bool attr = false;
+  if (!attr) set_smem(k_gemm_woa_fp8<BM, BN, WM, WN, STAGES>, smem), attr = true;
+  launch_pdl(k_gemm_woa_fp8<BM, BN, WM, WN, STAGES>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, false,
+             a);
+}
 
 template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
 __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) {
@@ -1651,6 +1808,13 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* 
   else launch_gemm16<64, 64, 32, 32, 4, true>(a, st);
 }
 
+void gemm_woa_fp8_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
+                    uint8_t* q, uint8_t* qs, cudaStream_t st) {
+  if (M < 1 || K % 64 || N % 256 || group_rows % 256) die("gemm_woa_fp8_p: M=%d N=%d K=%d", M, N, K);
+  G16Args a{x, K * (N / group_rows), M, K, W, S, N, group_rows, nullptr, nullptr, q, qs};
+  launch_woa_fp8<128, 256, 64, 64, 3>(a, st);
+}
+
 void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* y,
                      cudaStream_t st) {
   if (M < 1 || K % 64 || N % 64) die("gemm_fp8w_f32_p: M=%d N=%d K=%d", M, N, K);
@@ -1809,23 +1973,112 @@ __global__ void __launch_bounds__(256) k_moe_prep_p24a(const int* __restrict__ o
   }
 }
 
+__device__ __forceinline__ void mbar_init(uint64_t* m, uint32_t cnt) {
+  const uint32_t addr = smem_addr(m);
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(addr), "r"(cnt) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive(uint64_t* m) {
+  const uint32_t addr = smem_addr(m);
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];\n" ::"r"(addr) : "memory");
+}
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* m, uint32_t tx_bytes) {
+  const uint32_t addr = smem_addr(m);
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;\n" ::"r"(addr), "r"(tx_bytes)
+               : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint64_t* m, uint32_t parity) {
+  const uint32_t addr = smem_addr(m);
+  asm volatile(
+      "{\n .reg .pred P1;\n MBAR_W_%=:\n"
+      " mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1;\n"
+      " @!P1 bra MBAR_W_%=;\n}\n" ::"r"(addr),
+      "r"(parity)
+      : "memory");
+}
+__device__ __forceinline__ void tma_load_3d(uint32_t smem_dst, const CUtensorMap* tmap, uint32_t mbar_addr,
+                                            int32_t c0, int32_t c1, int32_t c2) {
+  asm volatile(
+      "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes"
+      " [%0], [%1, {%3, %4, %5}], [%2];\n"
+      :
+      : "r"(smem_dst), "l"(tmap), "r"(mbar_addr), "r"(c0), "r"(c1), "r"(c2)
+      : "memory");
+}
+
+static bool get_l3_tmap(const void* ptr, int E, int T_per_e, int P_steps, uint32_t box_k4, uint32_t box_n16,
+                        CUtensorMap& out) {
+  struct Key {
+    const void* p;
+    int e, t, p_st;
+    uint32_t bk, bn;
+    bool operator==(const Key& o) const {
+      return p == o.p && e == o.e && t == o.t && p_st == o.p_st && bk == o.bk && bn == o.bn;
+    }
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const {
+      return ((uintptr_t)k.p >> 4) ^ ((size_t)k.e * 2654435761u) ^ ((size_t)k.t << 16) ^ k.bk;
+    }
+  };
+  static std::mutex mu;
+  static std::unordered_map<Key, CUtensorMap, Hash> cache;
+  Key key{ptr, E, T_per_e, P_steps, box_k4, box_n16};
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+      out = it->second;
+      return true;
+    }
+  }
+  using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
+                                const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
+                                CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+  static EncodeFn encode_fn = []() -> EncodeFn {
+    void* fp = nullptr;
+    cudaDriverEntryPointQueryResult st{};
+    if (cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &fp, cudaEnableDefault, &st) == cudaSuccess &&
+        st == cudaDriverEntryPointSuccess)
+      return reinterpret_cast<EncodeFn>(fp);
+    return nullptr;
+  }();
+  if (!encode_fn) return false;
+  const cuuint64_t gdim[3] = {128u, (cuuint64_t)(4 * P_steps), (cuuint64_t)E * (cuuint64_t)T_per_e};
+  const cuuint64_t gstr[2] = {128u, (cuuint64_t)P_steps * 512u};
+  const cuuint32_t bdim[3] = {128u, box_k4, box_n16};
+  const cuuint32_t estr[3] = {1u, 1u, 1u};
+  CUtensorMap tm{};
+  CUresult rc = encode_fn(&tm, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, const_cast<void*>(ptr), gdim, gstr, bdim, estr,
+                          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (rc != CUDA_SUCCESS) return false;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    cache.emplace(key, tm);
+  }
+  out = tm;
+  return true;
+}
+
 // P3.1: 128x256 512-thread (2x8 warps) persistent 3-stage cp.async Banded Ordered-Ticket W2 + Fused Combine + L2 Discard.
 // 0-ULP bit-identical to k_moe_down_g + k_moe_combine: each K64 step is 1 cp.async16/thread for smA and 1 for smB,
 // hiding 100% of DRAM latency with ZERO weight-prefetch registers (REG:128, STACK:0).
 constexpr int kDownP24aSmem = 65536 + 128 * kKB2P + 16 * kP2P * 8 * 4 + 128 * 4 + 128 + 16;  // ~73.5 KiB <= 99 KiB
 
-template <bool H, bool CS, bool DMR = false>
+template <bool H, bool CS, bool DMR = false, bool TMA = false, bool PERM_A = false>
 __global__ __maxnreg__(128) void k_moe_down_p24a(
     MoePArgs a, const int4* __restrict__ tiles128, const int* __restrict__ ntiles128,
     uint32_t* __restrict__ work_ctr, const uint8_t* __restrict__ perm_slot, float* __restrict__ band,
     uint32_t* __restrict__ tickets, int cb256_0, int ncb256, int B,
+    const __grid_constant__ CUtensorMap tmW2,
     comm::DevChannel ch = {}, uint32_t* __restrict__ band_done = nullptr,
     const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
   constexpr int M_TILE = 128, N_TILE = 256, NS = kP2P, ST = 3;
   uint64_t s0_dmr = 0;
   if constexpr (DMR) s0_dmr = comm::next_seq(ch);
   __shared__ bool sm_last_tile;
-  extern __shared__ __align__(16) uint8_t dsm[];
+  __shared__ __align__(8) uint64_t tma_mbar[ST];
+  extern __shared__ __align__(128) uint8_t dsm[];
   // Union (65,536 B): 3-stage smA[3][128*64] (24 KiB) + smB[3][16*512] (24 KiB) = 48 KiB, reused as sO[128][256] bf16 (64 KiB)
   uint8_t* smA = dsm;                                      // [ST][128][64]
   uint4* smB = reinterpret_cast<uint4*>(dsm + ST * 8192);  // [ST][16][32]
@@ -1850,7 +2103,16 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
   //   smA: 128 rows x 4 uint4s (64 B) = 512 -> rA = tid >> 2, c16A = tid & 3
   //   smB: 16 n16_grps x 32 lanes (512 B) = 512 -> gB = warp, lB = lane
   const int rA = tid >> 2, c16A = tid & 3;
-  const int swA_off = rA * 64 + 32 * ((c16A >> 1) ^ ((rA >> 1) & 1)) + 16 * (c16A & 1);
+  const int swA_off = PERM_A ? (rA * 64 + 16 * (c16A ^ ((rA >> 1) & 3)))
+                             : (rA * 64 + 32 * ((c16A >> 1) ^ ((rA >> 1) & 1)) + 16 * (c16A & 1));
+  uint32_t tma_ph = 0u;
+  if constexpr (TMA) {
+    if (tid == 0) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) mbar_init(&tma_mbar[s], 1u);
+    }
+    __syncthreads();
+  }
 
   while (true) {
     if (tid == 0) sm_tile_id = (int)atomicAdd(work_ctr, 1u);
@@ -1882,7 +2144,14 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
 
     auto issue_stage = [&](int st, int p) {
       cp_async16<false>(smA0 + st * 8192 + swA_off, hq_row + p * 64, rA < rows, 0);
-      cp_async16<false>(smB0 + st * 8192 + tid * 16, w2_base + (size_t)p * 512, true, 0);
+      if constexpr (TMA) {
+        if (tid == 0) {
+          mbar_expect_tx(&tma_mbar[st], 8192u);
+          tma_load_3d(smB0 + st * 8192, &tmW2, smem_addr(&tma_mbar[st]), 0, 4 * p, e * 320 + cb256 * 16);
+        }
+      } else {
+        cp_async16<false>(smB0 + st * 8192 + tid * 16, w2_base + (size_t)p * 512, true, 0);
+      }
       dsk::cp_async_commit();
     };
 
@@ -1928,6 +2197,10 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
 
     // Wait for stage 0 (1 stage still in flight), then compute p = 0..8 while issuing p + 2
     dsk::cp_async_wait<1>();
+    if constexpr (TMA) {
+      if (tid == 0) mbar_wait(&tma_mbar[0], tma_ph & 1u);
+      tma_ph ^= 1u;
+    }
     __syncthreads();
 
 #pragma unroll
@@ -1952,20 +2225,27 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           for (int mi = 0; mi < 4; ++mi) {
             if (mi >= mt) break;
             const int r = mw * 64 + mi * 16 + g;
-            const int off = 32 * (blk ^ ((r >> 1) & 1)) + 8 * t;
-            const uint2 lo = *reinterpret_cast<const uint2*>(A_cur + r * 64 + off);
-            const uint2 hi = *reinterpret_cast<const uint2*>(A_cur + (r + 8) * 64 + off);
+            uint32_t a0, a1, a2, a3;
+            if constexpr (PERM_A) {
+              const int rl = mw * 64 + mi * 16 + (lane & 15), cl = 2 * blk + (lane >> 4);
+              ldsm4(smA0 + (p % ST) * 8192 + rl * 64 + 16 * (cl ^ ((rl >> 1) & 3)), a0, a1, a2, a3);
+            } else {
+              const int off = 32 * (blk ^ ((r >> 1) & 1)) + 8 * t;
+              const uint2 lo = *reinterpret_cast<const uint2*>(A_cur + r * 64 + off);
+              const uint2 hi = *reinterpret_cast<const uint2*>(A_cur + (r + 8) * 64 + off);
+              a0 = lo.x; a1 = hi.x; a2 = lo.y; a3 = hi.y;
+            }
             const uint32_t sfa = sS[(r + 8 * (lane & 1)) * kKB2P + unit];
             if (blk == 0) {
-              mma_e4m3_e2m1_bid<0, 0>(acc[mi][0], lo.x, hi.x, lo.y, hi.y, b0[0], b1[0], sfa, sw0);
-              mma_e4m3_e2m1_bid<0, 2>(acc[mi][1], lo.x, hi.x, lo.y, hi.y, b0[1], b1[1], sfa, sw0);
-              mma_e4m3_e2m1_bid<0, 0>(acc[mi][2], lo.x, hi.x, lo.y, hi.y, b0[2], b1[2], sfa, sw1);
-              mma_e4m3_e2m1_bid<0, 2>(acc[mi][3], lo.x, hi.x, lo.y, hi.y, b0[3], b1[3], sfa, sw1);
+              mma_e4m3_e2m1_bid<0, 0>(acc[mi][0], a0, a1, a2, a3, b0[0], b1[0], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 2>(acc[mi][1], a0, a1, a2, a3, b0[1], b1[1], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 0>(acc[mi][2], a0, a1, a2, a3, b0[2], b1[2], sfa, sw1);
+              mma_e4m3_e2m1_bid<0, 2>(acc[mi][3], a0, a1, a2, a3, b0[3], b1[3], sfa, sw1);
             } else {
-              mma_e4m3_e2m1_bid<0, 1>(acc[mi][0], lo.x, hi.x, lo.y, hi.y, b0[0], b1[0], sfa, sw0);
-              mma_e4m3_e2m1_bid<0, 3>(acc[mi][1], lo.x, hi.x, lo.y, hi.y, b0[1], b1[1], sfa, sw0);
-              mma_e4m3_e2m1_bid<0, 1>(acc[mi][2], lo.x, hi.x, lo.y, hi.y, b0[2], b1[2], sfa, sw1);
-              mma_e4m3_e2m1_bid<0, 3>(acc[mi][3], lo.x, hi.x, lo.y, hi.y, b0[3], b1[3], sfa, sw1);
+              mma_e4m3_e2m1_bid<0, 1>(acc[mi][0], a0, a1, a2, a3, b0[0], b1[0], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 3>(acc[mi][1], a0, a1, a2, a3, b0[1], b1[1], sfa, sw0);
+              mma_e4m3_e2m1_bid<0, 1>(acc[mi][2], a0, a1, a2, a3, b0[2], b1[2], sfa, sw1);
+              mma_e4m3_e2m1_bid<0, 3>(acc[mi][3], a0, a1, a2, a3, b0[3], b1[3], sfa, sw1);
             }
           }
         }
@@ -1974,6 +2254,13 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         dsk::cp_async_wait<1>();
       } else if (p + 1 < NS) {
         dsk::cp_async_wait<0>();
+      }
+      if constexpr (TMA) {
+        if (p + 1 < NS) {
+          const int nxt = (p + 1) % ST;
+          if (tid == 0) mbar_wait(&tma_mbar[nxt], (tma_ph >> nxt) & 1u);
+          tma_ph ^= (1u << nxt);
+        }
       }
       __syncthreads();
     }
@@ -2219,33 +2506,17 @@ __global__ void __launch_bounds__(1024) k_moe_prep_96(const int* __restrict__ of
   }
 }
 
-__device__ __forceinline__ void mbar_init(uint64_t* mbar, uint32_t count) {
-  const uint32_t addr = smem_addr(mbar);
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(addr), "r"(count) : "memory");
-}
-__device__ __forceinline__ void mbar_arrive(uint64_t* mbar) {
-  const uint32_t addr = smem_addr(mbar);
-  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];\n" ::"r"(addr) : "memory");
-}
-__device__ __forceinline__ void mbar_wait(uint64_t* mbar, uint32_t parity) {
-  const uint32_t addr = smem_addr(mbar);
-  asm volatile(
-      "{\n .reg .pred P1;\n MBAR_W_%=:\n"
-      " mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1;\n"
-      " @!P1 bra MBAR_W_%=;\n}\n" ::"r"(addr),
-      "r"(parity)
-      : "memory");
-}
-
 constexpr int kUp96Smem = 73728 + 2 * 96 * 4 + 2 * 192 * 4 * 2 + 96 * 8 + 12 * 6 * 4 + 64 + 64;  // ~78.8 KiB <= 99 KiB
 
-// P3.3: 96x192x128 512-thread Warp-Specialized (12 Consumer warps @ setmaxnreg 160 + 4 Producer warps @ setmaxnreg 32)
-// 2-stage mbarrier pipeline, branchless A-held / B-streamed ldmatrix.x4 + e2m1x8_expand + mma_e4m3_e2m1_bid.
-template <bool H, bool CS>
+// P3.3: 96x192x128 512-thread Warp-Specialized (12 Consumer warps @ setmaxnreg 152 + 4 Producer warps @ setmaxnreg 48)
+// 2-stage mbarrier pipeline, Native-L3 Rank-3 TMA for W1/W3, branchless A-held / B-streamed + e2m1x8_expand + mma_e4m3_e2m1_bid.
+template <bool H, bool CS, bool TMA = false>
 __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4* __restrict__ tiles96,
-                                                          const int* __restrict__ ntiles96) {
+                                                          const int* __restrict__ ntiles96,
+                                                          const __grid_constant__ CUtensorMap tmW1,
+                                                          const __grid_constant__ CUtensorMap tmW3, int hq_perm) {
   constexpr int M_TILE = 96, KC = 128, NCH = kDimP / KC;  // 40 chunks of 128 K
-  extern __shared__ __align__(16) uint8_t dsm[];
+  extern __shared__ __align__(128) uint8_t dsm[];
   uint8_t* smA = dsm;                                            // [2][12288]
   uint4* smB1 = reinterpret_cast<uint4*>(dsm + 24576);           // [2][768]
   uint4* smB3 = reinterpret_cast<uint4*>(dsm + 49152);           // [2][768]
@@ -2266,10 +2537,10 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
   const int q = blockIdx.x;
 
   if (tid == 0) {
-    mbar_init(&mbar[0], 128u);  // full[0]
-    mbar_init(&mbar[1], 128u);  // full[1]
-    mbar_init(&mbar[2], 384u);  // empty[0]
-    mbar_init(&mbar[3], 384u);  // empty[1]
+    mbar_init(&mbar[0], TMA ? 129u : 128u);  // full[0]
+    mbar_init(&mbar[1], TMA ? 129u : 128u);  // full[1]
+    mbar_init(&mbar[2], 384u);               // empty[0]
+    mbar_init(&mbar[3], 384u);               // empty[1]
   }
   if (tid < M_TILE) {
     stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
@@ -2298,6 +2569,13 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
         mbar_wait(&mbar[2 + st], (empty_ph >> st) & 1u);
         empty_ph ^= (1u << st);
       }
+      if constexpr (TMA) {
+        if (pt == 0) {
+          mbar_expect_tx(&mbar[st], 24576u);
+          tma_load_3d(smB10 + st * 12288, &tmW1, smem_addr(&mbar[st]), 0, 4 * p0, e * 36 + q * 12);
+          tma_load_3d(smB30 + st * 12288, &tmW3, smem_addr(&mbar[st]), 0, 4 * p0, e * 36 + q * 12);
+        }
+      }
       // 6 cp.async16/thread for smA (768/128 = 6)
 #pragma unroll
       for (int it = 0; it < 6; ++it) {
@@ -2305,15 +2583,17 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
         const int sw = r * KC + 32 * ((c >> 1) ^ (r & 3)) + 16 * (c & 1);
         cp_async16<false>(smA0 + st * 12288 + sw, a.xq + (size_t)stok[r] * kDimP + ch * KC + 16 * c, r < rows, 0);
       }
-      // 6 cp.async16/thread for smB1 and smB3 (12 n16 x 2 u x 32 lanes = 768/128 = 6)
+      if constexpr (!TMA) {
+        // 6 cp.async16/thread for smB1 and smB3 (12 n16 x 2 u x 32 lanes = 768/128 = 6)
 #pragma unroll
-      for (int it = 0; it < 6; ++it) {
-        const int u = pt + it * 128;
-        const int l = u & 31, uu = (u >> 5) & 1, ng = u >> 6;
-        const int nq = q * 12 + ng;
-        const size_t woff = (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + l) * 16 + (size_t)(p0 + uu) * 512;
-        cp_async16<false>(smB10 + st * 12288 + u * 16, a.w.w1 + woff, true, 0);
-        cp_async16<false>(smB30 + st * 12288 + u * 16, a.w.w3 + woff, true, 0);
+        for (int it = 0; it < 6; ++it) {
+          const int u = pt + it * 128;
+          const int l = u & 31, uu = (u >> 5) & 1, ng = u >> 6;
+          const int nq = q * 12 + ng;
+          const size_t woff = (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + l) * 16 + (size_t)(p0 + uu) * 512;
+          cp_async16<false>(smB10 + st * 12288 + u * 16, a.w.w1 + woff, true, 0);
+          cp_async16<false>(smB30 + st * 12288 + u * 16, a.w.w3 + woff, true, 0);
+        }
       }
       dsk::cp_async_commit();
       if (pt < M_TILE) {
@@ -2493,12 +2773,13 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
     const int r = u / 6, jb = u % 6;
     const float v = bf2f(sH[r * 200 + 32 * jb + lane]);
     const uint32_t ex = act_scale_byte(warp_max(fabsf(v)));
-    a.hq[(size_t)(base + r) * kInterP + q * 192 + 32 * jb + lane] = (uint8_t)quant_e4m3(v, ex);
+    const int dst_lane = hq_perm ? ((((lane >> 3) | ((lane & 4) ? 4 : 0)) << 2) | (lane & 3)) : lane;
+    a.hq[(size_t)(base + r) * kInterP + q * 192 + 32 * jb + dst_lane] = (uint8_t)quant_e4m3(v, ex);
     if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + q * 6 + jb] = (uint8_t)ex;
   }
 }
 
-void launch_up_96x192(MoePArgs a, const MoePWs& b, int M, int E, bool h, bool cs, cudaStream_t st) {
+void launch_up_96x192(MoePArgs a, const MoePWs& b, int M, int E, bool h, bool cs, bool hq_perm, cudaStream_t st) {
   static int4* s_tiles96 = nullptr;
   static int* s_ntiles96 = nullptr;
   static size_t s_cap96 = 0;
@@ -2512,18 +2793,25 @@ void launch_up_96x192(MoePArgs a, const MoePWs& b, int M, int E, bool h, bool cs
   }
   k_moe_prep_96<<<1, 1024, 0, st>>>(b.off, E, s_tiles96, s_ntiles96);
   CUDA_CHECK(cudaGetLastError());
-  using K = void (*)(MoePArgs, const int4*, const int*);
-  static const K ks[2][2] = {
-      {k_moe_up_96x192<false, false>, k_moe_up_96x192<false, true>},
-      {k_moe_up_96x192<true, false>, k_moe_up_96x192<true, true>},
+  static const bool pf_tma = !std::getenv("DSGB10_PF_TMA") || std::atoi(std::getenv("DSGB10_PF_TMA")) != 0;
+  CUtensorMap tmW1{}, tmW3{};
+  const bool use_tma = pf_tma && get_l3_tmap(a.w.w1, E, 36, kP1P, 8u, 12u, tmW1) &&
+                       get_l3_tmap(a.w.w3, E, 36, kP1P, 8u, 12u, tmW3);
+  using K = void (*)(MoePArgs, const int4*, const int*, CUtensorMap, CUtensorMap, int);
+  static const K ks[2][2][2] = {
+      {{k_moe_up_96x192<false, false, false>, k_moe_up_96x192<false, true, false>},
+       {k_moe_up_96x192<true, false, false>, k_moe_up_96x192<true, true, false>}},
+      {{k_moe_up_96x192<false, false, true>, k_moe_up_96x192<false, true, true>},
+       {k_moe_up_96x192<true, false, true>, k_moe_up_96x192<true, true, true>}},
   };
-  K fn = ks[h][cs];
-  static bool smem_set[2][2] = {};
-  if (!smem_set[h][cs]) {
+  K fn = ks[use_tma][h][cs];
+  static bool smem_set[2][2][2] = {};
+  if (!smem_set[use_tma][h][cs]) {
     CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kUp96Smem));
-    smem_set[h][cs] = true;
+    smem_set[use_tma][h][cs] = true;
   }
-  fn<<<dim3(kInterP / 192, (unsigned)maxt96), 512, kUp96Smem, st>>>(a, s_tiles96, s_ntiles96);
+  fn<<<dim3(kInterP / 192, (unsigned)maxt96), 512, kUp96Smem, st>>>(a, s_tiles96, s_ntiles96, tmW1, tmW3,
+                                                                   hq_perm ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2565,17 +2853,22 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
                                                                work_ctr, perm_slot);
   CUDA_CHECK(cudaGetLastError());
 
+  static const bool pf_tma = !std::getenv("DSGB10_PF_TMA") || std::atoi(std::getenv("DSGB10_PF_TMA")) != 0;
+  CUtensorMap tmW2{};
+  const bool use_tma = pf_tma && get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2);
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
-                     comm::DevChannel, uint32_t*, const uint32_t*, int, int);
-  static const K ks[2][2] = {
-      {k_moe_down_p24a<false, false, false>, k_moe_down_p24a<false, true, false>},
-      {k_moe_down_p24a<true, false, false>, k_moe_down_p24a<true, true, false>},
+                     CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+  static const K ks[2][2][2] = {
+      {{k_moe_down_p24a<false, false, false, false>, k_moe_down_p24a<false, true, false, false>},
+       {k_moe_down_p24a<true, false, false, false>, k_moe_down_p24a<true, true, false, false>}},
+      {{k_moe_down_p24a<false, false, false, true>, k_moe_down_p24a<false, true, false, true>},
+       {k_moe_down_p24a<true, false, false, true>, k_moe_down_p24a<true, true, false, true>}},
   };
-  K fn = ks[h][cs];
-  static bool smem_set[2][2] = {};
-  if (!smem_set[h][cs]) {
+  K fn = ks[use_tma][h][cs];
+  static bool smem_set[2][2][2] = {};
+  if (!smem_set[use_tma][h][cs]) {
     CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownP24aSmem));
-    smem_set[h][cs] = true;
+    smem_set[use_tma][h][cs] = true;
   }
   // Pin band in GB10's persisting L2 partition (capped at 13 MiB so >= 11 MiB stays for hq/w2!)
   static size_t max_persist = [] {
@@ -2597,7 +2890,7 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
     cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
   }
   fn<<<48, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, cb256_0, ncb256, B,
-                                     comm::DevChannel{}, nullptr, nullptr, 0, 0);
+                                     tmW2, comm::DevChannel{}, nullptr, nullptr, 0, 0);
   CUDA_CHECK(cudaGetLastError());
   if (B > 0 && max_persist > 0) {
     attr.accessPolicyWindow.num_bytes = 0;
@@ -2614,9 +2907,17 @@ void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_sl
   gemm_fp8_p(b.shq, b.shs, M_slice, &sh2, 1, kInterP, st);
 }
 
+bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq) {
+  static const int pf_dmr =
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  static const int pf_up96 = std::getenv("DSGB10_PF_UP96") ? std::atoi(std::getenv("DSGB10_PF_UP96")) : 1;
+  if (!pf_dmr || !pf_up96 || M < 2048 || moe_prefill_fuses(M)) return false;
+  return (size_t)4 * rq * 256 * 4 <= ch.cap;
+}
+
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
-                       bool ab_remap) {
+                       bool ab_remap, bool hq_perm) {
   static const int pf_dmr =
       std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   if (!pf_dmr || M < 2048 || moe_prefill_fuses(M)) return false;
@@ -2656,17 +2957,26 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
   MoePArgs a{nullptr, nullptr, nullptr, nullptr, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok,
              b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, 0, kColBlocks, l2, 0, kUpPrefetch};
 
+  static const bool pf_tma = !std::getenv("DSGB10_PF_TMA") || std::atoi(std::getenv("DSGB10_PF_TMA")) != 0;
+  CUtensorMap tmW2{};
+  const bool use_tma = pf_tma && get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2);
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
-                     comm::DevChannel, uint32_t*, const uint32_t*, int, int);
-  static const K ks[2][2] = {
-      {k_moe_down_p24a<false, false, true>, k_moe_down_p24a<false, true, true>},
-      {k_moe_down_p24a<true, false, true>, k_moe_down_p24a<true, true, true>},
+                     CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+  static const K ks[2][2][2][2] = {
+      {{{k_moe_down_p24a<false, false, true, false, false>, k_moe_down_p24a<false, true, true, false, false>},
+        {k_moe_down_p24a<true, false, true, false, false>, k_moe_down_p24a<true, true, true, false, false>}},
+       {{k_moe_down_p24a<false, false, true, true, false>, k_moe_down_p24a<false, true, true, true, false>},
+        {k_moe_down_p24a<true, false, true, true, false>, k_moe_down_p24a<true, true, true, true, false>}}},
+      {{{k_moe_down_p24a<false, false, true, false, true>, k_moe_down_p24a<false, true, true, false, true>},
+        {k_moe_down_p24a<true, false, true, false, true>, k_moe_down_p24a<true, true, true, false, true>}},
+       {{k_moe_down_p24a<false, false, true, true, true>, k_moe_down_p24a<false, true, true, true, true>},
+        {k_moe_down_p24a<true, false, true, true, true>, k_moe_down_p24a<true, true, true, true, true>}}},
   };
-  K fn = ks[h][cs_flag];
-  static bool smem_set[2][2] = {};
-  if (!smem_set[h][cs_flag]) {
+  K fn = ks[hq_perm][use_tma][h][cs_flag];
+  static bool smem_set[2][2][2][2] = {};
+  if (!smem_set[hq_perm][use_tma][h][cs_flag]) {
     CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kDownP24aSmem));
-    smem_set[h][cs_flag] = true;
+    smem_set[hq_perm][use_tma][h][cs_flag] = true;
   }
 
   static size_t max_persist = [] {
@@ -2706,7 +3016,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
 
   // ONE single persistent W2 kernel across all 20 bands (zero inter-band grid barriers!)
   fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
-                                          ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
+                                          tmW2, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
 
   if (max_persist > 0) {
@@ -2767,7 +3077,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   static const int pf_up96 = std::getenv("DSGB10_PF_UP96") ? std::atoi(std::getenv("DSGB10_PF_UP96")) : 1;
   if (cfg.phases & 4) {
     if (pf_up96 && M >= 2048)
-      launch_up_96x192(a, b, M, E, h, cs13, st);
+      launch_up_96x192(a, b, M, E, h, cs13, cfg.hq_perm, st);
     else
       launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true> : k_moe_up_p<4, false, true>)
                       : (h ? k_moe_up_p<4, true> : k_moe_up_p<4, false>),
