@@ -2618,7 +2618,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
                        bool ab_remap) {
   static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   if (!pf_dmr || M < 2048 || moe_prefill_fuses(M)) return false;
   const size_t band_tx_bytes = (size_t)4 * rq * 256 * 4;
   if (band_tx_bytes > ch.cap) return false;
