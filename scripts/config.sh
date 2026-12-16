@@ -53,6 +53,9 @@ fi
 : "${TABLE_SESSIONS:=512}"          # frontend prefix-reuse table session cap (--table-sessions)
 : "${TABLE_TOKENS:=16777216}"       # frontend prefix-reuse table aggregate token cap (--table-tokens)
 : "${SESSION_MARGIN_GIB:=}"         # host/device headroom kept outside the session store (auto: 6 with VISION=1, 4 with VISION=0)
+: "${ATTIC:=auto}"                  # spark-attic display carveout (+2 GiB/rank CUDA VMM): auto | 1 | 0
+: "${SPARK_ATTIC_SOCK:=/run/spark-attic/attic.sock}"
+: "${SPARK_ATTIC_KEY_FILE:=/etc/spark-attic/key}"
 
 # --- Vision & video side-encoder (rank 0, ~1 GB GPU) ------------------------------------------------------------------
 : "${VISION:=1}"                    # 1 = enable image & video input via tools/vision/vision_encoder.py

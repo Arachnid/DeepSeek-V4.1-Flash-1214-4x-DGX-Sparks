@@ -401,6 +401,11 @@ build_service_env() {
     eargs+=" --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_BATCH_EXACT=1"
     eargs+=" --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1"
   fi
+  if [[ "$ATTIC" == 0 || "$ATTIC" == off || "$ATTIC" == false ]]; then
+    eargs+=" --setenv SPARK_ATTIC=0"
+  else
+    eargs+=" --setenv SPARK_ATTIC=1 --setenv SPARK_ATTIC_SOCK=$SPARK_ATTIC_SOCK --setenv SPARK_ATTIC_KEY_FILE=$SPARK_ATTIC_KEY_FILE"
+  fi
   [[ -z "$ENGINE_EXTRA_ARGS" ]] || eargs+=" $ENGINE_EXTRA_ARGS"
 
   local fargs="--tokenizer $CHECKPOINT_DIR/tokenizer.json --encoding $ENCODING --model-name $MODEL_NAME"

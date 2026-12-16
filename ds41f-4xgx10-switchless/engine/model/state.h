@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "model/attic.h"
 #include "model/impl.h"
 #include "model/prefill.h"
 
@@ -87,6 +88,7 @@ struct Store {
   };
   std::map<int, Sess> sess;
   Pool pool;
+  std::unique_ptr<attic::Pool> attic_pool;  // optional spark-attic VMM backing for pool.base
   size_t bytes = 0;          // the pool's bytes in sessions' blocks
   std::unique_ptr<SpillFile> disk;  // the disk tier (none: evicted sessions are freed)
   Pool dpool;                       // its file's offsets

@@ -333,11 +333,24 @@ void Model::Impl::state_keep(uint64_t gen) {
                 "in %.1f ms\n", n, s.dbytes / 1073741824.0, 1e3 * (t1 - t0), f.size() / 1024.0, 1e3 * (wall_s() - t1));
 }
 
-void Model::Impl::state_reserve(size_t bytes) {
+void Model::Impl::state_reserve(size_t bytes, size_t attic_bytes) {
   Store& s = store_of();
   if (s.pool.base) die("state: the store's pool is reserved once");
   bytes = bytes / kPoolGrain * kPoolGrain;
   if (!bytes) return;
+  if (attic_bytes > 0) {
+    auto ap = std::make_unique<attic::Pool>();
+    std::string why;
+    const size_t aligned = bytes / attic::kSlice * attic::kSlice;
+    if (aligned > 0 && ap->reserve(aligned, std::min(attic_bytes, aligned), &why)) {
+      s.pool.base = ap->base();
+      s.pool.size = ap->size();
+      s.pool.free.emplace(0, ap->size());
+      s.attic_pool = std::move(ap);
+      return;
+    }
+    std::printf("attic: rank %d: falling back to cudaMalloc (%s)\n", rank, why.c_str());
+  }
   void* p = nullptr;
   CUDA_CHECK(cudaMalloc(&p, bytes));
   s.pool.base = static_cast<uint8_t*>(p);
@@ -796,8 +809,11 @@ void Model::Impl::state_drop_snap(int h, int pos) {
   it->second.snaps.erase(i);
 }
 
-void Model::state_reserve(size_t bytes) { d_->state_reserve(bytes); }
+void Model::state_reserve(size_t bytes, size_t attic_bytes) { d_->state_reserve(bytes, attic_bytes); }
 size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->pool.size : 0; }
+size_t Model::state_attic_capacity() const {
+  return (d_->store_s && d_->store_s->attic_pool) ? d_->store_s->attic_pool->attic_size() : 0;
+}
 void Model::state_pin(const std::vector<int>& h) { d_->store_of().pinned = h; }
 std::vector<int> Model::state_evicted() {
   std::vector<int> v;

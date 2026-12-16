@@ -367,7 +367,7 @@ struct Model::Impl {
 
   // ---- sessions' saved state (state.cu) -----------------------------------------------------
   detail::Store& store_of();
-  void state_reserve(size_t bytes);
+  void state_reserve(size_t bytes, size_t attic_bytes = 0);
   uint8_t* store_alloc(int h, size_t bytes);  // a block of the pool for session h (evicting), or nullptr
   void store_release(uint8_t* p, size_t bytes);
   uint64_t state_kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why);

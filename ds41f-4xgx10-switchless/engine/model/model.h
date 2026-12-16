@@ -305,8 +305,9 @@ class Model {
   // command does not use (state_pin: its operations' sessions and its handle), the same on every rank,
   // and skips what still does not fit: a snapshot not taken, pages saved only as far as they go.
   // state_evicted() returns the sessions evicted since it was last called.
-  void state_reserve(size_t bytes);
+  void state_reserve(size_t bytes, size_t attic_bytes = 0);
   size_t state_capacity() const;
+  size_t state_attic_capacity() const;
   void state_pin(const std::vector<int>& h);
   std::vector<int> state_evicted();
   void state_save(int h, int from, int to);    // compressed caches of positions [from, to) -> session h
