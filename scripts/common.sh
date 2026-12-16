@@ -361,7 +361,11 @@ build_service_env() {
   local addrs
   addrs=$(detect_listen_addrs)
 
-  local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS"
+  local margin_gib="${SESSION_MARGIN_GIB:-}"
+  if [[ -z "$margin_gib" ]]; then
+    margin_gib=$([[ "$VISION" == 1 ]] && echo 6 || echo 4)
+  fi
+  local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
   eargs+=" --setenv DSGB10_BUDGET=1"
   if [[ "$OEA" != off && -n "$OEA" ]]; then
     eargs+=" --setenv DSGB10_OEA=$OEA"
