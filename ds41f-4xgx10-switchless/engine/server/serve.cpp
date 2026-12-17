@@ -569,7 +569,7 @@ class Server {
       sweep();
       Event e;
       const bool should_yield = std::exchange(yield_decode_, false);
-      if (pending_replay_serial_ != 0) {
+      if (owner_.active || pending_replay_serial_ != 0) {
         weave();
       } else if (should_yield && !rot_.empty()) {
         grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 100) : 0;
@@ -599,11 +599,13 @@ class Server {
       }
     }
     // the stop ends what is paused or held with an error (Io::stopping): "the server is stopping"
+    drain_owner_for_stop();
     sweep();
     for (std::deque<Request>* d : {&ready_, &held_, &wait_}) {
       for (const Request& rq : *d) done(rq, fe::kCancelled, 0, 0, now_s(), 0), Io::forget(rq);
       d->clear();
     }
+    if (owner_.active) die("serve: keep() reached with active prefill slice owner");
     keep();
     bcast(ring_, Cmd{});  // stop the other ranks
   }
@@ -1079,11 +1081,28 @@ class Server {
   // spans are the model's until the read ends), any with the interleave off. Without CED (--exact) every
   // read runs whole too: there a remainder of at most small_rows rows runs as a decode step, whose bits are
   // not the prefill path's, so the chunks' sizes would show in the reply.
+  static int pf_slice_mask() {
+    static const int mask = [] {
+      const char* v = std::getenv("DSGB10_PF_SLICE");
+      return v ? std::atoi(v) : 7;
+    }();
+    return mask;
+  }
+
+  static int next_slice_end(bool ced, bool replay, int lbeg) {
+    if (replay) return lbeg < 30 ? 30 : model::kLayers;
+    if (ced) return lbeg < 7 ? 7 : (lbeg < 15 ? 15 : 20);
+    return lbeg < 10 ? 10 : (lbeg < 20 ? 20 : (lbeg < 30 ? 30 : model::kLayers));
+  }
+
   bool whole(const Read& r, bool has_decoders) const {
     if (o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty()) return true;
     // With active decoders, route CED reads through weave() so encoder chunks and CED replay
     // interleave with decode turns instead of running back-to-back.
     if (has_decoders && r.ced) return false;
+    // v8 Bet 1 (bit 1): with active decoders, route 9..127 row exact text prompts through weave()
+    // so they slice across layer boundaries [0,10)[10,20)[20,30)[30,40) instead of blocking decode.
+    if (has_decoders && !r.ced && (pf_slice_mask() & 1) && r.n - r.q > o_.small_rows) return false;
     if (ws_.decode_due && has_decoders) return false;
     return r.n - r.q <= active_chunk_rows(has_decoders);
   }
@@ -1097,10 +1116,21 @@ class Server {
   // most.
   void weave() {
     if (ws_.decode_due) {
-      run();
-      return;
+      if (!rot_.empty()) {
+        run();
+        return;
+      }
+      ws_.decode_due = false;
     }
     const bool has_decoders = !rot_.empty();
+    if (owner_.active) {
+      auto it = reads_.begin();
+      for (; it != reads_.end(); ++it)
+        if (it->serial == owner_.serial) break;
+      if (it == reads_.end()) die("serve: slice owner serial=%llu missing from reads_", (unsigned long long)owner_.serial);
+      if (step_owner(*it, false)) settle(it);
+      return;
+    }
     if (pending_replay_serial_ != 0) {
       auto it = reads_.begin();
       for (; it != reads_.end(); ++it)
@@ -1115,6 +1145,23 @@ class Server {
     }
     const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows(has_decoders));
     if (chunk(*it, has_decoders)) settle(it);
+  }
+
+  // Finish any in-progress sliced prefill piece before shutdown (g_stop) so all 4 ranks stay
+  // synchronized and no partial KV rings or snapshots are ever persisted by keep().
+  void drain_owner_for_stop() {
+    if (!owner_.active) return;
+    owner_.cancelled = true;
+    auto it = reads_.begin();
+    for (; it != reads_.end(); ++it)
+      if (it->serial == owner_.serial) break;
+    if (it == reads_.end()) die("serve: stop drain missing owner serial=%llu", (unsigned long long)owner_.serial);
+    while (owner_.active) {
+      if (step_owner(*it, true)) {
+        settle(it);
+        break;
+      }
+    }
   }
 
   // A read that is over (chunk said so, or its client cancelled): its first token, and the flight decodes
@@ -1316,6 +1363,112 @@ class Server {
     return true;
   }
 
+  // Execute one layer slice of the currently owned interruptible prefill piece.
+  // Returns true when the read itself is finished (sampled, or finished-on-cancel) and ready to settle().
+  bool step_owner(Read& r, bool draining_stop) {
+    Flight& f = r.f;
+    const std::vector<int32_t>& prompt = r.prompt();
+    const int n = r.n, s = r.slot;
+    Session* S = find(f.rq.h.session_id);
+    if (!S || S->slot != s || (int)S->hist.size() != r.pos)
+      die("serve: req %llu: owner session mismatch in slot %d at pos %d", (unsigned long long)f.rq.h.req_id, s, r.pos);
+    if (Io::cancelled(f.rq)) owner_.cancelled = true;
+    Turn& tu = r.tu();
+    r.idle_s += now_s() - r.t_chunk;
+    const int lbeg = owner_.next_layer;
+    const int lend = draining_stop ? owner_.end_layer : next_slice_end(owner_.ced, owner_.replay, lbeg);
+    const bool first_slice = owner_.replay ? (lbeg == 20) : (lbeg == 0);
+    const bool last_slice = (lend == owner_.end_layer);
+    Cmd c{};
+    c.op = kCmdPrefill;
+    c.slot = s;
+    c.pos0 = owner_.pos;
+    c.rows = owner_.rows;
+    c.sp = f.sp;
+    c.handle = S->h;
+    c.pf_lbeg = lbeg;
+    c.pf_lend = lend;
+    c.n_snaps = owner_.n_snaps;
+    std::copy(owner_.snaps, owner_.snaps + owner_.n_snaps, c.snaps);
+    if (owner_.replay) {
+      c.flags = kPfCed | kPfReplayOnly | (last_slice ? kPfSample : 0);
+    } else {
+      const bool do_sample = last_slice && owner_.pc_last && !owner_.split_replay && !owner_.cancelled;
+      c.flags = (do_sample ? kPfSample : 0) | (owner_.ced ? kPfCed : 0) |
+                ((first_slice && owner_.pc_fresh) ? kPfFresh : 0);
+      c.next = (last_slice && !owner_.cancelled) ? owner_.next_rows : 0;
+    }
+    uint64_t k = ~0ull;
+    {
+      WatchdogGuard wd_guard(wd_);
+      issue(c);
+      k = run_prefill(m_, c);
+      if (!last_slice) {
+        m_.drain();
+        tu.add_split(m_);
+      } else {
+        if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0;
+        if (owner_.replay) {
+          if (owner_.cancelled) m_.drain();
+          else tu.pending = true;
+        } else {
+          if (!owner_.pc_last || owner_.split_replay || owner_.cancelled) {
+            m_.drain();
+            tu.add_split(m_);
+          } else {
+            tu.pending = true;
+          }
+        }
+      }
+    }
+    if (!last_slice) {
+      owner_.next_layer = lend;
+      if (!draining_stop) ws_.decode_due = true;
+      r.t_chunk = now_s();
+      return false;
+    }
+    // Terminal slice completed: commit logical chunk state once.
+    const bool was_replay = owner_.replay;
+    const bool was_ced = owner_.ced;
+    const bool was_split_replay = owner_.split_replay;
+    const bool was_cancelled = owner_.cancelled;
+    if (was_replay) {
+      owner_ = SliceOwner{};
+      r.replay_pending = false;
+      r.replay_done = !was_cancelled;
+      if (pending_replay_serial_ == r.serial) pending_replay_serial_ = 0;
+      return true;
+    }
+    for (int i = 0; i < owner_.n_snaps; ++i) {
+      if (was_ced && owner_.snaps[i] < n) S->enc_snaps.push_back(owner_.snaps[i]);
+      else if (was_split_replay && owner_.snaps[i] == n) r.end_snap = true;
+    }
+    ++tu.chunks;
+    S->w = std::max(S->w, owner_.pos + owner_.rows);
+    S->hist.insert(S->hist.end(), prompt.begin() + owner_.pos, prompt.begin() + owner_.pos + owner_.rows);
+    r.pos += owner_.rows;
+    ws_.pf = owner_.pf_after;
+    owner_ = SliceOwner{};
+    if (was_cancelled) {
+      r.replay_done = false;
+      return true;
+    }
+    if (r.pos == n) {
+      if (was_split_replay) {
+        r.replay_pending = true;
+        pending_replay_serial_ = r.serial;
+        ws_.decode_due = true;
+        r.t_chunk = now_s();
+        return false;
+      }
+      r.replay_done = true;
+      return true;
+    }
+    ws_.decode_due = true;
+    r.t_chunk = now_s();
+    return false;
+  }
+
   // The next chunk of r's read, of at most prefill_rows rows; a short remainder as one step. With it, at
   // once, what may not be parted from it (weave.h). True when the read is over: its last chunk ran (its
   // sample: r.first), or its client cancelled.
@@ -1332,6 +1485,20 @@ class Server {
     r.idle_s += now_s() - r.t_chunk;
     if (r.replay_pending) {
       if (Io::cancelled(f.rq)) return true;
+      if (has_decoders && (pf_slice_mask() & 4) && !owner_.active) {
+        owner_ = SliceOwner{};
+        owner_.active = true;
+        owner_.serial = r.serial;
+        owner_.replay = true;
+        owner_.ced = true;
+        owner_.pos = n;
+        owner_.rows = kReplay;
+        owner_.next_layer = 20;
+        owner_.end_layer = model::kLayers;
+        if (r.end_snap) owner_.snaps[owner_.n_snaps++] = n;
+        r.t_chunk = now_s();
+        return step_owner(r, false);
+      }
       Cmd c{};
       c.op = kCmdPrefill;
       c.slot = s;
@@ -1358,10 +1525,43 @@ class Server {
       const int pos = r.pos;
       const int base_cr = active_chunk_rows(has_decoders);
       int cr = (has_decoders && ced) ? weave::ced_chunk_rows(r.n - pos, base_cr, kReplay) : base_cr;
-      const weave::Piece pc = weave::piece(r, ws_.pf, cr, kReplay);
+      weave::Last pf_copy = ws_.pf;
+      const weave::Piece pc = weave::piece(r, pf_copy, cr, kReplay);
       const int R = pc.rows;
       const bool last = pc.last;
       const bool split_replay = has_decoders && ced && last && o_.weave_ms > 0;
+      bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
+      for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
+      const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
+      const bool use_rows_step = R <= o_.small_rows && !ced && !img && step_ok;
+      const int smask = pf_slice_mask();
+      const bool want_slice = has_decoders && !use_rows_step && f.rq.spans.empty() && !owner_.active &&
+                              ((ced && (smask & 2)) || (!ced && (smask & 1)));
+      if (want_slice) {
+        owner_ = SliceOwner{};
+        owner_.active = true;
+        owner_.serial = r.serial;
+        owner_.replay = false;
+        owner_.ced = ced;
+        owner_.split_replay = split_replay;
+        owner_.pc_last = last;
+        owner_.pc_fresh = pc.fresh;
+        owner_.pc_more = pc.more;
+        owner_.pos = pos;
+        owner_.rows = R;
+        const int rest = n - pos - R;
+        const int next_cr = (has_decoders && ced) ? weave::ced_chunk_rows(rest, base_cr, kReplay) : base_cr;
+        owner_.next_rows = pc.lookahead && (rest > o_.small_rows || ced || !step_ok) ? std::min(next_cr, rest) : 0;
+        owner_.next_layer = 0;
+        owner_.end_layer = ced ? 20 : model::kLayers;
+        owner_.pf_after = pf_copy;
+        for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
+          if (sn >= 128 && owner_.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
+            owner_.snaps[owner_.n_snaps++] = sn;
+        r.t_chunk = now_s();
+        return step_owner(r, false);
+      }
+      ws_.pf = pf_copy;
       Cmd c{};
       c.slot = s;
       c.pos0 = pos;
@@ -1373,12 +1573,9 @@ class Server {
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
       {
         WatchdogGuard wd_guard(wd_);
-        bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
-        for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
         // WARM: a prompt's remainder keeps the prefill path. INTEG: except a prompt of at most --small-rows positions, which a
         // cold run computes as one decode step (so with the level on, a cold short prompt still gives today's reply)
-        const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
-        if (R <= o_.small_rows && !ced && !img && step_ok) {
+        if (use_rows_step) {
           r.all_pf = false;
           c.op = kCmdRows;
           std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
@@ -1610,7 +1807,7 @@ class Server {
       const auto it = sess_.find(f.rq.h.session_id);
       const int need = need_clamped(f.rq);
       const bool live = it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need);
-      if (!live && (pending_replay_serial_ != 0 || pick_slot(keep, need) < 0)) {
+      if (!live && (owner_.active || pending_replay_serial_ != 0 || pick_slot(keep, need) < 0)) {
         later.push_back(std::move(f));
         continue;
       }
@@ -1662,15 +1859,17 @@ class Server {
     weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
     const int bs = std::min<int>((int)fl.size(), 16);
     const double est_step = weave_step_ms_[bs] > 0 ? weave_step_ms_[bs] : (bs == 1 ? 26.0 : 38.0);
-    const int planned_steps = !reads_.empty() && o_.weave_ms > 0
+    const int planned_steps = owner_.active ? 1
+                              : !reads_.empty() && o_.weave_ms > 0
                                   ? std::clamp((int)std::lround((double)o_.weave_ms / est_step), 1, 6)
                               : grace_until_ > 0 ? 2
                                                  : 0;
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns, planned_steps);
     else decode_batch(fl, turns, why, planned_steps);
+    last_decode_out_s_ = now_s();
     weave_until_ = 0;
     // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is
-    if (!io_.submit_waiting() || grace_until_ > 0) ws_.ran();
+    if (owner_.active || !io_.submit_waiting() || grace_until_ > 0) ws_.ran();
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
@@ -1836,7 +2035,19 @@ class Server {
       static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
       int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
       if (alloc_v7 && n >= 2) {
-        rows_cap = model::batch_resume_row_cap(n, rows_cap, model::batch_max_step_us(n));
+        uint32_t cap_us = model::batch_max_step_us(n);
+        if (owner_.active && last_decode_out_s_ > 0.0) {
+          const double elapsed_ms = 1e3 * std::max(0.0, now_s() - last_decode_out_s_);
+          const double slack_ms = 96.0 - 6.0 - elapsed_ms;
+          if (slack_ms <= 0.0) {
+            rows_cap = n;  // explicit mandatory R = S (0 would disable batch_resume_row_cap)
+            cap_us = 0;
+          } else {
+            const uint32_t slack_us = (uint32_t)(slack_ms * 1000.0);
+            cap_us = cap_us > 0 ? std::min(cap_us, slack_us) : slack_us;
+          }
+        }
+        if (cap_us > 0) rows_cap = model::batch_resume_row_cap(n, rows_cap, cap_us);
       }
       while (tot_rr > rows_cap) {
         int best = -1;
@@ -2016,6 +2227,10 @@ class Server {
   void sweep() {
     for (auto it = reads_.begin(); it != reads_.end();) {
       const auto cur = it++;
+      if (owner_.active && cur->serial == owner_.serial) {
+        if (Io::cancelled(cur->f.rq)) owner_.cancelled = true;
+        continue;  // finish-on-cancel: hold read & live slot until started logical piece completes
+      }
       if (Io::cancelled(cur->f.rq)) settle(cur);
     }
     for (auto it = wait_.begin(); it != wait_.end();) {
@@ -2128,6 +2343,27 @@ class Server {
   double grace_until_ = 0;      // brief decode grace window after a whole() admission while arrivals queue
   double weave_step_ms_[17] = {};  // measured EMA step duration (ms) by active batch size 1..16
   bool yield_decode_ = false;   // true after a whole() prefill so active decoders run before the next admission
+  struct SliceOwner {
+    bool active = false;
+    uint64_t serial = 0;
+    bool replay = false;
+    bool ced = false;
+    bool split_replay = false;
+    bool pc_last = false;
+    bool pc_fresh = false;
+    bool pc_more = false;
+    int pos = 0;
+    int rows = 0;
+    int next_rows = 0;
+    int next_layer = 0;
+    int end_layer = 0;
+    int n_snaps = 0;
+    int32_t snaps[kMaxSnaps] = {};
+    weave::Last pf_after{};
+    bool cancelled = false;
+  };
+  SliceOwner owner_{};
+  double last_decode_out_s_ = 0.0;
   uint64_t pending_replay_serial_ = 0;  // serial of read awaiting standalone CED replay phase
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot

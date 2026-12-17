@@ -104,6 +104,7 @@ struct Cmd {
   int32_t max_steps = 0;   // kCmdSpecBatch: planned step budget for woven runs (0: unbounded; stops ahead-launch cleanly)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
+  int32_t pf_lbeg = 0, pf_lend = 0;  // kCmdPrefill: layer slice [pf_lbeg, pf_lend); (0, 0) = unsliced
   int32_t handle = -1;     // the session whose window snapshots are taken
   int32_t snap_every = 0;  // kCmdDecode: a window snapshot at every multiple of this position (0: none)
   int32_t n_snaps = 0;     // kCmdPrefill: snapshots inside the chunk; kCmdRows: after the step

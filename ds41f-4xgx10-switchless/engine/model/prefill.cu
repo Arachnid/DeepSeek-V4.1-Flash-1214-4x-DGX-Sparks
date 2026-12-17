@@ -1307,8 +1307,8 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
 // ---- a chunk ---------------------------------------------------------------------------------------
 
 uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos,
-                              bool ced) {
-  NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
+                              bool ced, int lbeg, int lend) {
+  NVTX_RANGE("chunk a=%d M=%d%s%s L=[%d,%d)", a, M, ced ? " ced" : "", sp ? " sample" : "", lbeg, lend);
   if (!bound) die("model: prefill before bind");
   dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
   prefill_alloc();
@@ -1317,45 +1317,82 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if ((int)hist.size() < a + M) die("model: prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
   if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
+  const int L_max = ced ? 20 : kLayers;
+  const bool sliced = (lbeg != 0 || lend != 0);
+  const int l0 = sliced ? lbeg : 0;
+  const int l1 = sliced ? lend : L_max;
+  if (l0 < 0 || l0 >= l1 || l1 > L_max) die("model: bad prefill slice [%d, %d) (max %d)", l0, l1, L_max);
+  const bool first_slice = (l0 == 0);
+  const bool last_slice = (l1 == L_max);
+  if (!last_slice && sp) die("model: prefill intermediate slice [%d, %d) cannot sample", l0, l1);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
-  // this chunk's Engram lookups, unless prefill_lookup() started them
   int set = -1;
-  for (int k = 0; k < 2; ++k)
-    if (p.e_pos0[k] == a && p.e_n[k] == M) set = k;
-  if (set < 0) {  // after the drain either set is free on the device
-    set = 1 - p.e_last;
-    prefill_engram(a, M, set);
-  }
-  p.e_last = set;
   std::vector<std::pair<int, uint8_t*>> snaps;
-  for (int s : snap_pos) {
-    if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
-    if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
+  if (first_slice) {
+    if (p.sl_active) die("model: prefill start [%d, +%d) while slice active (slot=%d next_L=%d)", a, M, p.sl_slot, p.sl_next_L);
+    // this chunk's Engram lookups, unless prefill_lookup() started them
+    for (int k = 0; k < 2; ++k)
+      if (p.e_pos0[k] == a && p.e_n[k] == M) set = k;
+    if (set < 0) {  // after the drain either set is free on the device
+      set = 1 - p.e_last;
+      prefill_engram(a, M, set);
+    }
+    p.e_last = set;
+    for (int s : snap_pos) {
+      if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
+      if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
+    }
+    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    if (!last_slice) {
+      p.sl_active = true;
+      p.sl_ced = ced;
+      p.sl_replay = false;
+      p.sl_slot = cur_slot;
+      p.sl_handle = handle;
+      p.sl_a = a;
+      p.sl_M = M;
+      p.sl_next_L = l1;
+      p.sl_set = set;
+      p.sl_snaps = snaps;
+    }
+  } else {
+    if (!p.sl_active || p.sl_replay || p.sl_ced != ced || p.sl_slot != cur_slot || p.sl_handle != handle ||
+        p.sl_a != a || p.sl_M != M || p.sl_next_L != l0) {
+      die("model: prefill resume mismatch active=%d rep=%d ced=%d/%d slot=%d/%d h=%d/%d a=%d/%d M=%d/%d L=%d/%d",
+          (int)p.sl_active, (int)p.sl_replay, (int)p.sl_ced, (int)ced, p.sl_slot, cur_slot, p.sl_handle, handle,
+          p.sl_a, a, p.sl_M, M, p.sl_next_L, l0);
+    }
+    set = p.sl_set;
+    snaps = p.sl_snaps;
+    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.a_cur = a;
+    p.sl_next_L = l1;
   }
-  p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
-  const int slot = (int)(n_steps % ops::kOutSlots);
-  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  const int slot = (last_slice && sp) ? (int)(n_steps % ops::kOutSlots) : -1;
+  if (slot >= 0) CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
-  std::memcpy(p.tok_h, hist.data() + a, (size_t)M * 4);
-  p.a_cur = a;
-  if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
-    for (int i = 0; i < M; ++i)
-      if (p.tok_h[i] < 0) p.tok_h[i] = 129264;
-  CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
-  ops::iota(p.pos, a, M, st);
-  if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
-  if (!img_span.empty() && p.n > 0)
-    img_runs(a + p.r0, p.n, [&](size_t k, int i0, int i1) {
-      const size_t row = img_row0[k] + (size_t)(a + p.r0 + i0 - img_span[k].first);
-      ops::inject_rows(reinterpret_cast<const bf16*>(img_rows) + row * kDim, i1 - i0, p.x + (size_t)i0 * kHcDim, st);
-    });
-  if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
-  p.ced_end = ced ? a + M : -1;
+  if (first_slice) {
+    std::memcpy(p.tok_h, hist.data() + a, (size_t)M * 4);
+    p.a_cur = a;
+    if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
+      for (int i = 0; i < M; ++i)
+        if (p.tok_h[i] < 0) p.tok_h[i] = 129264;
+    CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+    ops::iota(p.pos, a, M, st);
+    if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+    if (!img_span.empty() && p.n > 0)
+      img_runs(a + p.r0, p.n, [&](size_t k, int i0, int i1) {
+        const size_t row = img_row0[k] + (size_t)(a + p.r0 + i0 - img_span[k].first);
+        ops::inject_rows(reinterpret_cast<const bf16*>(img_rows) + row * kDim, i1 - i0, p.x + (size_t)i0 * kHcDim, st);
+      });
+    if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
+    p.ced_end = ced ? a + M : -1;
+  }
 #ifdef DSGB10_NVTX
   g_dump_a = a;
 #endif
-  for (int L = 0; L < (ced ? 20 : kLayers); ++L) {
+  for (int L = l0; L < l1; ++L) {
     NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
     bool fresh = L == 0;
     if (engram_layer(L) && store) {
@@ -1370,8 +1407,19 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
     ffn_p(L, M);
   }
-  p.e_pos0[set] = -1;  // used
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
+  if (!last_slice) {
+    if (p.e_ag_prepped >= 0) die("model: prefill yielded at L=%d with pending engram allgather for L=%d", l1, p.e_ag_prepped);
+    CUDA_CHECK(cudaEventRecord(p.ev_cs, p.cs));
+    CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_cs, 0));
+    CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
+    CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
+    CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
+    return ~0ull;
+  }
+  p.sl_active = false;
+  p.sl_snaps.clear();
+  p.e_pos0[set] = -1;  // used
   if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + a, st);  // drafter2: feature dump
   if (ced) {
     ced_project(a, M);
@@ -1403,13 +1451,14 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
   if (spec) spec_prefill_accept(a, M, handle, snap_pos, ced, sp);  // into the draft module's windows
-  CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  if (slot >= 0) CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
   return n;
 }
 
-uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snap_pos) {
-  NVTX_RANGE("ced_replay_only P=%d", P);
+uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snap_pos,
+                                         int lbeg, int lend) {
+  NVTX_RANGE("ced_replay_only P=%d L=[%d,%d)", P, lbeg, lend);
   if (!bound) die("model: prefill_ced_replay before bind");
   dsk::l2pf_tune_poll();
   prefill_alloc();
@@ -1418,19 +1467,83 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
   if ((int)hist.size() < P) die("model: ced_replay P=%d with %zu tokens", P, hist.size());
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: ced_replay runs the whole model");
   if (p.ced_end != P) die("model: ced_replay P=%d without matching ced_end=%d", P, p.ced_end);
+  const bool sliced = (lbeg != 0 || lend != 0);
+  const int l0 = sliced ? lbeg : 20;
+  const int l1 = sliced ? lend : kLayers;
+  if (l0 < 20 || l0 >= l1 || l1 > kLayers) die("model: bad ced_replay slice [%d, %d)", l0, l1);
+  const bool first_slice = (l0 == 20);
+  const bool last_slice = (l1 == kLayers);
   drain();
   std::vector<std::pair<int, uint8_t*>> at_end;
-  for (int s : snap_pos) {
-    if (s != P) die("model: ced_replay snapshot at %d != %d", s, P);
-    // Look up existing snapshot allocated during the encoder phase (never allocate a half-filled one).
-    if (uint8_t* b = state_snap_find(handle, s)) at_end.emplace_back(s, b);
+  const int s = P - kReplay, M = kReplay;
+  if (first_slice) {
+    if (p.sl_active) die("model: ced_replay start P=%d while slice active (slot=%d next_L=%d)", P, p.sl_slot, p.sl_next_L);
+    for (int sn : snap_pos) {
+      if (sn != P) die("model: ced_replay snapshot at %d != %d", sn, P);
+      // Look up existing snapshot allocated during the encoder phase (never allocate a half-filled one).
+      if (uint8_t* b = state_snap_find(handle, sn)) at_end.emplace_back(sn, b);
+    }
+    if (!last_slice) {
+      p.sl_active = true;
+      p.sl_ced = true;
+      p.sl_replay = true;
+      p.sl_slot = cur_slot;
+      p.sl_handle = handle;
+      p.sl_a = P;
+      p.sl_M = kReplay;
+      p.sl_next_L = l1;
+      p.sl_set = -1;
+      p.sl_snaps = at_end;
+    }
+  } else {
+    if (!p.sl_active || !p.sl_replay || p.sl_slot != cur_slot || p.sl_handle != handle || p.sl_a != P ||
+        p.sl_next_L != l0) {
+      die("model: ced_replay resume mismatch active=%d rep=%d slot=%d/%d h=%d/%d P=%d/%d L=%d/%d",
+          (int)p.sl_active, (int)p.sl_replay, p.sl_slot, cur_slot, p.sl_handle, handle, p.sl_a, P, p.sl_next_L, l0);
+    }
+    at_end = p.sl_snaps;
+    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.a_cur = s;
+    p.sl_next_L = l1;
   }
-  const int slot = (int)(n_steps % ops::kOutSlots);
-  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  const int slot = last_slice ? (int)(n_steps % ops::kOutSlots) : -1;
+  if (slot >= 0) CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
-  ced_replay(P, at_end);
+  if (first_slice) {
+#ifdef DSGB10_NVTX
+    g_dump_a = s;
+#endif
+    for (int q = s; q < P; ++q)
+      if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
+    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.a_cur = s;
+    comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
+    for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank
+      const int cslot = (s + p.r0 + i) % kReplay, src = p.ced_src[cslot];
+      int cnt = 1;
+      while (i + cnt < p.n && cslot + cnt < kReplay && p.ced_src[cslot + cnt] == src) ++cnt;
+      ced_copy(p, p.ced_gath + ((size_t)src * kReplay + cslot) * kCedRow, i, cnt, false, st);
+      i += cnt;
+    }
+    ops::iota(p.pos, s, M, st);
+  }
+  for (int L = l0; L < l1; ++L) {
+    NVTX_RANGE("rep L%02d", L);
+    if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
+    attention_p(L, s, M, at_end, s);
+    ffn_p(L, M);
+  }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
+  if (!last_slice) {
+    CUDA_CHECK(cudaEventRecord(p.ev_cs, p.cs));
+    CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_cs, 0));
+    CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
+    CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
+    return ~0ull;
+  }
+  p.sl_active = false;
+  p.sl_snaps.clear();
   const int Mh = kReplay;
   uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
@@ -1448,7 +1561,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
   if (spec) spec_prefill_accept(P - kReplay, kReplay, handle, snap_pos, true, true);
-  CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  if (slot >= 0) CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
   return n;
 }
@@ -1484,12 +1597,14 @@ void Model::prefill_fresh() {
   p.ced_end = -1;
 }
 
-uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
-  return d_->prefill(a, M, sp, handle, snaps, ced);
+uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
+                        int lbeg, int lend) {
+  return d_->prefill(a, M, sp, handle, snaps, ced, lbeg, lend);
 }
 
-uint64_t Model::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps) {
-  return d_->prefill_ced_replay(P, sp, handle, snaps);
+uint64_t Model::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,
+                                   int lbeg, int lend) {
+  return d_->prefill_ced_replay(P, sp, handle, snaps, lbeg, lend);
 }
 
 }  // namespace model
