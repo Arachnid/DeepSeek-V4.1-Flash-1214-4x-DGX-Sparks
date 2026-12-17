@@ -525,6 +525,9 @@ struct Read : weave::Entry {
   int first_row = 0;
   float ops_gpu_ms = 0;       // its state operations' GPU time, read when another read took the marks
   double t_chunk = 0, idle_s = 0;  // when its last chunk ended; the time between its chunks, summed
+  bool replay_pending = false;     // CED encoder finished at n; awaiting separate replay-only phase
+  bool replay_done = false;        // sampling phase completed (distinguishes cancel-before-replay from done)
+  bool end_snap = false;           // endpoint snapshot at n was requested in encoder phase
   const std::vector<int32_t>& prompt() const { return resume ? cont : f.rq.prompt; }
   Turn& tu() { return resume ? resumed : f.tu; }
 };
@@ -554,7 +557,9 @@ class Server {
       sweep();
       Event e;
       const bool should_yield = std::exchange(yield_decode_, false);
-      if (should_yield && !rot_.empty()) {
+      if (pending_replay_serial_ != 0) {
+        weave();
+      } else if (should_yield && !rot_.empty()) {
         grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 100) : 0;
         run();
         grace_until_ = 0;
@@ -1047,6 +1052,9 @@ class Server {
   // not the prefill path's, so the chunks' sizes would show in the reply.
   bool whole(const Read& r, bool has_decoders) const {
     if (o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty()) return true;
+    // With active decoders, route CED reads through weave() so encoder chunks and CED replay
+    // interleave with decode turns instead of running back-to-back.
+    if (has_decoders && r.ced) return false;
     if (ws_.decode_due && has_decoders) return false;
     return r.n - r.q <= active_chunk_rows(has_decoders);
   }
@@ -1064,6 +1072,18 @@ class Server {
       return;
     }
     const bool has_decoders = !rot_.empty();
+    if (pending_replay_serial_ != 0) {
+      auto it = reads_.begin();
+      for (; it != reads_.end(); ++it)
+        if (it->serial == pending_replay_serial_) break;
+      if (it == reads_.end()) {
+        pending_replay_serial_ = 0;
+        return;
+      }
+      ws_.decode_due = true;
+      if (chunk(*it, has_decoders)) settle(it);
+      return;
+    }
     const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows(has_decoders));
     if (chunk(*it, has_decoders)) settle(it);
   }
@@ -1281,20 +1301,38 @@ class Server {
           (unsigned long long)f.rq.h.req_id, s, r.pos);
     Turn& tu = r.tu();
     r.idle_s += now_s() - r.t_chunk;
+    if (r.replay_pending) {
+      if (Io::cancelled(f.rq)) return true;
+      Cmd c{};
+      c.op = kCmdPrefill;
+      c.slot = s;
+      c.pos0 = n;
+      c.rows = kReplay;
+      c.flags = kPfCed | kPfSample | kPfReplayOnly;
+      c.sp = f.sp;
+      c.handle = S->h;
+      if (r.end_snap) c.snaps[c.n_snaps++] = n;
+      {
+        WatchdogGuard wd_guard(wd_);
+        issue(c);
+        const uint64_t k = run_prefill(m_, c);
+        if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0;
+        tu.pending = true;
+      }
+      r.replay_pending = false;
+      r.replay_done = true;
+      if (pending_replay_serial_ == r.serial) pending_replay_serial_ = 0;
+      return true;
+    }
     for (;;) {
       if (Io::cancelled(f.rq)) return true;
       const int pos = r.pos;
-      int cr = active_chunk_rows(has_decoders);
-      // Replay-aware CED cap: when active decoders exist and this chunk would be the final CED
-      // chunk (which pays ~75 ms of CED replay on top of encoder rows), split so the final CED
-      // chunk is at most 512 rows, keeping total chunk + replay under ~170 ms.
-      if (has_decoders && ced && cr > 512 && r.n - pos > 512 && r.n - pos <= cr) {
-        const int lead = r.n - pos - 512;
-        if (lead >= kReplay) cr = lead;
-      }
+      const int base_cr = active_chunk_rows(has_decoders);
+      int cr = (has_decoders && ced) ? weave::ced_chunk_rows(r.n - pos, base_cr, kReplay) : base_cr;
       const weave::Piece pc = weave::piece(r, ws_.pf, cr, kReplay);
       const int R = pc.rows;
       const bool last = pc.last;
+      const bool split_replay = has_decoders && ced && last && o_.weave_ms > 0;
       Cmd c{};
       c.slot = s;
       c.pos0 = pos;
@@ -1323,18 +1361,21 @@ class Server {
           S->w = std::max(S->w, pos + R + (m_.spec() ? std::max(dspark::draft_rows(), dspark::draft_rows_batch()) : 0));  // its draft's block keys
         } else {
           c.op = kCmdPrefill;
-          c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | (pc.fresh ? kPfFresh : 0);
+          c.flags = ((last && !split_replay) ? kPfSample : 0) | (ced ? kPfCed : 0) | (pc.fresh ? kPfFresh : 0);
           const int rest = n - pos - R;
           // The next chunk's Engram lookups start now, when it comes next (weave.h): they run while this
           // chunk computes. A run of the requests decoding may come between the two; they are done by then.
-          c.next = pc.lookahead && (rest > o_.small_rows || ced || !step_ok) ? std::min(cr, rest) : 0;
-          for (int i = 0; i < c.n_snaps; ++i)
+          const int next_cr = (has_decoders && ced) ? weave::ced_chunk_rows(rest, base_cr, kReplay) : base_cr;
+          c.next = pc.lookahead && (rest > o_.small_rows || ced || !step_ok) ? std::min(next_cr, rest) : 0;
+          for (int i = 0; i < c.n_snaps; ++i) {
             if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
+            else if (split_replay && c.snaps[i] == n) r.end_snap = true;
+          }
           issue(c);
           const uint64_t k = run_prefill(m_, c);
           if (k != ~0ull) r.first = m_.wait(k), r.first_row = 0;
-          if (!last) m_.drain();  // the last chunk's tail (the draft windows' seeding) drains after tok0 is out
-          if (!last) tu.add_split(m_);
+          if (!last || split_replay) m_.drain();  // the last chunk's tail (the draft windows' seeding) drains after tok0 is out
+          if (!last || split_replay) tu.add_split(m_);
           else tu.pending = true;
           ++tu.chunks;
           S->w = std::max(S->w, pos + R);
@@ -1342,7 +1383,16 @@ class Server {
       }
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       r.pos += R;
-      if (r.pos == n) return true;
+      if (r.pos == n) {
+        if (split_replay) {
+          r.replay_pending = true;
+          pending_replay_serial_ = r.serial;
+          r.t_chunk = now_s();
+          return false;
+        }
+        r.replay_done = true;
+        return true;
+      }
       if (!pc.more) break;
     }
     r.t_chunk = now_s();
@@ -1353,7 +1403,8 @@ class Server {
   // the snapshot at the prompt's end. False when that token (or a cancel) ended the request.
   bool end(Read& r) {
     Flight& f = r.f;
-    const bool resume = r.resume, ced = r.ced, cancelled = r.pos < r.n;  // chunk ends a read short for a cancel only
+    const bool resume = r.resume, ced = r.ced, cancelled = !r.replay_done;
+    if (pending_replay_serial_ == r.serial) pending_replay_serial_ = 0;
     const fe::SubmitHeader& h = f.rq.h;
     const int n = r.n, q = r.q, pos = r.pos, s = r.slot;
     Turn& tu = r.tu();
@@ -1385,6 +1436,13 @@ class Server {
     };
     if (cancelled || Io::cancelled(f.rq)) {
       drain();
+      if (r.end_snap && !r.replay_done) {
+        Cmd c{};
+        c.op = kCmdState;
+        c.slot = s;
+        c.ops[c.n_ops++] = {kStDropSnap, S->h, n, 0};
+        issue(c);
+      }
       return ended(f, fe::kCancelled);
     }
 
@@ -1523,7 +1581,7 @@ class Server {
       const auto it = sess_.find(f.rq.h.session_id);
       const int need = need_clamped(f.rq);
       const bool live = it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need);
-      if (!live && pick_slot(keep, need) < 0) {
+      if (!live && (pending_replay_serial_ != 0 || pick_slot(keep, need) < 0)) {
         later.push_back(std::move(f));
         continue;
       }
@@ -1952,6 +2010,7 @@ class Server {
   double grace_until_ = 0;      // brief decode grace window after a whole() admission while arrivals queue
   double weave_step_ms_[17] = {};  // measured EMA step duration (ms) by active batch size 1..16
   bool yield_decode_ = false;   // true after a whole() prefill so active decoders run before the next admission
+  uint64_t pending_replay_serial_ = 0;  // serial of read awaiting standalone CED replay phase
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot
   std::set<uint64_t> flying_, later_;  // the sessions in flight; RELEASEs of them, applied at their end

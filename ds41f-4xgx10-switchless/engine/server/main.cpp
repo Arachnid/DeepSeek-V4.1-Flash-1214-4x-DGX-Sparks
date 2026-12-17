@@ -304,7 +304,7 @@ struct Args {
                               // step's pass over them, and the words that differ, printed by --mode batch
   int slice = 64;  // serve: time-slicing's turns, in tokens (0: none)
   int weave_ms = 76;  // serve: the prefill interleave's decode steps between a read's chunks (serve.h; 0: none)
-  int weave_rows = 1088;  // serve: adaptive prefill chunk size while requests are decoding (0: prefill_rows)
+  int weave_rows = 512;  // serve: adaptive prefill chunk size while requests are decoding (0: prefill_rows)
   bool snap_all = false;
   size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;

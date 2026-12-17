@@ -288,6 +288,9 @@ class Model {
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false);
+  // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20
+  // rows already kept by the encoder phase ending at P (p.ced_end == P). Zero extra VRAM.
+  uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle = -1, const std::vector<int>& snaps = {});
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.

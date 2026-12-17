@@ -45,6 +45,16 @@ struct Piece {
   bool lookahead = false;  // the piece after it comes next: its Engram lookups start with this one
   bool more = false;       // the piece after it may not be parted from this one: it is issued at once
 };
+// Prevent a CED remainder shorter than `replay` (which would force Piece::more = true and run two chunks
+// back-to-back without yielding to decode).
+inline int ced_chunk_rows(int rem, int cr, int replay) {
+  if (rem > cr && rem < cr + replay) {
+    const int lead = rem - replay;
+    if (lead > 0) return lead;
+  }
+  return cr;
+}
+
 inline Piece piece(const Entry& e, Last& pf, int chunk_rows, int replay) {
   Piece p;
   p.rows = std::min(chunk_rows, e.n - e.pos);

@@ -140,6 +140,8 @@ model::Ctl to_ctl(const Cmd& c) {
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
+  if (c.flags & kPfReplayOnly)
+    return m.prefill_ced_replay(c.pos0, c.sp, c.handle, snaps);
   if (c.flags & kPfFresh) m.prefill_fresh();
   const uint64_t n =
       m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0);

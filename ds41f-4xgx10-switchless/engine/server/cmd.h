@@ -83,7 +83,7 @@ enum : int32_t {
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
 // chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
-enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfFresh = 4 };
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfFresh = 4, kPfReplayOnly = 8 };
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position

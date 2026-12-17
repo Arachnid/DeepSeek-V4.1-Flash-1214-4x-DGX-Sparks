@@ -35,9 +35,9 @@ struct ServeOptions {
   // one to end, as before. 0: no interleave (a read runs whole, as before). CED serving only.
   int weave_ms = 76;
   // Adaptive prefill chunk size while requests are decoding (0: always use prefill_rows). Keeping prefill_rows
-  // at 8192 preserves full idle prefill throughput, while dropping to weave_rows (default 1088) during active
-  // decoding bounds prefill-induced inter-token freezes under ~180 ms.
-  int weave_rows = 1088;
+  // at 12288 preserves full idle prefill throughput, while dropping to weave_rows (default 512) during active
+  // decoding bounds prefill-induced inter-token freezes under ~145 ms.
+  int weave_rows = 512;
   // Kept sessions (docs/engine.md): a planned stop (SIGTERM) spills the sessions in device memory to the
   // disk tier, the most recently used first, up to keep_bytes (0: nothing is kept), and writes every
   // kept session's history to keep_index (beside the disk tier's files); the next start takes them back

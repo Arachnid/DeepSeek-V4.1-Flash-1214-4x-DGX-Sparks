@@ -1408,6 +1408,51 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   return n;
 }
 
+uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snap_pos) {
+  NVTX_RANGE("ced_replay_only P=%d", P);
+  if (!bound) die("model: prefill_ced_replay before bind");
+  dsk::l2pf_tune_poll();
+  prefill_alloc();
+  Prefill& p = *pf;
+  if (P < kReplay || P > slot_ctx_[cur_slot]) die("model: bad ced_replay P=%d in slot %d", P, cur_slot);
+  if ((int)hist.size() < P) die("model: ced_replay P=%d with %zu tokens", P, hist.size());
+  if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: ced_replay runs the whole model");
+  if (p.ced_end != P) die("model: ced_replay P=%d without matching ced_end=%d", P, p.ced_end);
+  drain();
+  std::vector<std::pair<int, uint8_t*>> at_end;
+  for (int s : snap_pos) {
+    if (s != P) die("model: ced_replay snapshot at %d != %d", s, P);
+    // Look up existing snapshot allocated during the encoder phase (never allocate a half-filled one).
+    if (uint8_t* b = state_snap_find(handle, s)) at_end.emplace_back(s, b);
+  }
+  const int slot = (int)(n_steps % ops::kOutSlots);
+  CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
+  CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
+  CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
+  ced_replay(P, at_end);
+  CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
+  const int Mh = kReplay;
+  uint64_t n = n_steps;
+  if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
+  {
+    NVTX_RANGE("head");
+    comm::allgather(ch, p.yraw + (size_t)std::max(p.n - 1, 0) * kDim, p.gath, (size_t)kDim * 2, st);
+    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
+    const int32_t t = hist[P - 1] < 0 ? 129264 : hist[P - 1];
+    next_in(n, 1, P - 1, &t, sp);
+    ops::step_in(in_h, in_ctr, fb, in_d, st);
+    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
+    n_steps = n + 1;
+  }
+  CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
+  if (spec) spec_prefill_accept(P - kReplay, kReplay, handle, snap_pos, true, true);
+  CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
+  return n;
+}
+
 // ---- Model -----------------------------------------------------------------------------------------
 
 void Model::set_tokens(int pos0, int n, const int32_t* tokens) {
@@ -1441,6 +1486,10 @@ void Model::prefill_fresh() {
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
   return d_->prefill(a, M, sp, handle, snaps, ced);
+}
+
+uint64_t Model::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps) {
+  return d_->prefill_ced_replay(P, sp, handle, snaps);
 }
 
 }  // namespace model

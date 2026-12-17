@@ -278,8 +278,31 @@ bool turns() {
   return true;
 }
 
+bool ced_boundaries() {
+  constexpr int kCr = 1088, kRep = 128;
+  for (int n : {128, 256, 512, 513, 639, 640, 1088, 1089, 1150, 1215, 1216, 2176, 2177, 2303, 2304, 3500}) {
+    Entry e{};
+    e.serial = 1;
+    e.n = n;
+    e.pos = 0;
+    e.ced = true;
+    srv::weave::Last pf{};
+    int steps = 0;
+    while (e.pos < e.n) {
+      const int cr = srv::weave::ced_chunk_rows(e.n - e.pos, kCr, kRep);
+      const Piece p = srv::weave::piece(e, pf, cr, kRep);
+      if (p.rows < 1 || p.rows > kCr || p.more) return false;
+      e.pos += p.rows;
+      if (++steps > 16) return false;
+    }
+    if (e.pos != e.n) return false;
+  }
+  return true;
+}
+
 int main() {
   if (!turns()) return std::printf("turns: a turn cut into runs does not end at its tokens\n"), 1;
+  if (!ced_boundaries()) return std::printf("ced_boundaries: CED chunking triggered pc.more or out-of-range rows\n"), 1;
   std::map<Key, bool> seen;
   std::deque<Node> queue;
   queue.push_back(Node{});
