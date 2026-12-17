@@ -207,7 +207,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     sync();
     uint64_t min_free = f_all[0][0];
     for (int r = 1; r < kRanks; ++r) min_free = std::min(min_free, f_all[r][0]);
-    if (min_free >= (uint64_t)(6.5 * 1073741824.0)) {
+    if (min_free >= (uint64_t)(10.0 * 1073741824.0)) {
       const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
       const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
       for (int L = 0; L < 20; ++L) {
@@ -236,6 +236,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       if (rank == 0)
         std::printf("rank 0: prefill token-owner 64-head attention (DSGB10_PF_TOA=1): %.2f GiB (%.2f GiB free)\n",
                     (double)(free1 - free2) / 1073741824.0, free2 / 1073741824.0);
+    } else if (rank == 0) {
+      std::printf("rank 0: prefill token-owner attention skipped (min free %.2f GiB < 10.0 GiB; preserving session store)\n",
+                  min_free / 1073741824.0);
     }
   }
 }

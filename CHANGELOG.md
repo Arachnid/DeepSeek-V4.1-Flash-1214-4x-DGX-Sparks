@@ -2,6 +2,13 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.5.2 (2026-12-17)
+
+- **Prevent `0.00 GiB` session store on tight 4× GB10 clusters:**
+  - Raised `DSGB10_PF_TOA` (token-owner 64-head attention, `~1.44 GiB`/rank) minimum free-memory guard in `engine/model/prefill.cu` from `6.5 GiB` to `10.0 GiB` (logging when skipped) so it no longer starves the session store on clusters without `spark-attic`.
+  - Lowered default `SESSION_MARGIN_GIB` in `scripts/common.sh` from `6`/`4` GiB to `4`/`2` GiB (`VISION=1`/`0`), and added automatic margin relaxation in `engine/server/main.cpp` down toward a `2.0 GiB` floor whenever the session store would fall below `1.0 GiB` (plus an explicit `WARN` if `0.00 GiB` remains).
+- **`fleet-doctor.py` env-mismatch fix:** Excluded rank-0-only `DSGB10_MEMORY_GUARD*` variables when hashing `DSGB10_*` numerical env across ranks so `v1.5.1+` no longer reports a false `2 distinct` mismatch.
+
 ## v1.5.1 (2026-12-17)
 
 - **Raised default `MAX_TOKENS` to `262144`:** Exposed `MAX_TOKENS` in `scripts/config.sh` (passed as `--max-tokens` to `dsfront`) so long thinking replies are no longer silently clamped to `dsfront`'s built-in `32768` cap.

@@ -465,7 +465,7 @@ build_service_env() {
 
   local margin_gib="${SESSION_MARGIN_GIB:-}"
   if [[ -z "$margin_gib" ]]; then
-    margin_gib=$([[ "$VISION" == 1 ]] && echo 6 || echo 4)
+    margin_gib=$([[ "$VISION" == 1 ]] && echo 4 || echo 2)
   fi
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
   eargs+=" --setenv DSGB10_BUDGET=1"

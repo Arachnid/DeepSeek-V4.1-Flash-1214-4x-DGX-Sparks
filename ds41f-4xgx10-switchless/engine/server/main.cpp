@@ -777,12 +777,30 @@ int main(int argc, char** argv) {
         attic_avail};
     uint64_t all[4][4];
     ring.allgather_host(mine, all, sizeof mine);
-    uint64_t sys_min = UINT64_MAX, attic_min = UINT64_MAX;
-    for (const auto& r : all) {
-      sys_min = std::min(sys_min, r[2]);
-      attic_min = std::min(attic_min, r[3]);
-    }
+    uint64_t attic_min = UINT64_MAX;
+    for (const auto& r : all) attic_min = std::min(attic_min, r[3]);
     attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
+    auto sys_for = [&](uint64_t m) {
+      uint64_t sm = UINT64_MAX;
+      for (const auto& r : all) {
+        const uint64_t d = r[0] > m ? r[0] - m : 0;
+        const uint64_t h = r[1] > m + cache ? r[1] - m - cache : 0;
+        sm = std::min(sm, std::min(d, h));
+      }
+      return sm;
+    };
+    uint64_t eff_margin = margin;
+    uint64_t sys_min = sys_for(eff_margin);
+    const uint64_t floor_margin = (uint64_t)(2.0 * gib);
+    const uint64_t want_pool = (uint64_t)(1.0 * gib);
+    if (sys_min + attic_min < want_pool && eff_margin > floor_margin) {
+      const uint64_t deficit = want_pool - (sys_min + attic_min);
+      eff_margin -= std::min(deficit, eff_margin - floor_margin);
+      sys_min = sys_for(eff_margin);
+      if (a.rank == 0)
+        std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
+                    margin / gib, eff_margin / gib);
+    }
     uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min + attic_min);
     uint64_t attic_use = std::min(attic_min, pool) / model::attic::kSlice * model::attic::kSlice;
     if (attic_use > 0) pool = pool / model::attic::kSlice * model::attic::kSlice;
@@ -794,10 +812,14 @@ int main(int argc, char** argv) {
       std::printf("; free device / available host memory before it, ranks 0-3:");
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
       if (a.engram_prefault)
-        std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", margin / gib,
+        std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", eff_margin / gib,
                     cache_total / gib);
       else
-        std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
+        std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", eff_margin / gib, cache / gib);
+      if (m.state_capacity() == 0)
+        std::fprintf(stderr,
+                     "WARN: session store is 0.00 GiB — KV snapshots/reuse will be skipped "
+                     "(consider SESSION_MARGIN_GIB=2, ENGINE_EXTRA_ARGS=\"--prefill-rows 8192\", or spark-attic)\n");
     }
   }
   ring.barrier();

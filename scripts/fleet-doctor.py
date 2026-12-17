@@ -75,6 +75,7 @@ try:
                         continue
                     k, v = item.decode("utf-8", "replace").split("=", 1)
                     if (k.startswith("DSGB10_") and "KEY" not in k and "ADDR" not in k and "RANK" not in k
+                            and not k.startswith("DSGB10_MEMORY_GUARD")
                             and k not in ("DSGB10_PORT", "DSGB10_ENGINE_ARGS", "DSGB10_FRONT_ARGS",
                                           "DSGB10_LOCK_HELD", "DSGB10_PROD")):
                         env_map[k] = v
