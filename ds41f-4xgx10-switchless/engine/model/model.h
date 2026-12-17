@@ -100,7 +100,8 @@ struct SpecBatch {
   int32_t copy_tok[ops::kCopyTok] = {};
   int32_t global_r16 = 0;
   uint32_t lambda_q = 0;
-  uint32_t cost_us[6][17] = {};
+  uint32_t allowed_mask = 0;
+  uint32_t cost_us[25] = {};
   // Host-provided speculative continuation (kSpecHostVerify): when verify=true, entry k with rows[k] > 1
   // supplies rtok[k][0..rows[k]-1] (bonus token + retained draft prefix) on the initial step.
   bool verify = false;

@@ -46,6 +46,7 @@
 // whose store reused those files reads them back in (load_kept), and the front-end's session ids find
 // their sessions as before the stop.
 #include "dspark/dspark.h"
+#include "model/batch_cost.h"
 #include "server/serve.h"
 #include "server/copy.h"
 #include "server/weave.h"
@@ -1804,7 +1805,11 @@ class Server {
     }
     if (drafts) {
       static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
-      const int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
+      static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
+      int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
+      if (alloc_v7 && n >= 2) {
+        rows_cap = model::batch_resume_row_cap(n, rows_cap, model::batch_max_step_us(n));
+      }
       while (tot_rr > rows_cap) {
         int best = -1;
         for (int k = 0; k < n; ++k)

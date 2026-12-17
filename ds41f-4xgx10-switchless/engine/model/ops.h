@@ -103,10 +103,11 @@ struct StepIn {
   int32_t copy_on, copy_cap;
   CopyWin copy[kCopyWin];
   int32_t copy_tok[kCopyTok];
-  // Nonlinear global R<=16 batch allocator (DSGB10_BATCH_GLOBAL=1: myopic etok/cost_us; 2: Dinkelbach etok - lambda*cost_us)
+  // Unified nonlinear batch allocator (DSGB10_BATCH_ALLOC_V7 / DSGB10_BATCH_GLOBAL: 1=myopic, 2=Dinkelbach)
   int32_t batch_global_r16;
   uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
-  uint32_t batch_cost_us[6][17];    // empirical step latency in us for active count C=0..5, rows R=0..16
+  uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
+  uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.

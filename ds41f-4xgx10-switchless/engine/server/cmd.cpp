@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "common/check.h"
+#include "model/batch_cost.h"
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
@@ -883,6 +884,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     bool copy = false;                     // copy drafts: it carries windows
     int rows[model::ops::kMaxSess] = {};   // each entry's rows as the host laid them out (0: not laid out)
     int ncopy[model::ops::kMaxSess] = {};  // of them, drafts from a copy window
+    int launch_S = 0;                      // active session count at launch (for active-S EMA)
+    bool ema_eligible = false;             // true when step has no KV-only retirees, copy windows, or 1-row bootstrap
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
@@ -927,29 +930,20 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // by their count; the first step given (one row per entry), the others verify steps (the rows the step
   // before chose), bound by their rows' last position at most: queued ahead, every draft of the step
   // before accepted and kD more rows after them.
-  // Empirical per-(C, R) step latency table in microseconds (refit post-v3 Phase A+B+C on 4x GB10,
-  // OEA=off, CERT=1, EXT_ROUTE=1..16, MOE_COMPACT=1, DRAFT_MAXB=4, HEAD4_MAX_R=32).
-  // Used deterministically on all 4 ranks for nonlinear global R<=16 allocation and EMA rate estimation.
-  static constexpr uint32_t kBatchCostUs[6][17] = {
-      {0},
-      {0, 18800, 21900, 25000, 27600, 30800, 33100, 35800, 38200, 40500, 42800, 45100, 47400, 49700, 52000, 54300, 56600},
-      {0, 18400, 22900, 26000, 28800, 31700, 34700, 38800, 39300, 40400, 43700, 45300, 47000, 49300, 51600, 53900, 56200},
-      {0, 18600, 22900, 26200, 29400, 32800, 35600, 39000, 40800, 43800, 46100, 48300, 50500, 52700, 54900, 57100, 59300},
-      {0, 18700, 22100, 25700, 31400, 36000, 39200, 42200, 44300, 45300, 48100, 50500, 51600, 54000, 54800, 57500, 59000},
-      {0, 18700, 22100, 25700, 31400, 37000, 40200, 42800, 45600, 46800, 49800, 52200, 53400, 56000, 57200, 59600, 61200},
-  };
-  // Persist deterministic aggregate rate estimates across woven resumes (keyed by batch size n).
-  // Updated identically on all 4 ranks from deterministic step counts and kBatchCostUs.
+  // Persist deterministic aggregate rate estimates across woven resumes (keyed by active session count S).
+  // Updated identically on all 4 ranks from deterministic step counts and model::kBatchCostUsV7.
   static double g_btok[model::ops::kMaxSess + 1] = {};
   static double g_bms[model::ops::kMaxSess + 1] = {};
-  double& btok = g_btok[std::min(n, (int)model::ops::kMaxSess)];
-  double& bms = g_bms[std::min(n, (int)model::ops::kMaxSess)];
   auto launch = [&](bool given, bool ahead) {
     model::SpecBatch b;
     Step s;
-    int S = 0, bound = 0, lim = INT32_MAX;
-    for (int k = 0; k < n; ++k)
-      if (on_now(k)) ++S;
+    int S = 0, act_live = 0, bound = 0, lim = INT32_MAX;
+    for (int k = 0; k < n; ++k) {
+      if (on_now(k)) {
+        ++S;
+        if (!ending[k]) ++act_live;
+      }
+    }
     // night T2/T4 (DSGB10_BUDGET=1): every entry may draft up to the rows left after one per entry, and the
     // device's gate keeps the step within kMaxRows by survival across the entries (lossless)
     static const bool budget = getenv("DSGB10_BUDGET") && atoi(getenv("DSGB10_BUDGET")) > 0;
@@ -965,21 +959,31 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
-    // neon v2: nonlinear global R<=16 allocator (DSGB10_BATCH_GLOBAL: 0=flat agg_thresh, 1=myopic etok/cost_us,
-    // 2=Dinkelbach renewal-optimal etok - lambda*cost_us [default]).
+    // v7 Bet 1: unified nonlinear S=2..16 & Wide64 allocator (DSGB10_BATCH_ALLOC_V7=1 default; 0 reverts to v6 S<=5).
+    static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
     static const int batch_global = getenv("DSGB10_BATCH_GLOBAL") ? atoi(getenv("DSGB10_BATCH_GLOBAL")) : 2;
     static const double batch_lam_scale = getenv("DSGB10_BATCH_LAM_SCALE") ? atof(getenv("DSGB10_BATCH_LAM_SCALE")) : 1.0;
     static const bool batch_gate = !getenv("DSGB10_BATCH_GATE") || atoi(getenv("DSGB10_BATCH_GATE")) != 0;
     static const double batch_dc = getenv("DSGB10_BATCH_DC") ? atof(getenv("DSGB10_BATCH_DC")) : 2.5;
-    const double cur_lam =
-        bms > 0.0 ? (btok / bms) : ((S * 1.9) / (16.4 + 1.2 * (S - 1) + 2.95 * (2.2 * S)));
+    const int S_idx = std::clamp(S, 1, (int)model::ops::kMaxSess);
+    const double btok_s = g_btok[S_idx];
+    const double bms_s = g_bms[S_idx];
+    const int r_seed = std::min(rows_cap, std::max(S_idx, (int)(S_idx * 2)));
+    const int b_seed = model::ops::spec_body(r_seed) + 1;
+    const double init_ms = (double)model::kBatchCostUsV7[S_idx][b_seed] / 1000.0;
+    const double cur_lam = bms_s > 0.0 ? (btok_s / bms_s) : ((S_idx * 1.6) / std::max(1.0, init_ms));
     const float agg_thresh =
         (batch_gate && S >= 2) ? std::clamp((float)(cur_lam * batch_dc), 0.18f, 0.72f) : 0.f;
-    if (batch_global > 0 && budget && S >= 2 && S <= 5 && rows_cap <= model::kDecodeRows && !(c.spec_thresh >= 0.f)) {
+    const bool use_global =
+        batch_global > 0 && budget && S >= 2 && !(c.spec_thresh >= 0.f) &&
+        (alloc_v7 || (S <= 5 && rows_cap <= model::kDecodeRows));
+    if (use_global) {
       b.global_r16 = batch_global;
-      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.50);
+      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.60);
       b.lambda_q = (uint32_t)(lam_eff * 1000000.0 + 0.5);
-      std::memcpy(b.cost_us, kBatchCostUs, sizeof(b.cost_us));
+      const uint32_t max_us = alloc_v7 ? model::batch_max_step_us(S_idx) : 0u;
+      b.allowed_mask = model::batch_allowed_mask(S_idx, rows_cap, max_us);
+      std::memcpy(b.cost_us, model::kBatchCostUsV7[S_idx], sizeof(b.cost_us));
     }
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
@@ -1033,6 +1037,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       WatchdogGuard wg(wd);
       s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
     }
+    s.launch_S = S;
+    s.ema_eligible = (!given || any_resume) && !s.copy && (act_live == S) && S >= 2;
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
   };
@@ -1080,23 +1086,23 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
-    if (i > 0 || any_resume) {
+    if (s.ema_eligible && s.launch_S >= 2) {
       int act_s = 0, step_emit = 0;
       for (int k = 0; k < n; ++k)
         if (s.on[k] && !ending[k]) ++act_s, step_emit += o.sess_rows[k];
-      if (act_s >= 2) {
-        const double R_d = (double)o.step_rows;
-        const double est_ms =
-            (act_s <= 5 && o.step_rows >= 1 && o.step_rows <= 16)
-                ? (double)kBatchCostUs[act_s][o.step_rows] / 1000.0
-                : (16.4 + 1.2 * (act_s - 1) + 2.95 * R_d + (o.step_rows > 8 ? 2.0 : 0.0));
-        if (bms == 0.0) {
-          btok = (double)step_emit;
-          bms = est_ms;
+      if (act_s == s.launch_S && o.step_rows >= 1 && o.step_rows <= model::kMaxRows) {
+        const int S_idx = std::clamp(act_s, 1, (int)model::ops::kMaxSess);
+        const int b_idx = model::ops::spec_body(o.step_rows) + 1;
+        const double est_ms = (double)model::kBatchCostUsV7[S_idx][b_idx] / 1000.0;
+        double& btok_s = g_btok[S_idx];
+        double& bms_s = g_bms[S_idx];
+        if (bms_s == 0.0) {
+          btok_s = (double)step_emit;
+          bms_s = est_ms;
         } else {
           constexpr double a = 1.0 / 16.0;
-          btok += a * ((double)step_emit - btok);
-          bms += a * (est_ms - bms);
+          btok_s += a * ((double)step_emit - btok_s);
+          bms_s += a * (est_ms - bms_s);
         }
       }
     }

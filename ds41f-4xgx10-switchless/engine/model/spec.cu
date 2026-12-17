@@ -332,6 +332,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   __shared__ int sn[ops::kMaxSess];
   __shared__ int smaxk[ops::kMaxSess];
   __shared__ float ssv[ops::kMaxSess][ops::kDrafts];
+  __shared__ uint32_t svq[ops::kMaxSess][ops::kDrafts];
   const bool on = k < ops::kMaxSess && k < in->nsess && in->sess_on[k];
   int n = 0;
   int maxk = 0;
@@ -353,41 +354,50 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     } else {
       while (n < maxk && surv[n] >= thresh) ++n;
     }
-    for (int j = 0; j < ops::kDrafts; ++j) ssv[k][j] = maxk > 0 ? surv[j] : 0.f;
+    uint32_t prev_q = 1000000u;
+    bool bad = false;
+    for (int j = 0; j < ops::kDrafts; ++j) {
+      const float v = maxk > 0 ? surv[j] : 0.f;
+      ssv[k][j] = v;
+      if (bad || j >= maxk || !isfinite(v)) {
+        bad = true;
+        svq[k][j] = 0u;
+      } else {
+        const float vc = v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
+        uint32_t qv = (uint32_t)llrintf(vc * 1000000.f);
+        if (qv > prev_q) qv = prev_q;  // enforce non-increasing survival prefix
+        prev_q = qv;
+        svq[k][j] = qv;
+      }
+    }
+  } else if (k < ops::kMaxSess) {
+    for (int j = 0; j < ops::kDrafts; ++j) svq[k][j] = 0u;
   }
   if (k < ops::kMaxSess) {
     sn[k] = on ? n : -1;
     smaxk[k] = on ? maxk : -1;
   }
   __syncthreads();
-  // Nonlinear global verification-row allocator for R <= kDecodeRows (C = 2..5 active sessions, DSGB10_BATCH_GLOBAL).
-  // Bypasses flat per-session agg_thresh pre-pruning and evaluates every feasible R in [C, min(rbudget, 16)] via exact
-  // survival-ordered prefix merging and quantized 64-bit arithmetic (bit-identical across all 4 ranks).
+  // Unified nonlinear verification-row allocator across S=2..16 and R<=64 (Wide64).
+  // Bypasses flat per-session sthresh pre-pruning and evaluates every feasible R in [act_c, min(rbudget, kMaxRows)]
+  // via exact survival-ordered prefix merging, calibrated bucket costs batch_cost_us[spec_body(R)+1], and ITL cap mask.
   if (k == 0 && in->rbudget > 0) {
     int act_c = 0;
     for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
       if (smaxk[q] >= 0) ++act_c;
     const int gmode = in->batch_global_r16;
-    if (gmode > 0 && act_c >= 2 && act_c <= 5 && in->rbudget <= kDecodeRows && in->batch_cost_us[act_c][act_c] > 0) {
-      uint32_t svq[ops::kMaxSess][ops::kDrafts];
+    const int b0 = act_c >= 1 ? (ops::spec_body(act_c) + 1) : 0;
+    if (gmode > 0 && act_c >= 2 && b0 >= 1 && b0 < 25 && in->batch_cost_us[b0] > 0) {
       int cur[ops::kMaxSess], keep[ops::kMaxSess];
-      for (int q = 0; q < ops::kMaxSess; ++q) {
+      for (int q = 0; q < ops::kMaxSess; ++q)
         cur[q] = keep[q] = (q < in->nsess && smaxk[q] >= 0) ? 0 : -1;
-        if (cur[q] == 0) {
-          for (int j = 0; j < ops::kDrafts; ++j) {
-            float v = ssv[q][j];
-            if (!(v > 0.f)) v = 0.f;
-            else if (v > 1.f) v = 1.f;
-            svq[q][j] = (uint32_t)llrintf(v * 1000000.f);
-          }
-        }
-      }
       int rows = act_c;
-      const int rlim = min(in->rbudget, kDecodeRows);
+      const int rlim = min(in->rbudget, kMaxRows);
       uint64_t etok_q = (uint64_t)act_c * 1000000ULL;
       uint64_t best_etok_q = etok_q;
-      uint32_t best_us = in->batch_cost_us[act_c][rows];
+      uint32_t best_us = in->batch_cost_us[b0];
       const uint64_t lam_q = (uint64_t)in->batch_lambda_q;
+      const uint32_t amask = in->batch_allowed_mask;
       int64_t best_net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)best_us);
       while (rows < rlim) {
         int bq = -1;
@@ -402,8 +412,10 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
         ++cur[bq];
         ++rows;
         etok_q += (uint64_t)bsv;
-        const uint32_t cur_us = in->batch_cost_us[act_c][rows];
-        if (cur_us == 0) continue;
+        const int b = ops::spec_body(rows) + 1;
+        if (b < 1 || b >= 25) continue;
+        const uint32_t cur_us = in->batch_cost_us[b];
+        if (cur_us == 0 || (amask != 0 && ((amask >> b) & 1u) == 0)) continue;
         bool better = false;
         if (gmode == 1) {
           better = etok_q * (uint64_t)best_us > best_etok_q * (uint64_t)cur_us;
@@ -1916,6 +1928,7 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   }
   in.batch_global_r16 = b.global_r16;
   in.batch_lambda_q = b.lambda_q;
+  in.batch_allowed_mask = b.allowed_mask;
   std::memcpy(in.batch_cost_us, b.cost_us, sizeof(in.batch_cost_us));
 }
 
