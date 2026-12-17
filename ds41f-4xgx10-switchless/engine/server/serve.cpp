@@ -531,6 +531,7 @@ struct Read : weave::Entry {
   Turn resumed;               // a resume's split (the log splits a request's first run)
   double t0 = 0;              // its start
   int q = 0;                  // the restart point: it reads [q, n)
+  bool owns_images = false;   // this read installed image rows on the ranks
   int slot = -1;
   bool all_pf = true;
   int src_pf = 0;             // WARM: the source's prefill frontier
@@ -1087,11 +1088,6 @@ class Server {
                : o_.prefill_rows;
   }
 
-  // A read that runs whole, at once (prefill first, as every read did before the interleave): one of a
-  // single chunk (the others wait <200 ms when adaptive weaving is active), one with images (their
-  // spans are the model's until the read ends), any with the interleave off. Without CED (--exact) every
-  // read runs whole too: there a remainder of at most small_rows rows runs as a decode step, whose bits are
-  // not the prefill path's, so the chunks' sizes would show in the reply.
   static int pf_slice_mask() {
     static const int mask = [] {
       const char* v = std::getenv("DSGB10_PF_SLICE");
@@ -1136,8 +1132,10 @@ class Server {
     return lbeg < 10 ? 10 : (lbeg < 20 ? 20 : (lbeg < 30 ? 30 : model::kLayers));
   }
 
+  // Installed image rows are shared across slots until end(). Fully reused images need no rows.
+  // Global --exact also runs whole: chunk sizes can affect whether the tail uses a decode step.
   bool whole(const Read& r, bool has_decoders) const {
-    if (o_.weave_ms <= 0 || !o_.ced || !r.f.rq.spans.empty()) return true;
+    if (!weave::can_interleave(o_.weave_ms, o_.ced, r.owns_images)) return true;
     // With active decoders, route CED reads through weave() so encoder chunks and CED replay
     // interleave with decode turns instead of running back-to-back.
     if (has_decoders && r.ced) return false;
@@ -1396,7 +1394,8 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      if (!f.rq.spans.empty()) images(f.rq, q);
+      // Recompute on every begin, including a resume that lost its session.
+      r.owns_images = !f.rq.spans.empty() && images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.n = n, r.q = r.pos = q, r.slot = s, r.ced = ced;
@@ -1583,11 +1582,11 @@ class Server {
       const bool last = pc.last;
       const bool split_replay = has_decoders && ced && last && o_.weave_ms > 0;
       bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
-      for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
+      for (const fe::ImageSpan& sp : f.rq.spans) img = img || weave::needs_image_rows(sp.start, sp.rows, pos);
       const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
       const bool use_rows_step = R <= o_.small_rows && !ced && !img && step_ok;
       const int smask = pf_slice_mask();
-      const bool want_slice = has_decoders && !use_rows_step && f.rq.spans.empty() && !owner_.active &&
+      const bool want_slice = has_decoders && !use_rows_step && !r.owns_images && !owner_.active &&
                               ((ced && (smask & 2)) || (!ced && (smask & 1) && R > o_.small_rows));
       if (want_slice) {
         owner_ = SliceOwner{};
@@ -1695,12 +1694,13 @@ class Server {
     if (!resume && r.idle_s >= 0.005)
       std::printf("serve: req %llu read: %d rows in %d chunks, %.1f ms between them (other requests' reads and "
                   "decode steps)\n", (unsigned long long)h.req_id, pos - q, tu.chunks, 1e3 * r.idle_s);
-    if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
+    if (r.owns_images) {  // only the installing read clears the rows, including on cancel
       Cmd c{};
       c.op = kCmdImages;
       c.n = 0;
       issue(c);
       m_.set_images(0, nullptr, nullptr, nullptr);
+      r.owns_images = false;
     }
     // WARM: [0, pos) is the prefill path's when this run was, from a restart at or below the source's frontier
     S->pf = r.all_pf && q <= r.src_pf ? pos : std::min(r.src_pf, q);
@@ -1753,19 +1753,20 @@ class Server {
   // ends at or before q is already in the slot's state - the plan reused it - so its rows are neither sent
   // nor injected: a turn that re-sends the figures of its transcript then costs no ring traffic at all
   // (73 MB, ~1.5 s for ten images before this). The rows of the rest go out as one block, in span order.
-  void images(const Request& rq, int q) {
+  // True only when this read installed shared model state.
+  bool images(const Request& rq, int q) {
     std::vector<size_t> keep;
     std::vector<size_t> offs(rq.spans.size());  // each span's rows' offset in rq.img
     size_t acc = 0, rows = 0;
     for (size_t i = 0; i < rq.spans.size(); ++i) {
       const fe::ImageSpan& sp = rq.spans[i];
       offs[i] = acc, acc += sp.rows;
-      if ((int)(sp.start + sp.rows) > q) keep.push_back(i), rows += sp.rows;
+      if (weave::needs_image_rows(sp.start, sp.rows, q)) keep.push_back(i), rows += sp.rows;
     }
     if (keep.empty()) {
       std::printf("serve: req %llu images: %zu spans, all within the reused %d tokens, nothing to send\n",
                   (unsigned long long)rq.h.req_id, rq.spans.size(), q);
-      return;
+      return false;
     }
     const double t0 = now_s();
     Cmd c{};
@@ -1787,6 +1788,7 @@ class Server {
     std::printf("serve: req %llu images: %d of %zu spans, %zu rows, sent to every rank in %.1f ms\n",
                 (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), buf.size() / fe::kImageDim,
                 1e3 * (now_s() - t0));
+    return true;
   }
 
   bool ended(Flight& f, uint32_t why) {
