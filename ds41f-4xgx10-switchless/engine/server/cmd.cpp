@@ -1087,7 +1087,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
     g_t_late.push_back(now_s());
-    if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
+    static const bool weave_timing =
+        std::getenv("DSGB10_WEAVE_TIMING") && std::atoi(std::getenv("DSGB10_WEAVE_TIMING")) != 0;
+    if (i > 4 || (weave_timing && i >= 1))  // the step before (done; past wait): its GPU time by its rows
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;

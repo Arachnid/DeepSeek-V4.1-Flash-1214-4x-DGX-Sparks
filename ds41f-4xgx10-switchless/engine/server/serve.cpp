@@ -498,6 +498,7 @@ struct Flight {
   Plan pl;
   Turn tu;
   double t_start = 0, t_first = 0, t_paused = 0;
+  double last_token_enqueue_s = 0.0;  // wall-clock timestamp of last token frame enqueued to frontend
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
   DecodeEnd de;                      // the slices' drafts, summed
@@ -1089,6 +1090,32 @@ class Server {
     return mask;
   }
 
+  static bool pf_deadline_on() {
+    static const bool on = !std::getenv("DSGB10_PF_DEADLINE") || std::atoi(std::getenv("DSGB10_PF_DEADLINE")) != 0;
+    return on;
+  }
+
+  static uint32_t pf_target_us() {
+    static const uint32_t v =
+        std::getenv("DSGB10_PF_TARGET_US") ? (uint32_t)std::max(30000, std::atoi(std::getenv("DSGB10_PF_TARGET_US"))) : 96000u;
+    return v;
+  }
+
+  static uint32_t pf_guard_us() {
+    static const uint32_t v =
+        std::getenv("DSGB10_PF_GUARD_US") ? (uint32_t)std::max(0, std::atoi(std::getenv("DSGB10_PF_GUARD_US"))) : 6000u;
+    return v;
+  }
+
+  double oldest_live_decode_enqueue_s() const {
+    double oldest = 0.0;
+    for (const Flight& f : rot_) {
+      if (f.last_token_enqueue_s > 0.0 && (oldest == 0.0 || f.last_token_enqueue_s < oldest))
+        oldest = f.last_token_enqueue_s;
+    }
+    return oldest > 0.0 ? oldest : last_decode_out_s_;
+  }
+
   static int next_slice_end(bool ced, bool replay, int lbeg) {
     if (replay) return lbeg < 30 ? 30 : model::kLayers;
     if (ced) return lbeg < 7 ? 7 : (lbeg < 15 ? 15 : 20);
@@ -1377,6 +1404,13 @@ class Server {
     r.idle_s += now_s() - r.t_chunk;
     const int lbeg = owner_.next_layer;
     const int lend = draining_stop ? owner_.end_layer : next_slice_end(owner_.ced, owner_.replay, lbeg);
+    if (!draining_stop && !rot_.empty() && pf_deadline_on()) {
+      const double old = oldest_live_decode_enqueue_s();
+      if (old > 0.0) {
+        deadline_.pending = true;
+        deadline_.oldest_enqueue_s = old;
+      }
+    }
     const bool first_slice = owner_.replay ? (lbeg == 20) : (lbeg == 0);
     const bool last_slice = (lend == owner_.end_layer);
     Cmd c{};
@@ -1437,6 +1471,7 @@ class Server {
       r.replay_pending = false;
       r.replay_done = !was_cancelled;
       if (pending_replay_serial_ == r.serial) pending_replay_serial_ = 0;
+      if (!draining_stop && !rot_.empty() && pf_deadline_on()) ws_.decode_due = true;
       return true;
     }
     for (int i = 0; i < owner_.n_snaps; ++i) {
@@ -1451,6 +1486,7 @@ class Server {
     owner_ = SliceOwner{};
     if (was_cancelled) {
       r.replay_done = false;
+      if (!draining_stop && !rot_.empty() && pf_deadline_on()) ws_.decode_due = true;
       return true;
     }
     if (r.pos == n) {
@@ -1462,6 +1498,7 @@ class Server {
         return false;
       }
       r.replay_done = true;
+      if (!draining_stop && !rot_.empty() && pf_deadline_on()) ws_.decode_due = true;
       return true;
     }
     ws_.decode_due = true;
@@ -1676,6 +1713,7 @@ class Server {
     // ---- the token, the next to feed; then the last chunk's tail drains
     const int32_t tok0 = r.first.row[r.first_row].token;
     tokens(f.rq, r.first, r.first_row);
+    f.last_token_enqueue_s = now_s();
     f.out.push_back(tok0);
     drain();
     tu.ops_gpu_ms = r.ops_gpu_ms;
@@ -1860,7 +1898,7 @@ class Server {
     weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
     const int bs = std::min<int>((int)fl.size(), 16);
     const double est_step = weave_step_ms_[bs] > 0 ? weave_step_ms_[bs] : (bs == 1 ? 26.0 : 38.0);
-    const int planned_steps = owner_.active ? 1
+    const int planned_steps = (owner_.active || (pf_deadline_on() && deadline_.pending)) ? 1
                               : !reads_.empty() && o_.weave_ms > 0
                                   ? std::clamp((int)std::lround((double)o_.weave_ms / est_step), 1, 6)
                               : grace_until_ > 0 ? 2
@@ -1868,6 +1906,9 @@ class Server {
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns, planned_steps);
     else decode_batch(fl, turns, why, planned_steps);
     last_decode_out_s_ = now_s();
+    deadline_.pending = false;
+    deadline_.oldest_enqueue_s = 0.0;
+    ++deadline_.generation;
     weave_until_ = 0;
     // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is
     if (owner_.active || !io_.submit_waiting() || grace_until_ > 0) ws_.ran();
@@ -1908,7 +1949,20 @@ class Server {
     c.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
     c.limit = m_.slot_ctx(S->slot);
     const int pos_end_solo = (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new);
-    const int rr = o_.spec ? valid_cont(f, S->slot, pos, pos_end_solo) : 0;
+    int rr = o_.spec ? valid_cont(f, S->slot, pos, pos_end_solo) : 0;
+    if (rr > 1 && pf_deadline_on() && (owner_.active || deadline_.pending)) {
+      const double dl_ref = deadline_.oldest_enqueue_s > 0.0 ? deadline_.oldest_enqueue_s : last_decode_out_s_;
+      if (dl_ref > 0.0) {
+        const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
+        const double slack_ms = 1e-3 * (double)(pf_target_us() - pf_guard_us()) - elapsed_ms;
+        if (slack_ms <= 0.0) {
+          rr = 1;
+        } else {
+          const uint32_t slack_us = (uint32_t)(slack_ms * 1000.0);
+          rr = std::min(rr, model::batch_resume_row_cap(1, rr, slack_us));
+        }
+      }
+    }
     if (rr > 1) {
       c.rows = rr;
       std::copy(f.next_tok, f.next_tok + rr, c.tokens);
@@ -1941,6 +1995,7 @@ class Server {
     auto flush_burst = [&] {
       if (!burst.empty()) {
         tokens_burst(f.rq, burst.data(), (int)burst.size());
+        f.last_token_enqueue_s = now_s();
         burst.clear();
       }
     };
@@ -1954,7 +2009,10 @@ class Server {
         return;
       }
       if (use_burst) burst.push_back(o.row[row].token);
-      else tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
+      else {
+        tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
+        f.last_token_enqueue_s = now_s();
+      }
       f.out.push_back(o.row[row].token);
       const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
       if (!(ctl & kCtlPause) && grace_over && pending_admission() && admissible()) {  // a new request: this one pauses for its prefill
@@ -2037,9 +2095,12 @@ class Server {
       int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
       if (alloc_v7 && n >= 2) {
         uint32_t cap_us = model::batch_max_step_us(n);
-        if (owner_.active && last_decode_out_s_ > 0.0) {
-          const double elapsed_ms = 1e3 * std::max(0.0, now_s() - last_decode_out_s_);
-          const double slack_ms = 96.0 - 6.0 - elapsed_ms;
+        const bool use_dl = pf_deadline_on() && deadline_.pending;
+        const double dl_ref = use_dl ? (deadline_.oldest_enqueue_s > 0.0 ? deadline_.oldest_enqueue_s : last_decode_out_s_)
+                                     : (owner_.active ? last_decode_out_s_ : 0.0);
+        if ((owner_.active || use_dl) && dl_ref > 0.0) {
+          const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
+          const double slack_ms = 1e-3 * (double)(pf_target_us() - pf_guard_us()) - elapsed_ms;
           if (slack_ms <= 0.0) {
             rows_cap = n;  // explicit mandatory R = S (0 would disable batch_resume_row_cap)
             cap_us = 0;
@@ -2097,6 +2158,7 @@ class Server {
     auto flush_k = [&](int k) {
       if (!bursts[k].empty()) {
         tokens_burst(fl[k].rq, bursts[k].data(), (int)bursts[k].size());
+        fl[k].last_token_enqueue_s = now_s();
         bursts[k].clear();
       }
     };
@@ -2121,7 +2183,10 @@ class Server {
       if (f.t_done > 0) return;  // never: an ended request has no further token
       const int32_t t = o.row[row].token;
       if (burst_on && drafts && !(f.rq.h.flags & fe::kFlagLogprobs)) bursts[k].push_back(t);
-      else tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
+      else {
+        tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
+        f.last_token_enqueue_s = now_s();
+      }
       f.out.push_back(t);
       // a new request pauses the batch when it can have a slot; one waiting for a slot does when this one
       // ends, which frees one (its session no longer in flight)
@@ -2200,6 +2265,7 @@ class Server {
     for (size_t i = 1; i < g_t_wait.size(); ++i) d.push_back(1e3 * (g_t_wait[i] - g_t_wait[i - 1]));
     std::sort(d.begin(), d.end());
     if (!d.empty()) update_weave_step_ms(std::min(n, 16), d[d.size() / 2]);
+    else if (!g_t_wait.empty()) update_weave_step_ms_first(std::min(n, 16), 1e3 * (g_t_wait[0] - t_dec));
     std::string dr;
     if (drafts) {
       int ver = 0, acc = 0;
@@ -2339,11 +2405,24 @@ class Server {
     const double clamped = std::clamp(ms, 15.0, 90.0);
     weave_step_ms_[bs] = weave_step_ms_[bs] > 0.0 ? 0.35 * clamped + 0.65 * weave_step_ms_[bs] : clamped;
   }
+  void update_weave_step_ms_first(int bs, double ms) {
+    if (bs < 1 || bs > 16 || !(ms > 0.0)) return;
+    const double clamped = std::clamp(ms, 15.0, 120.0);
+    weave_step_ms_first_[bs] =
+        weave_step_ms_first_[bs] > 0.0 ? 0.35 * clamped + 0.65 * weave_step_ms_first_[bs] : clamped;
+  }
 
   double weave_until_ = 0;      // the interleave pauses the run in progress at this time (0: no pause)
   double grace_until_ = 0;      // brief decode grace window after a whole() admission while arrivals queue
-  double weave_step_ms_[17] = {};  // measured EMA step duration (ms) by active batch size 1..16
+  double weave_step_ms_[17] = {};        // measured EMA consecutive-step duration (ms) by active batch size 1..16
+  double weave_step_ms_first_[17] = {};  // measured EMA 1-step (launch->wait) duration (ms) by active batch size 1..16
   bool yield_decode_ = false;   // true after a whole() prefill so active decoders run before the next admission
+  struct DecodeDeadline {
+    bool pending = false;
+    double oldest_enqueue_s = 0.0;
+    uint64_t generation = 0;
+  };
+  DecodeDeadline deadline_{};
   struct SliceOwner {
     bool active = false;
     uint64_t serial = 0;
