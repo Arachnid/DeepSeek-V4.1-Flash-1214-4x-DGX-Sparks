@@ -45,6 +45,7 @@ fi
 : "${API_KEY_FILE:=none}"           # none = unauthenticated LAN serving; or path to a mode-600 key file
 : "${LISTEN_ADDRS:=auto}"           # auto = loopback + all local non-docker IPv4 addresses, or space-separated list
 : "${MAX_CTX:=1048576}"
+: "${MAX_TOKENS:=262144}"             # default and cap for per-request max_tokens (--max-tokens; dsfront default is 32768)
 : "${SLOTS:=16}"
 : "${BIG_SLOTS:=16}"
 : "${ENCODING:=1214}"               # 1214 = DeepSeek-V4.1-Flash-1214 tokenize_prompt (prompt-injection safe)
