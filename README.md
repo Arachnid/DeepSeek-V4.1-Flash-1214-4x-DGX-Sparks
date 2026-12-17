@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="CHANGELOG.md"><strong>v1.5</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><a href="CHANGELOG.md"><strong>v1.5.1</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -172,6 +172,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `MEMORY_GUARD_{WARN,PROTECT,DRAIN,CRITICAL}_MIB` | `4096`, `3072`, `2048`, `1536` | Guard levels; below `PROTECT` image/video requests get 503, below `DRAIN` all new requests do. Must be in order |
 | `MEMORY_GUARD_HYSTERESIS_MIB`, `MEMORY_GUARD_RECOVER_S` | `512`, `10` | A level is left only above its threshold plus the hysteresis, held for the recover time |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
+| `NON_BOS_GUARD` | `0` | `1` (opt-in, `DSGB10_NON_BOS_GUARD=1`): masks the 22 BOS-spine MoE experts (19 layers in `L15..L37`, `0.143%` of routed experts) for non-BOS tokens while keeping `pos == 0` untouched to prevent short-prompt/low-entropy stutter & collapse on `DeepSeek-V4.1-Flash-1214` (from [`sglang#58929`](https://github.com/sgl-project/sglang/pull/58929)) |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
 | `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
 

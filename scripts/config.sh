@@ -81,6 +81,7 @@ fi
 
 # --- Engine optimization stack (DeepSeek-V4.1-Flash on GB10) ---------------------------------------------------------
 : "${OEA:=off}"                       # off = strictly lossless multi-user MoE; set 4,12,9 for +15-16% c16 tok/s
+: "${NON_BOS_GUARD:=0}"               # 1 = opt-in: mask 22 BOS-spine experts (19 layers) for non-BOS tokens to prevent short-prompt stutter/collapse
 : "${END_EARLY:=1}"                 # 1 = send DONE on the step a request finishes (DSGB10_END_EARLY=1, lossless)
 : "${COPY_DRAFTS:=1}"
 : "${GSAMPLE:=2}"
