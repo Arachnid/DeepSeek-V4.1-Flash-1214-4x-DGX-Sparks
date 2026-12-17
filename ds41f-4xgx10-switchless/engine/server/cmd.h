@@ -182,6 +182,7 @@ struct DecodeEnd {
   // Saved speculative continuation from the final step on kEndPause (next_rows > 1: bonus + retained drafts).
   int next_rows = 0, next_pos0 = 0;
   int32_t next_tok[model::ops::kSessTok] = {};
+  int pause_drained = 0, pause_discarded = 0;
   void gate(float t) {
     gate_min = gate_n ? std::min(gate_min, t) : t, gate_max = gate_n ? std::max(gate_max, t) : t;
     gate_sum += t, ++gate_n;
@@ -224,6 +225,7 @@ struct BatchEntry {
   int32_t resume_rows = 0;
   int32_t resume_tokens[model::ops::kSessTok] = {};
 };
+constexpr uint32_t kCtlCancel = 1u;
 constexpr uint32_t kCtlPause = 1u << 31;
 enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
 struct BatchEnd {
@@ -267,6 +269,7 @@ struct SpecBatchStats {
   int emitted = 0;  // tokens emitted, every entry's
   double gpu_ms[model::kMaxRows + 1] = {};  // the steps' GPU ms by their rows, summed (past the first few)
   int gpu_n[model::kMaxRows + 1] = {};
+  int pause_drained = 0, pause_discarded = 0, kv_retire = 0;
 };
 // Copy drafts (server/copy.h, DSGB10_COPY=1): every entry whose reply repeats its prompt (or its prediction) offers
 // the device a copy window per step. solo (decode_loop's use, one entry): the control word ends the entry as it ends

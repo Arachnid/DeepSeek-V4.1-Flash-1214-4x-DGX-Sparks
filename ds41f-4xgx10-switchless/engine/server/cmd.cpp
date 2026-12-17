@@ -259,9 +259,14 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     WatchdogGuard wg(wd);
     first = m.launch_spec(init_rows, c.pos0, c.tokens, c.sp, cfg, init_ver);
   }
+  static const bool pause_drain = [] {
+    const char* v = getenv("DSGB10_PAUSE_DRAIN");
+    return !v || std::atoi(v) != 0;
+  }();
   int launched = 1, prev_rows = init_rows;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
+  bool pause_pending = false;
   if (c.ahead && (c.max_steps <= 0 || launched < c.max_steps) && c.pos0 + init_rows <= feed)
     verify(c.pos0 + init_rows + kD), ++launched;
   for (int i = 0;; ++i) {
@@ -356,14 +361,23 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       ++e.sampled, ++u;
       toks.push_back(t);
       if (cs) cs->feed(t);
-      if (o.ctl) stop = true, e.why = kEndCancel;
+      if (o.ctl & kCtlCancel) stop = true, e.why = kEndCancel;
       for (int k = 0; !stop && k < c.n_stop; ++k)
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
-    if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, e.why = kEndPause;
+    const bool saw_pause = (o.ctl & kCtlPause) != 0;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
-    if (!stop && cs && e.sampled >= enter_after && cs->ready(enter)) {
+    if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, e.why = kEndPause;
+    if (!stop && (pause_pending || saw_pause)) {
+      if (pause_drain && i + 1 < launched) {
+        pause_pending = true;
+      } else {
+        if (pause_pending) ++e.pause_drained;
+        stop = true, e.why = kEndPause;
+      }
+    }
+    if (!stop && !pause_pending && cs && e.sampled >= enter_after && cs->ready(enter)) {
       // copy drafts (DSGB10_COPY_SW): the step queued behind this one runs and its tokens count; the change comes after it
       // (if the source still matches then), with nothing queued
       if (sw_on && i + 1 < launched) sw_wait = true;
@@ -387,6 +401,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       wd.started = 0;
       e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kD));
       next_ran = true;
+      if (e.why == kEndPause) ++e.pause_discarded;
     }
     const int kv_end = H <= F || next_ran ? H + 1 : F + 1;  // positions [pos0, kv_end) hold the history's KV
     for (; next_snap <= kv_end; next_snap += c.snap_every)  // window snapshots (the ring holds s - 128 .. s - 1)
@@ -417,7 +432,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && !sw_wait && (c.max_steps <= 0 || launched < c.max_steps) && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
+    if (c.ahead && !sw_wait && !pause_pending && (c.max_steps <= 0 || launched < c.max_steps) && launched == i + 2 &&
+        o.next_pos0 + o.next_rows <= feed)
       verify(o.next_pos0 + o.next_rows + kD), ++launched;
     g_t_launch.push_back(now_s());
   }
@@ -498,8 +514,15 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       break;
     }
     // the other kind of step, from the last token sampled (it goes in again when a step fed it already)
+    if (cc.max_steps > 0) {
+      const int used_steps = e.vsteps + (cc.rows > 1 ? 0 : 1);
+      cc.max_steps -= std::max(1, used_steps);
+      if (cc.max_steps <= 0) {
+        tot.why = kEndPause;
+        break;
+      }
+    }
     cc.pos0 = c.pos0 + tot.sampled, cc.rows = 1, cc.tokens[0] = last, cc.max_new = c.max_new - tot.sampled;
-    if (cc.max_steps > 0) cc.max_steps = std::max(1, cc.max_steps - std::max(1, e.vsteps));
     cc.spec_tok = e.spec_tok, cc.spec_ms = e.spec_ms;
     copy = !copy, ++switches;
     if (copy && at0 < 0) at0 = tot.sampled, src0 = cs.src, mlen0 = cs.mlen;
@@ -567,17 +590,18 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     if (on) on(i, o, 0);
     e.sampled = i + 1;
     if (!c.ahead && i + 1 <= c.max_new && may_run(i + 1)) {  // diagnostics: launch only now
-      bool stop = o.ctl != 0 || i + 1 >= c.max_new;
+      bool stop = (o.ctl & (kCtlCancel | kCtlPause)) != 0 || i + 1 >= c.max_new;
       for (int k = 0; k < c.n_stop; ++k) stop |= t == c.stop[k];
       if (!stop) launch(c.pos0 + i + 1, &t), ++launched;
     }
     if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);  // step i + 1 feeds t
     g_t_late.push_back(now_s());
     bool stop = false;
-    if (o.ctl) stop = true, e.why = kEndCancel;
+    if (o.ctl & kCtlCancel) stop = true, e.why = kEndCancel;
     for (int k = 0; !stop && k < c.n_stop; ++k)
       if (t == c.stop[k]) stop = true, e.why = kEndStop;
     if (!stop && i + 1 >= c.max_new) stop = true, e.why = kEndLength;
+    if (!stop && (o.ctl & kCtlPause)) stop = true, e.why = kEndPause;
     if (!stop && i + 1 >= launched) stop = true, e.why = kEndContext;
     if (stop) {
       if (i + 1 < launched) {  // the queued step: its KV counts, its sample does not
@@ -1029,10 +1053,15 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     launch(true, false);
     if (c.ahead && (c.max_steps <= 0 || n_launch < c.max_steps) && fits()) launch(false, true);
   }
+  static const bool pause_drain = [] {
+    const char* v = getenv("DSGB10_PAUSE_DRAIN");
+    return !v || std::atoi(v) != 0;
+  }();
   uint64_t prev_id = 0;
   int prev_R = 0;
-  bool sw_exit = false;       // copy drafts: the entry leaves for the speculative loop after the step queued
-  bool solo_pending = false;  // kBatchSolo: 1 survivor left while a step is queued; publish it before pausing
+  bool sw_exit = false;        // copy drafts: the entry leaves for the speculative loop after the step queued
+  bool solo_pending = false;   // kBatchSolo: 1 survivor left while a step is queued; publish it before pausing
+  bool pause_pending = false;  // kCtlPause: drain already-queued step productively before pausing survivors
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
@@ -1082,6 +1111,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
             s.ncopy[k]);
       d.written = std::max(d.written, p0 + std::max(sr, er + dspark::draft_rows_batch()));  // blk7
       if (ending[k]) {  // its rows behind its end: their KV counts, their tokens do not
+        if (d.why == kEndPause) ++stats.pause_discarded;
+        else ++stats.kv_retire;
         snaps(k, H[k] + 1);
         finish(k, H[k] + 1);
         continue;
@@ -1120,13 +1151,22 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);
         if (src[k]) src[k]->feed(t);
-        if (solo ? o.ctl != 0 : (o.ctl & (1u << e[k].slot)) != 0) stop = true, d.why = kEndCancel;
+        if (solo ? (o.ctl & kCtlCancel) != 0 : (o.ctl & (1u << e[k].slot)) != 0) stop = true, d.why = kEndCancel;
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
-      if (!stop && ((o.ctl & kCtlPause) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, d.why = kEndPause;
+      const bool saw_pause = (o.ctl & kCtlPause) != 0;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
+      if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, d.why = kEndPause;
+      if (!stop && (pause_pending || saw_pause)) {
+        if (pause_drain && !q.empty() && q.front().on[k]) {
+          pause_pending = true;
+        } else {
+          if (pause_pending) ++stats.pause_drained;
+          stop = true, d.why = kEndPause;
+        }
+      }
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
       if (!stop) {
@@ -1153,7 +1193,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // in the speculative loop
     // copy drafts (DSGB10_COPY_SW): a visit that has not had kn.enter copied tokens accepted leaves at its first step without
     // a copy; and the change waits for the step queued (its tokens count), then ends with nothing queued
-    bool sw_now = solo > 0 && n == 1 && live[0] && !ending[0] && src[0] && !src[0]->ready(kn.match) &&
+    bool sw_now = solo > 0 && n == 1 && !pause_pending && live[0] && !ending[0] && src[0] && !src[0]->ready(kn.match) &&
                   src[0]->idle >= (kn.sw && src[0]->acc - src[0]->visit0 < kn.enter ? 1 : solo);
     sw_exit = false;
     if (sw_now && kn.sw && !q.empty() && q.front().on[0]) sw_exit = true, sw_now = false;
@@ -1169,7 +1209,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
     }
     solo_pending = false;
-    if ((c.flags & kBatchSolo) && n > 1) {  // one entry left decoding: it pauses, to go on alone
+    if ((c.flags & kBatchSolo) && n > 1 && !pause_pending) {  // one entry left decoding: it pauses, to go on alone
       int left = 0, k1 = -1;
       for (int k = 0; k < n; ++k)
         if (live[k] && !ending[k]) ++left, k1 = k;
@@ -1198,7 +1238,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       launch(false, false);
       late_rows(q.back());
     }
-    if (c.ahead && !sw_exit && !solo_pending && (c.max_steps <= 0 || n_launch < c.max_steps) && q.size() == 1 && fits())
+    if (c.ahead && !sw_exit && !solo_pending && !pause_pending && (c.max_steps <= 0 || n_launch < c.max_steps) &&
+        q.size() == 1 && fits())
       launch(false, true);
     g_t_launch.push_back(now_s());
   }

@@ -1715,25 +1715,26 @@ class Server {
     const double t_dec = now_s();
     issue(c);
     std::vector<int32_t> samples;
-    bool ctl = false, cancel = false, pause = false, woven = false;
+    uint32_t ctl = 0;
+    bool cancel = false, pause = false, woven = false;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
       if (cancel) return;
       if (Io::cancelled(f.rq)) {
-        if (!ctl) m_.set_ctl(1);  // every rank stops after the step that reads it
-        ctl = cancel = true;
+        if (!(ctl & kCtlCancel)) m_.set_ctl(ctl |= kCtlCancel);  // every rank stops after the step that reads it
+        cancel = true;
         return;
       }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
       const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
-      if (!ctl && grace_over && pending_admission() && admissible()) {  // a new request: this one pauses for its prefill
-        m_.set_ctl(1);
-        ctl = pause = true;
-      } else if (!ctl && c.max_steps <= 0 && due()) {  // fallback wall-clock interleave pause
-        m_.set_ctl(1);
-        ctl = pause = woven = true;
+      if (!(ctl & kCtlPause) && grace_over && pending_admission() && admissible()) {  // a new request: this one pauses for its prefill
+        m_.set_ctl(ctl |= kCtlPause);
+        pause = true;
+      } else if (!(ctl & kCtlPause) && c.max_steps <= 0 && due()) {  // fallback wall-clock interleave pause
+        m_.set_ctl(ctl |= kCtlPause);
+        pause = woven = true;
       }
     });
     if (ctl) m_.set_ctl(0);
@@ -1750,14 +1751,14 @@ class Server {
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    const bool planned_pause = e.why == kEndPause;
+    const bool planned_pause = e.why == kEndPause && !pause;
     if (planned_pause) pause = woven = true;
     const uint32_t why = e.why == kEndNumerical                              ? fe::kError
-                         : cancel || (e.why == kEndCancel && !pause)         ? fe::kCancelled
+                         : cancel || e.why == kEndCancel                     ? fe::kCancelled
                          : e.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                          : e.why == kEndContext                              ? fe::kContext
                          : (int)f.out.size() >= max_new                      ? fe::kLength
-                         : pause                                             ? kPaused
+                         : pause || e.why == kEndPause                       ? kPaused
                                                                              : kTurn;
     const uint32_t res_why = turn_end(f, turns, woven, e.sampled, why);
     if (res_why == kPaused && e.why == kEndPause && e.next_rows > 1) {
@@ -1956,6 +1957,11 @@ class Server {
           std::snprintf(b, sizeof b, " %d: %.2f (%d)", r, st.gpu_ms[r] / st.gpu_n[r], st.gpu_n[r]);
           dr += b;
         }
+      if (st.pause_drained || st.pause_discarded || st.kv_retire) {
+        std::snprintf(b, sizeof b, "; pause drained=%d discarded=%d kv_retire=%d",
+                      st.pause_drained, st.pause_discarded, st.kv_retire);
+        dr += b;
+      }
     }
     std::printf("serve: batch of %d: %zu steps in %.1f ms, %.2f ms a step (median); req, tokens, end: %s%s\n", n,
                 g_t_wait.size(), 1e3 * dt, d.empty() ? 0.0 : d[d.size() / 2], ends.c_str(), dr.c_str());
