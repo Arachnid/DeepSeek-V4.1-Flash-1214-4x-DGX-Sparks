@@ -1164,7 +1164,7 @@ impl Drop for PlanGuard {
         if self.active {
             let evicted = {
                 let mut t = self.app.sessions.lock().unwrap();
-                t.abandon(self.session_id);
+                t.unplan(self.session_id);
                 t.unpin_fork(self.base_session_id)
             };
             for s in evicted {
@@ -1182,7 +1182,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
-    let (plan, released, prediction, guard) = {
+    let (plan, prediction, guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let special_spans = p.special_spans.clone();
@@ -1208,20 +1208,21 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
                 let mut t = app2.sessions.lock().unwrap();
                 t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
             };
+            // The blocking task can outlive its caller, so release evictions here after unlocking.
+            for s in released {
+                app2.engine.release(s);
+            }
             let guard = PlanGuard {
                 app: app2,
                 session_id: plan.session_id,
                 base_session_id: plan.base_session_id,
                 active: true,
             };
-            (plan, released, pred, guard)
+            (plan, pred, guard)
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         drop(guard);
@@ -1331,7 +1332,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     }
     let spans: Vec<(u32, u32, u64)> =
         starts.iter().zip(&enc.rows).zip(&enc.hashes).map(|((&s, &r), &h)| (s, r, h)).collect();
-    let (plan, released, guard) = {
+    let (plan, guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let want = spans.clone();
@@ -1340,20 +1341,20 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
                 let mut t = app2.sessions.lock().unwrap();
                 t.plan_images(&text, &app2.tok, &want, &ids)
             };
+            for s in released {
+                app2.engine.release(s);
+            }
             let guard = PlanGuard {
                 app: app2,
                 session_id: plan.session_id,
                 base_session_id: plan.base_session_id,
                 active: true,
             };
-            (plan, released, guard)
+            (plan, guard)
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         drop(guard);
@@ -1653,6 +1654,10 @@ async fn send_all(tx: &mpsc::Sender<Event>, events: Vec<Event>) -> bool {
     true
 }
 
+fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
+    interval_ms.clamp(cap_ms.min(6.0), cap_ms)
+}
+
 /// A streamed answer, written by `wire`. Without a pass it waits at the gate first: the stream starts
 /// at once with a comment saying why, and a refusal (the hold limit, a shutdown) is its error event.
 /// Any stream gets the wire's keep-alive after KEEP_ALIVE without an event (waiting at the gate, or
@@ -1681,12 +1686,18 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass, received_at).await {
-            Ok(g) => g,
-            Err(e) => {
-                send_all(&tx, wire.error(&e)).await;
-                return;
-            }
+        // Dropping start stops waiting for the encoder. It cannot interrupt work already
+        // running there or a synchronous engine submit. After submit, Gen owns cancellation.
+        let mut gen = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            r = start(&app, &p, pass, received_at) => match r {
+                Ok(g) => g,
+                Err(e) => {
+                    send_all(&tx, wire.error(&e)).await;
+                    return;
+                }
+            },
         };
         dump(&app, &req, &p, &gen);
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
@@ -1725,7 +1736,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
             let target_ms = if queue_len > 8 {
                 2.0
             } else {
-                (s_ema / b_ema.max(1.0)).clamp(6.0, pace_cap_ms)
+                sse_pace_ms(s_ema / b_ema.max(1.0), pace_cap_ms)
             };
             // Bounded 1-event reserve: when only 1 event is queued and steps are slow (>28 ms),
             // allow a modest half-step cushion (still strictly capped by `hard = front_ts + 35 ms`)
@@ -1880,6 +1891,15 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn sse_pacing_respects_caps_below_the_usual_floor() {
+        for cap in [0.0, 1.0, 5.0, 6.0, 24.0, 40.0] {
+            assert_eq!(sse_pace_ms(2.0, cap), cap.min(6.0));
+            assert_eq!(sse_pace_ms(19.0, cap), cap.min(19.0));
+            assert_eq!(sse_pace_ms(50.0, cap), cap);
+        }
+    }
 
     #[test]
     fn context_share_holds_prompt_and_tokens_until_dropped() {

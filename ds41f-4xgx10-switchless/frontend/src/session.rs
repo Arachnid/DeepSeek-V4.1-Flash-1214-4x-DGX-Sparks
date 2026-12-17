@@ -376,7 +376,7 @@ impl SessionTable {
     }
 
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    /// `finish`, `abandon` or `unplan`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.plan_inner(text, tok, threads, None)
     }
@@ -611,6 +611,18 @@ impl SessionTable {
         self.sessions.remove(&session_id);
     }
 
+    /// Roll back a plan before submission. A reused session still holds its previous prefix
+    /// on the engine and becomes idle again. Remove empty sessions created by the plan.
+    pub fn unplan(&mut self, session_id: u64) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            if s.ids.is_empty() {
+                self.sessions.remove(&session_id);
+            } else {
+                s.busy = false;
+            }
+        }
+    }
+
     /// Drop least recently used idle sessions over the limits; returns their ids.
     /// Protects `keep` (the newly planned session), `base` (its fork parent), and any pinned fork parents.
     fn evict(&mut self, keep: u64, base: u64) -> Vec<u64> {
@@ -690,6 +702,35 @@ mod tests {
         assert!(t.sessions.contains_key(&1));
         let released3 = t.unpin_fork(1);
         assert!(released3.is_empty());
+    }
+
+    #[test]
+    fn a_plan_dropped_before_submit_keeps_the_session_it_continued() {
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.next_id = 100;
+        let held: Vec<u32> = (0..100).collect();
+        t.sessions.insert(
+            7,
+            Session { text: "x".repeat(100), ids: held.clone(), ends: (1..=100).collect(), spans: Vec::new(), prompt_len: 90, busy: false, last_used: 1, t_used: 0 },
+        );
+        let next: Vec<u32> = (0..120).collect();
+        // the conversation's next turn continues its session in place; its client leaves before SUBMIT
+        let (p, _) = t.plan_ids(next.clone());
+        assert_eq!((p.session_id, p.base_session_id, p.reused), (7, 0, 100));
+        t.unplan(p.session_id);
+        assert!(!t.sessions[&7].busy && t.sessions[&7].ids == held, "what the engine holds is still in the table");
+        let (again, _) = t.plan_ids(next.clone());
+        assert_eq!((again.session_id, again.reused), (7, 100), "the retry reuses it");
+        // while it is busy another request forks it: the fork goes, the base stays as it was
+        let (fork, _) = t.plan_ids(next);
+        assert_eq!(fork.base_session_id, 7);
+        t.unplan(fork.session_id);
+        assert!(t.unpin_fork(fork.base_session_id).is_empty());
+        assert!(!t.sessions.contains_key(&fork.session_id) && t.sessions[&7].busy && t.fork_pins.is_empty());
+        // a session the plan made holds nothing
+        let (new, _) = t.plan_ids(vec![5000, 5001]);
+        t.unplan(new.session_id);
+        assert_eq!(t.len(), 1);
     }
 
     #[test]
@@ -831,6 +872,50 @@ mod tests {
         }
         assert_eq!(k, rows.len(), "one placeholder per image");
         (ids, spans)
+    }
+
+    #[test]
+    fn unplan_preserves_a_pinned_image_prefix_at_capacity() {
+        // A byte tokenizer with one added token keeps this test independent of model files.
+        let vocab: HashMap<_, _> = crate::tokenizer::bytes_to_unicode().into_iter().enumerate()
+            .map(|(id, c)| (c.to_string(), id)).collect();
+        let placeholder = crate::encoding::IMAGE_PLACEHOLDER;
+        let tok = Tokenizer::from_json(&serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [{"id": crate::vision::IMAGE_TOKEN_ID, "content": placeholder, "special": true, "normalized": false}]
+        }).to_string()).unwrap();
+        let mut t = SessionTable::new(1, 1 << 20);
+        let text = format!("{}{placeholder}", "x".repeat(MIN_SHARED));
+        let (ids, spans) = with_images(&tok, &text, &[5], &[7]);
+        let (first, _) = t.plan_images(&text, &tok, &spans, &ids);
+        let base = first.session_id;
+        t.finish_images(base, &text, &ids, &spans, &[], &tok);
+
+        let (retry, _) = t.plan_images(&text, &tok, &spans, &ids);
+        assert_eq!((retry.session_id, retry.reused), (base, ids.len()));
+        let (fork, released) = t.plan_images(&text, &tok, &spans, &ids);
+        assert!(released.is_empty());
+        assert_eq!(fork.base_session_id, base);
+        assert_eq!(t.fork_pins[&base], 1);
+        assert!(t.sessions[&fork.session_id].ids.is_empty());
+
+        // The parent becomes idle while the empty child still pins it over capacity.
+        t.unplan(retry.session_id);
+        assert!(t.unpin_fork(retry.base_session_id).is_empty());
+        assert!(!t.sessions[&base].busy);
+        assert_eq!(t.sessions[&base].ids, ids);
+        assert_eq!(t.sessions[&base].spans, spans);
+        t.unplan(fork.session_id);
+        assert!(t.unpin_fork(fork.base_session_id).is_empty());
+        assert!(!t.sessions.contains_key(&fork.session_id));
+        assert!(t.fork_pins.is_empty());
+
+        // A different image now evicts the unpinned parent during planning.
+        let (_, other) = with_images(&tok, &text, &[5], &[8]);
+        let (new, released) = t.plan_images(&text, &tok, &other, &ids);
+        assert_eq!(released, vec![base]);
+        t.unplan(new.session_id);
+        assert_eq!(t.len(), 0);
     }
 
     #[test]
