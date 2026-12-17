@@ -23,8 +23,9 @@ enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2, kSpecHostVerify 
 // - kGateRatio: the prefix of n drafts with the most expected tokens per ms,
 //   (1 + survival[0] + .. + survival[n - 1]) / step_ms[n];
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
-//   being the tokens per ms of the steps so far.
-enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
+//   being the tokens per ms of the steps so far;
+// - kGateNet: Dinkelbach nonlinear prefix argmax_n (1 + sum_{j<n} surv[j] - thresh * step_ms[n]).
+enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2, kGateNet = 3 };
 constexpr int kMaxSess = 16;  // sessions in a step, at most (docs/batching.md, B2; wide64: no longer kMaxRows)
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
@@ -159,6 +160,7 @@ struct SpecState {
   int32_t count, pos0;  // the step's final rows: positions pos0 .. pos0 + count - 1
   int32_t bonus;        // the token after them (what the next draft pass starts from)
   int32_t next_rows, next_pos0;
+  int32_t actual_nd;    // actual draft rows produced by the step's draft pass (0 -> ops::kDrafts)
   int32_t next_tok[kMaxRows];
 };
 

@@ -156,8 +156,12 @@ __global__ void k_mh_dump(const uint16_t* mh, const ops::StepIn* in, uint16_t* b
 
 // blk7 (DSGB10_DRAFT_DYN=L): which draft pass this step runs: the long block after a step that accepted at least L
 // drafts (the text is being predicted well), else the model's own 5 rows.
-__global__ void k_spec_dyn(const ops::SpecState* ss, cudaGraphConditionalHandle h, int L) {
-  if (threadIdx.x == 0) cudaGraphSetConditional(h, ss->count - 1 >= L ? 1u : 0u);
+__global__ void k_spec_dyn(ops::SpecState* ss, cudaGraphConditionalHandle h, int L, int lo_nd, int hi_nd) {
+  if (threadIdx.x == 0) {
+    const bool use_hi = ss->count - 1 >= L;
+    ss->actual_nd = use_hi ? hi_nd : lo_nd;
+    cudaGraphSetConditional(h, use_hi ? 1u : 0u);
+  }
 }
 
 // After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts, its
@@ -167,7 +171,8 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
-  const int maxk = min(min(ops::kDrafts, in->max_drafts), in->pos_end - 1 - P);
+  const int nd_cap = ss->actual_nd > 0 ? ss->actual_nd : ops::kDrafts;
+  const int maxk = max(0, min(min(min(ops::kDrafts, in->max_drafts), nd_cap), in->pos_end - 1 - P));
   int k = 0;
   if (in->gate == ops::kGateRatio) {
     // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
@@ -179,6 +184,20 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
     }
   } else if (in->gate == ops::kGateMarginal) {
     while (k < maxk && surv[k] >= in->thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
+  } else if (in->gate == ops::kGateNet) {
+    const float lam = in->thresh;
+    float e = 1.f;
+    float best_net = e - lam * in->step_ms[0];
+    float prev_v = 1.f;
+    for (int n = 1; n <= maxk; ++n) {
+      float v = surv[n - 1];
+      if (!(v >= 0.f)) v = 0.f;
+      if (v > prev_v) v = prev_v;
+      prev_v = v;
+      e += v;
+      const float net = e - lam * in->step_ms[n];
+      if (net > best_net) best_net = net, k = n;
+    }
   } else {
     while (k < maxk && surv[k] >= in->thresh) ++k;
   }
@@ -1331,7 +1350,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   if (dynL > 0 && dspark::draft_rows() > draft_lo) {  // blk7: a switch over two draft passes (draft_lo / the long block)
     cudaGraphConditionalHandle hd;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hd, g, 0, 0));
-    k_spec_dyn<<<1, 32, 0, st>>>(sp.ss, hd, dynL);
+    k_spec_dyn<<<1, 32, 0, st>>>(sp.ss, hd, dynL, draft_lo, dspark::draft_rows());
     CUDA_CHECK(cudaGetLastError());
     const cudaGraphNode_t* ddeps = nullptr;
     size_t dn = 0;

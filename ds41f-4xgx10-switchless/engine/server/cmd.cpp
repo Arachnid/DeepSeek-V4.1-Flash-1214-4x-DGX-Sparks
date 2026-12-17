@@ -208,11 +208,20 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     return e;
   }
   SpecRate rate{c.spec_tok, c.spec_ms};
+  static const int solo_net = std::getenv("DSGB10_SOLO_NET") ? std::atoi(std::getenv("DSGB10_SOLO_NET")) : 1;
+  static const float solo_lam_scale =
+      std::getenv("DSGB10_SOLO_LAMBDA_SCALE") ? (float)std::atof(std::getenv("DSGB10_SOLO_LAMBDA_SCALE")) : 0.95f;
+  Cmd c_eff = c;
+  if (solo_net > 0 && c_eff.spec_gate == model::ops::kGateThresh && c_eff.spec_thresh < 0) {
+    c_eff.spec_gate = solo_net == 1 ? model::ops::kGateNet
+                      : solo_net == 2 ? model::ops::kGateRatio
+                                      : model::ops::kGateMarginal;
+  }
   model::SpecCfg cfg;
-  cfg.max_drafts = c.spec_drafts;
+  cfg.max_drafts = c_eff.spec_drafts;
   cfg.pos_end = pos_end;
-  cfg.gate = c.spec_gate;
-  std::copy(c.spec_row_ms, c.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
+  cfg.gate = c_eff.spec_gate;
+  std::copy(c_eff.spec_row_ms, c_eff.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
   // c1fast: DSGB10_RELAX_THRESH=T: a greedy one-session decode verifies drafts while survival >= T (fixed), the gate
   // that pairs with DSGB10_RELAX's relaxed accept (sample.cu); sampled requests and batch steps keep the default gate
   static const float relax_thresh = [] {
@@ -223,7 +232,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // stack4: DSGB10_CF_ALPHA=A scales the one-session gate's threshold (the confidence MLP's calibration differs from the
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
-  auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c) * cf_alpha; };
+  auto gate_of = [&] {
+    if (rgate) return relax_thresh;
+    const float sc = c_eff.spec_gate == model::ops::kGateNet ? solo_lam_scale : cf_alpha;
+    return rate.thresh(c_eff) * sc;
+  };
   auto verify = [&](int bound) {
     WatchdogGuard wg(wd);
     cfg.thresh = gate_of();
@@ -340,7 +353,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
     prev_rows = o.step_rows;
-    rate.add(c, o.rows, o.step_rows);
+    rate.add(c_eff, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
     // the tokens it emits, until a stop
     bool stop = false;

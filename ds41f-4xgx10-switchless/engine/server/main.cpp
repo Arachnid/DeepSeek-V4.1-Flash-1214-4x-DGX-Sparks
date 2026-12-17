@@ -439,13 +439,21 @@ Args parse(int argc, char** argv) {
       if (v == "thresh") a.spec_gate = model::ops::kGateThresh;
       else if (v == "ratio") a.spec_gate = model::ops::kGateRatio;
       else if (v == "marginal") a.spec_gate = model::ops::kGateMarginal;
-      else die("--spec-gate takes thresh, ratio or marginal");
+      else if (v == "net") a.spec_gate = model::ops::kGateNet;
+      else die("--spec-gate takes thresh, ratio, marginal or net");
     }
     else if (s == "--spec-row-ms") {
       const std::string v = val();
       float* r = a.spec_row_ms;
-      if (std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5]) != 6)
-        die("--spec-row-ms takes the ms of a step verifying 0..5 drafts, six of them");
+      const int nread = std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5],
+                                    &r[6], &r[7]);
+      if (nread != 6 && nread != 8)
+        die("--spec-row-ms takes 6 or 8 comma-separated ms values (0..5 or 0..7 drafts)");
+      if (nread == 6) {
+        const float step = r[5] - r[4];
+        r[6] = r[5] + step;
+        r[7] = r[6] + step;
+      }
     }
     else die("unknown argument %s", s.c_str());
   }
