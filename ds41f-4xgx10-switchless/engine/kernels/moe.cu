@@ -257,6 +257,8 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
 // Tasks 0..17 are the shared expert's (FP8, tile_fp8 layout), then 18 per routed expert. A
 // persistent grid walks the tasks in a fixed order. CC: the routed experts' dot products on CUDA
 // cores (fp32 FMAs) instead of tensor cores, for comparison. CS: the routed scales from their 1-bit
+__device__ __forceinline__ int moe_red_col(int m, int c) { return c ^ ((m & 3) << 3); }
+
 // code (a.w.c1, c3). Up to 8 rows.
 template <int NT, int WK, int KU, bool CC, bool CS = false, bool FusedRouter = true, bool PreUnion = false, int Pred = 0>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
@@ -560,24 +562,25 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
             float v = acc[i][r][m];
             v += __shfl_xor_sync(0xffffffffu, v, 1);
             v += __shfl_xor_sync(0xffffffffu, v, 2);
-            if (t == 0) red[wi_k][m][16 * (wi_n * NT + i) + 8 * r + g] = v;
+            if (t == 0) red[wi_k][m][moe_red_col(m, 16 * (wi_n * NT + i) + 8 * r + g)] = v;
           }
     } else if (live) {
 #pragma unroll
       for (int i = 0; i < NT; ++i)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-          red[wi_k][g][r] = c[i][h][0];
-          red[wi_k][g][r + 1] = c[i][h][1];
+          const int rc = moe_red_col(g, 16 * (wi_n * NT + i) + 8 * h + 2 * t);
+          red[wi_k][g][rc] = c[i][h][0];
+          red[wi_k][g][rc + 1] = c[i][h][1];
         }
     }
     __syncthreads();
     if (warp < M && (sh || (u_rows(u) >> warp & 1))) {
       const int m = warp;
+      const int c0 = moe_red_col(m, lane), c1 = moe_red_col(m, 32 + lane);
       float gs = 0.f, us = 0.f;
 #pragma unroll
-      for (int k = 0; k < WK; ++k) gs += red[k][m][lane], us += red[k][m][32 + lane];
+      for (int k = 0; k < WK; ++k) gs += red[k][m][c0], us += red[k][m][c1];
       float gt = __bfloat162float(__float2bfloat16_rn(gs)), up = __bfloat162float(__float2bfloat16_rn(us));
       up = fminf(fmaxf(up, -10.f), 10.f);
       gt = fminf(gt, 10.f);
@@ -841,16 +844,17 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     for (int i = 0; i < NT; ++i)
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
-        const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-        if (live) red[wi_k][g][r] = c[i][h][0], red[wi_k][g][r + 1] = c[i][h][1];
-        if (live2) red[wi_k][g + 8][r] = c[i][h][2], red[wi_k][g + 8][r + 1] = c[i][h][3];
+        const int rc = moe_red_col(g, 16 * (wi_n * NT + i) + 8 * h + 2 * t);
+        if (live) red[wi_k][g][rc] = c[i][h][0], red[wi_k][g][rc + 1] = c[i][h][1];
+        if (live2) red[wi_k][g + 8][rc] = c[i][h][2], red[wi_k][g + 8][rc + 1] = c[i][h][3];
       }
     __syncthreads();
     for (int m = warp; m < M; m += WN * WK) {
       if (!sh && !(u_rows(u) >> m & 1)) continue;
+      const int c0 = moe_red_col(m, lane), c1 = moe_red_col(m, 32 + lane);
       float gs = 0.f, us = 0.f;
 #pragma unroll
-      for (int k = 0; k < WK; ++k) gs += red[k][m][lane], us += red[k][m][32 + lane];
+      for (int k = 0; k < WK; ++k) gs += red[k][m][c0], us += red[k][m][c1];
       float gt = __bfloat162float(__float2bfloat16_rn(gs)), up = __bfloat162float(__float2bfloat16_rn(us));
       up = fminf(fmaxf(up, -10.f), 10.f);
       gt = fminf(gt, 10.f);
@@ -1996,17 +2000,18 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
         for (int i = 0; i < NT; ++i)
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
-            const int r = 16 * (wi_n * NT + i) + 8 * h + 2 * t;
-            if (ra[q] >= 0) red[wi_k][g][r] = c[q][i][h][0], red[wi_k][g][r + 1] = c[q][i][h][1];
-            if (rb[q] >= 0) red[wi_k][g + 8][r] = c[q][i][h][2], red[wi_k][g + 8][r + 1] = c[q][i][h][3];
+            const int rc = moe_red_col(g, 16 * (wi_n * NT + i) + 8 * h + 2 * t);
+            if (ra[q] >= 0) red[wi_k][g][rc] = c[q][i][h][0], red[wi_k][g][rc + 1] = c[q][i][h][1];
+            if (rb[q] >= 0) red[wi_k][g + 8][rc] = c[q][i][h][2], red[wi_k][g + 8][rc + 1] = c[q][i][h][3];
           }
         __syncthreads();
         for (int m = warp; m < RB; m += WN * WK) {
           const int sl = s0 + RB * q + m;
           if (sl >= cnt) continue;
+          const int c0 = moe_red_col(m, lane), c1 = moe_red_col(m, 32 + lane);
           float gs = 0.f, us = 0.f;
 #pragma unroll
-          for (int k = 0; k < WK; ++k) gs += red[k][m][lane], us += red[k][m][32 + lane];
+          for (int k = 0; k < WK; ++k) gs += red[k][m][c0], us += red[k][m][c1];
           float gt = __bfloat162float(__float2bfloat16_rn(gs)), up = __bfloat162float(__float2bfloat16_rn(us));
           up = fminf(fmaxf(up, -10.f), 10.f);
           gt = fminf(gt, 10.f);
