@@ -808,8 +808,41 @@ class RingComm final : public dspark::Comm {
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, 4 * blocks), 256, 0, s>>>(a, recv_);
   }
+  static int draft_ar_bulk_min(bool f32) {
+    static int m[3] = {0, 32, 0};  // [0]=init, [1]=ffn(f32) default 32, [2]=attn(bf16) default 0 (fused hc faster)
+    if (!m[0]) {
+      if (const char* e = std::getenv("DSGB10_DRAFT_AR_BULK")) {
+        int a = 0, b = 0;
+        const int got = std::sscanf(e, "%d,%d", &a, &b);
+        if (got == 1) b = a;
+        if (got >= 1) {
+          m[1] = a > 0 ? a : 0;
+          m[2] = b > 0 ? b : 0;
+        }
+      }
+      m[0] = 1;
+    }
+    return m[f32 ? 1 : 2];
+  }
+  bool use_draft_ar_bulk(int rows, bool f32) const {
+    const int thr = draft_ar_bulk_min(f32);
+    if (thr <= 0) return false;
+    if (rows < thr || rows <= 16 || rows > model::kMaxRows) return false;
+    const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4u : 2u);
+    if (bytes > ch_.cap) return false;
+    if (bytes % (f32 ? 128u : 64u) != 0) return false;
+    return true;
+  }
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
+    if (n % dspark::kDim == 0) {
+      const int rows = (int)(n / dspark::kDim);
+      if (use_draft_ar_bulk(rows, f32)) {
+        if (!f32) comm::allreduce_bulk_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+        else comm::allreduce_bulk_f32_bf16(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
+        return;
+      }
+    }
     if (!f32) {
       comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
@@ -819,6 +852,7 @@ class RingComm final : public dspark::Comm {
   }
   bool all_reduce_hc(const void* src, bool f32, int rows, const uint16_t* res, const float* post,
                      const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) override {
+    if (use_draft_ar_bulk(rows, f32)) return false;
     if (rows < 1 || rows > model::kMaxRows) return false;
     const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4 : 2);
     if (bytes > ch_.cap) return false;
