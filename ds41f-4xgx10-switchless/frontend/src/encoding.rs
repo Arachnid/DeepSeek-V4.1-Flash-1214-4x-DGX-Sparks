@@ -1527,6 +1527,51 @@ impl StreamParser {
         best
     }
 
+    fn auth_holdback_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DSGB10_SSE_AUTH_HOLDBACK")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true)
+        })
+    }
+
+    /// Provenance-aware holdback: rejects proper-prefix suffixes that cannot begin an authenticated marker.
+    fn holdback_checked(&self, markers: &[&str]) -> usize {
+        if !self.provenance || !Self::auth_holdback_on() {
+            return Self::holdback(&self.buf, markers);
+        }
+        let s = &self.buf;
+        let mut best = 0;
+        for m in markers {
+            let max = m.len().saturating_sub(1).min(s.len());
+            for k in (1..=max).rev() {
+                let start = s.len() - k;
+                if !s.is_char_boundary(start) || !m.starts_with(&s[start..]) {
+                    continue;
+                }
+                let ok = if *m == EOS {
+                    self.auth_eos.binary_search(&start).is_ok()
+                } else if *m == THINK_END {
+                    self.auth_think_end.binary_search(&start).is_ok()
+                } else if let Some(dsml_rel) = m.find(DSML) {
+                    if k <= dsml_rel {
+                        true // DSML offset has not arrived yet (e.g. "\n\n<")
+                    } else {
+                        self.auth_dsml.binary_search(&(start + dsml_rel)).is_ok()
+                    }
+                } else {
+                    true
+                };
+                if ok {
+                    best = best.max(k);
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// Find `marker` in `self.buf[from..]`, enforcing special-token provenance when enabled.
     fn find_marker(&self, from: usize, marker: &str) -> Option<usize> {
         if !self.provenance {
@@ -1677,7 +1722,7 @@ impl StreamParser {
                         self.phase = if self.tools { Phase::Content } else { Phase::Raw };
                         continue;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[THINK_END, EOS]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[THINK_END, EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Reasoning(self.buf[..n].to_string()));
@@ -1709,7 +1754,7 @@ impl StreamParser {
                         continue;
                     }
                     let markers: &[&str] = if self.phase == Phase::Content { &[EOS, TC_START] } else { &[EOS] };
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, markers) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(markers) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Content(self.buf[..n].to_string()));
@@ -1943,7 +1988,7 @@ impl StreamParser {
                         self.phase = Phase::Done;
                         return;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[EOS]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 && !self.buf[..n].trim().is_empty() {
                         // text after the block, which the reference rejects: pass it on

@@ -570,13 +570,23 @@ class Server {
       sweep();
       Event e;
       const bool should_yield = std::exchange(yield_decode_, false);
+      bool suppress_run = false;
       if (owner_.active || pending_replay_serial_ != 0) {
         weave();
-      } else if (should_yield && !rot_.empty()) {
+        continue;
+      }
+      if (should_yield && !rot_.empty()) {
         grace_until_ = o_.weave_ms > 0 ? now_s() + 1e-3 * std::min(o_.weave_ms, 100) : 0;
         run();
         grace_until_ = 0;
-      } else if (!ready_.empty()) {
+        continue;
+      }
+      if (pf_due_first_on() && pf_deadline_on() && deadline_.pending && ws_.decode_due && !rot_.empty()) {
+        if (run()) continue;
+        ws_.ran();  // clear due so we fall through and service events/releases or blocked reads
+        suppress_run = true;
+      }
+      if (!ready_.empty()) {
         Request rq = std::move(ready_.front());
         ready_.pop_front();
         admit(std::move(rq));
@@ -593,7 +603,7 @@ class Server {
         }
       } else if (!reads_.empty()) {
         weave();
-      } else if (!rot_.empty() && !run()) {
+      } else if (!suppress_run && !rot_.empty() && !run()) {
         // nothing was admissible: wait a moment instead of spinning on the same state. Only an event
         // can change it, and io_.pop above (non-blocking while the rotation holds requests) brings it.
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1092,6 +1102,10 @@ class Server {
 
   static bool pf_deadline_on() {
     static const bool on = !std::getenv("DSGB10_PF_DEADLINE") || std::atoi(std::getenv("DSGB10_PF_DEADLINE")) != 0;
+    return on;
+  }
+  static bool pf_due_first_on() {
+    static const bool on = !std::getenv("DSGB10_PF_DUE_FIRST") || std::atoi(std::getenv("DSGB10_PF_DUE_FIRST")) != 0;
     return on;
   }
 
