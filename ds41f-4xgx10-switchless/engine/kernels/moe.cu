@@ -258,7 +258,7 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
 // persistent grid walks the tasks in a fixed order. CC: the routed experts' dot products on CUDA
 // cores (fp32 FMAs) instead of tensor cores, for comparison. CS: the routed scales from their 1-bit
 // code (a.w.c1, c3). Up to 8 rows.
-template <int NT, int WK, int KU, bool CC, bool CS = false, bool FusedRouter = true, bool PreUnion = false>
+template <int NT, int WK, int KU, bool CC, bool CS = false, bool FusedRouter = true, bool PreUnion = false, int Pred = 0>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   static_assert(!CS || (!CC && kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   constexpr int kMaxRows = kLowRows, kSlotSh = kLowRows * kTopK;  // up to 8 rows (k_moe_up_r16 below)
@@ -367,6 +367,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
       }
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool live_u = (Pred > 0 && !sh) ? (live && (((u_rows(u) >> g) & 1u) != 0)) : live;
     if (sh) {
       if (!pre) {
         setup8(jb);
@@ -407,7 +408,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
           if (p + q < p1) {
             uint2 av[2];
             uint32_t sfa[2];
-            act_frag(av, sfa, arow4, srowa, p + q, live, odd);
+            act_frag(av, sfa, arow4, srowa, p + q, Pred > 0 ? live_u : live, odd);
 #pragma unroll
             for (int i = 0; i < NT; ++i) {
               const uint4 w = b[q][i];
@@ -502,7 +503,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
             if (p + q < p1) {
               uint2 av[2];
               uint32_t sfa[2];
-              act_frag(av, sfa, arow4, srowa, p + q, live, odd);
+              act_frag(av, sfa, arow4, srowa, p + q, Pred > 0 ? live_u : live, odd);
 #pragma unroll
               for (int i = 0; i < NT; ++i) {
                 const uint4 w = b[q][i];
@@ -601,7 +602,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 // the epilogue one warp per row, or two rows per warp when there are fewer warps. Tensor cores only.
 // srowm: the scale row this lane gives the MMAs (row g + 8's for odd lanes), slive whether it is live.
 // CS: the routed scales from their 1-bit code, as in k_moe_up.
-template <int NT, int WK, int KU, bool CS = false, bool FusedRouter = true, bool PreUnion = false>
+template <int NT, int WK, int KU, bool CS = false, bool FusedRouter = true, bool PreUnion = false, int Pred = 0>
 __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) {
   static_assert(!CS || (kP1 % WK == 0 && kP1 / WK <= 32 && 2 * KU < 32), "no scale-code build");
   constexpr int RB = kMaxRows, WN = 4 / NT, KH = KU / 2 > 0 ? KU / 2 : 1;
@@ -704,6 +705,10 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       for (int h = 0; h < 2; ++h) c[i][h][0] = c[i][h][1] = c[i][h][2] = c[i][h][3] = 0.f;
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const uint32_t rm_u = (Pred > 0 && !sh) ? u_rows(u) : 0xffffu;
+    const bool live_u = (Pred > 0 && !sh) ? (live && (((rm_u >> g) & 1u) != 0)) : live;
+    const bool live2_u = (Pred > 0 && !sh) ? (live2 && (((rm_u >> (g + 8)) & 1u) != 0)) : live2;
+    const bool slive_u = (Pred > 0 && !sh) ? (odd ? live2_u : live_u) : slive;
     if (sh) {
       if (!pre) {
         setup8(jb);
@@ -744,7 +749,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
           if (p + q < p1) {
             uint2 av[2], av2[2];
             uint32_t sfa[2];
-            act_frag2(av, av2, sfa, arow4, arow4_2, srowm, p + q, live, live2, slive);
+            act_frag2(av, av2, sfa, arow4, arow4_2, srowm, p + q, Pred > 0 ? live_u : live, Pred > 0 ? live2_u : live2, Pred > 0 ? slive_u : slive);
 #pragma unroll
             for (int i = 0; i < NT; ++i) {
               const uint4 w = b[q][i];
@@ -786,7 +791,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
             if (p + q < p1) {
               uint2 av[2], av2[2];
               uint32_t sfa[2];
-              act_frag2(av, av2, sfa, arow4, arow4_2, srowm, p + q, live, live2, slive);
+              act_frag2(av, av2, sfa, arow4, arow4_2, srowm, p + q, Pred > 0 ? live_u : live, Pred > 0 ? live2_u : live2, Pred > 0 ? slive_u : slive);
 #pragma unroll
               for (int i = 0; i < NT; ++i) {
                 const uint4 w = b[q][i];
@@ -2337,6 +2342,20 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true, false, true>;
     else return k_moe_up_r16<NT, WK, KU, true, false, true>;
   }();
+  constexpr auto kernel_nr_p1 = [] {
+    if constexpr (!kCs) return kernel;
+    else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, false, false, false, 1>;
+    else return k_moe_up_r16<NT, WK, KU, false, false, false, 1>;
+  }();
+  constexpr auto kernel_cs_nr_p1 = [] {
+    if constexpr (!kCs) return kernel;
+    else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true, false, false, 1>;
+    else return k_moe_up_r16<NT, WK, KU, true, false, false, 1>;
+  }();
+  static const int up_pred = [] {
+    const char* v = std::getenv("DSGB10_MOE_UP_PRED");
+    return v ? std::atoi(v) : 1;
+  }();
   const bool cs = kCs && p.w.c1.code && p.w.c3.code;
   const bool nr = kCs && p.logits == nullptr;
   const bool pu = nr && p.u != nullptr;
@@ -2344,11 +2363,16 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
   static const int resident_cs = resident_ctas(kernel_cs, threads, 0);
   static const int resident_nr = resident_ctas(kernel_nr, threads, 0);
   static const int resident_cs_nr = resident_ctas(kernel_cs_nr, threads, 0);
+  static const int resident_nr_p1 = resident_ctas(kernel_nr_p1, threads, 0);
+  static const int resident_cs_nr_p1 = resident_ctas(kernel_cs_nr_p1, threads, 0);
   static const int resident_pu = resident_ctas(kernel_pu, threads, 0);
   static const int resident_cs_pu = resident_ctas(kernel_cs_pu, threads, 0);
-  auto fn = pu ? (cs ? kernel_cs_pu : kernel_pu) : nr ? (cs ? kernel_cs_nr : kernel_nr) : (cs ? kernel_cs : kernel);
-  const int res =
-      pu ? (cs ? resident_cs_pu : resident_pu) : nr ? (cs ? resident_cs_nr : resident_nr) : (cs ? resident_cs : resident);
+  auto fn = pu ? (cs ? kernel_cs_pu : kernel_pu)
+               : nr ? (up_pred > 0 ? (cs ? kernel_cs_nr_p1 : kernel_nr_p1) : (cs ? kernel_cs_nr : kernel_nr))
+                    : (cs ? kernel_cs : kernel);
+  const int res = pu ? (cs ? resident_cs_pu : resident_pu)
+                     : nr ? (up_pred > 0 ? (cs ? resident_cs_nr_p1 : resident_nr_p1) : (cs ? resident_cs_nr : resident_nr))
+                          : (cs ? resident_cs : resident);
   const int max_tasks = kJB * (1 + kTopK * p.M);
   int grid = cfg.up_grid > 0 ? cfg.up_grid : res;
   grid = grid < max_tasks ? grid : max_tasks;
