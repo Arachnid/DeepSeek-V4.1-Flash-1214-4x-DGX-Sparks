@@ -2,6 +2,23 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.5 (2026-12-17)
+
+- **0-ULP cold prefill acceleration to `15.0K` raw tok/s (`+54.0%`, `797f024`..`11b4147`, `4461ecf`):**
+  - Clean-room prefill pipeline inspired in part by Zbigniew Majewski's [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast) (zero code copied; zero `.dsw` weight repacking; zero decode `moe.cu` changes; see [`CREDITS.md`](CREDITS.md)).
+  - Added token-owner 64-head encoder attention (`DSGB10_PF_TOA=1`), 64-head shared-KV sparse attention (`sparse_attn_p64`) with **fused FP8+UE8M0 output quantization** and **asymmetric single-producer softmax** (1 pair barrier vs 4, 50% fewer `expf`/softmax ops), pre-quantized MXFP8×MXFP8 `gemm_woa_fp8_pq_p`, fused rank-order `sum4` in the 4th `wo_b` GEMM (`gemm_fp8_sum4_p`), and packed `cvt.rn.satfinite.e4m3x2.f32` quantization across `quant8` and `prefill_mhc.cu`.
+  - Added **1-launch continuous Direct-MR `k_moe_down_p24a`** (`DSGB10_PF_W2_DMR=1`, eliminating 960 MiB `b.dout` and 20 inter-band barriers), **Native-L3 Rank-3 TMA** with `L2_128B` promotion for `W1/W3` and `W2` (`DSGB10_PF_TMA=1`), permuted `hq` + `ldmatrix.x4` on `A` in Direct-MR W2 (`DSGB10_PF_LDSM_A=1`), warp-specialized `96×192` `k_moe_up_96x192` with parallel `k_moe_prep_96` sort, L2 `evict_first` on single-use `a.shout`, and `AB_FFN` + `wo_b(3)`-AB overlap (`DSGB10_PF_AB_FFN=1`, `DSGB10_PF_AB_WOB3=1`).
+  - Overlapped QKV and index top-k `allgather` with local `wq_b` (`DSGB10_PF_WQB_OV=1`, `DSGB10_PF_WPF_FUSE=1`), overlapped Engram `allgather` behind `L00`/`L13` `fbnd`, added batch-local `batch_scan` and L2-fit `kIdxBatch=64` for `>32K` scans, and tuned exact 48-SM wave chunk size **`--prefill-rows 12288 --ring-cap 16777216`** (`scripts/common.sh`) with `2 MiB` `DSGB10_AG_PIECE`.
+  - **Measured unprofiled cold prefill (`4× DGX Spark`):** **16K** `13,821` engine (`1.18 s`, `+43.4%`), **32K** `14,508` engine (`15,115` cal, `+50.1%`), **64K** `14,965` engine (`15,284` cal, `+50.9%`), **128K** **`15,025` engine / `14,998` HTTP** (`8.56 s`, `+54.0%` vs `9,756` baseline), **195K needle** `13,855` tok/s (`14.2–14.4 s`, CORRECT).
+- **Concurrent streaming smoothness & lossless decode speed (`d8c75eb`..`db1e92a`, 5 unattended rounds):**
+  - Added unified interruptible prefill slicing across exact `9..127`, CED encoder, and separated CED replay (`kPfReplayOnly`, `DSGB10_PF_SLICE=7`, `weave_rows=512`), persistent `DecodeDeadline` across terminal slices (`DSGB10_PF_DEADLINE=1`), due-decode-first scheduling ahead of new admissions (`DSGB10_PF_DUE_FIRST=1`), and productive `kCtlPause` queued-step drain (`DSGB10_PAUSE_DRAIN=1`) with `kSpecHostVerify` continuation preservation.
+  - Added unified nonlinear `S=2..16` & Wide64 batch allocator (`DSGB10_BATCH_ALLOC_V7=1`), nonlinear solo Dinkelbach gate (`DSGB10_SOLO_NET=1`), urgent SSE FIFO prefix flush (`DSGB10_SSE_URGENT_PREFIX=1`), multi-token `Tokens` burst framing (`DSGB10_TOKENS_BURST=1`), and provenance-aware SSE holdback (`DSGB10_SSE_AUTH_HOLDBACK=1`).
+  - Added lossless decode kernel/comm wins: early mHC residual mix (`DSGB10_HC_RES_EARLY=1`), hoisted 2nd BF16 router weight load (`DSGB10_ROUTER_PRE2=1`), predicated narrow MoE up activation loads (`DSGB10_MOE_UP_PRED=1`), compact single-fold Wide64 MoE down for `M=17..32` (`DSGB10_DOWN_RG32=1`), bank-conflict-free SMEM XOR reduction in `k_moe_up*`, `DSGB10_TARGET_MT2=3`, and `DSGB10_DRAFT_AR_BULK=32,0`.
+  - **Measured smoothness (`v1.4` → `v1.5`, `0` `>100 ms` gaps through `C=8` and mixed `C=4 + 20K`):** Mixed `C=4 + 20K + 3×3.5K` ITL `p95` `173.9 → 85.0 ms` (`-51.1%`), `p99` `191.2 → 88.7 ms` (`-53.6%`), `max_gap` `223.4 → 91.4–93.4 ms` (`-58%`, `10 → 0` `>200 ms` gaps); Steady `C=4` `max_gap` `126.3 → 65.1–71.0 ms` (`-44–48%`); `C=8` `max_gap` `174.3 → 88.8–94.6 ms` (`-46–49%`); `C=16` `>100 ms` gaps `466 → ~122–137` (`-71%`), `max_gap` `198.6 → 108.1 ms` (`-45.6%`); first tool delta `320 → 300 ms`.
+  - **Measured decode (`T=0.7, p95`):** `C=1` prose `79.3 → 80.8` agg (`82.5` strm, `+1.8%`), `C=2` `107.4 → 116.9` agg (`+8.8%`), `C=4` `39.2 → 40.2` strm (`+2.4%`), `C=8` `27.4 → 28.5` strm (`+4.1%`), `C=16` `17.1 → 17.9` strm (`225.2` agg, `+4.7%`).
+  - **Validation:** 45/45 bit-exact non-greedy hashes, `8/8` `concurrent == solo`, `validate.py`, `toolcheck.py`, `anthropiccheck.py`, `needle.py` (195K CORRECT), `logprobs.py`, `smoothness.py`, and `77/77` Rust `cargo test` all PASS.
+- **Chore (`73ca65c`):** Added `handoff_v*.md` to `.gitignore`.
+
 ## v1.4 (2026-12-16)
 
 - **Concurrent streaming smoothness & zero-freeze prefill scheduling (`35d0b77`, `d5c3add`, `99a8e88`):**
