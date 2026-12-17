@@ -1473,6 +1473,7 @@ class Server {
   // once, what may not be parted from it (weave.h). True when the read is over: its last chunk ran (its
   // sample: r.first), or its client cancelled.
   bool chunk(Read& r, bool has_decoders) {
+    if (owner_.active && owner_.serial == r.serial) return step_owner(r, false);
     Flight& f = r.f;
     const std::vector<int32_t>& prompt = r.prompt();
     const int n = r.n, s = r.slot, lvl = reuse_exact();
@@ -1536,7 +1537,7 @@ class Server {
       const bool use_rows_step = R <= o_.small_rows && !ced && !img && step_ok;
       const int smask = pf_slice_mask();
       const bool want_slice = has_decoders && !use_rows_step && f.rq.spans.empty() && !owner_.active &&
-                              ((ced && (smask & 2)) || (!ced && (smask & 1)));
+                              ((ced && (smask & 2)) || (!ced && (smask & 1) && R > o_.small_rows));
       if (want_slice) {
         owner_ = SliceOwner{};
         owner_.active = true;
