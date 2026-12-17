@@ -949,6 +949,23 @@ class Server {
     return best;
   }
 
+  void tokens_burst(const Request& rq, const int32_t* ids, int count) {
+    if (count <= 0) return;
+    const fe::TokensHeader t{rq.h.req_id, (uint32_t)count, 0u};
+    Frame f(fe::kTokens);
+    f.add(&t);
+    for (int j = 0; j < count; ++j) {
+      const uint32_t id = (uint32_t)ids[j];
+      f.add(&id);
+    }
+    io_.send(rq.conn, f.take());
+  }
+
+  static bool tokens_burst_on() {
+    static const bool on = !getenv("DSGB10_TOKENS_BURST") || atoi(getenv("DSGB10_TOKENS_BURST")) != 0;
+    return on;
+  }
+
   void tokens(const Request& rq, const model::SampleOut& o, int row) {
     const bool lp = rq.h.flags & fe::kFlagLogprobs;
     const int nt = lp ? std::min<int>({(int)rq.h.n_top_logprobs, model::ops::kTopLogprobs, o.n_top}) : 0;
@@ -1718,6 +1735,15 @@ class Server {
     std::vector<int32_t> samples;
     uint32_t ctl = 0;
     bool cancel = false, pause = false, woven = false;
+    const bool use_burst = tokens_burst_on() && !(f.rq.h.flags & fe::kFlagLogprobs);
+    std::vector<int32_t> burst;
+    if (use_burst) burst.reserve(model::ops::kSessTok);
+    auto flush_burst = [&] {
+      if (!burst.empty()) {
+        tokens_burst(f.rq, burst.data(), (int)burst.size());
+        burst.clear();
+      }
+    };
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
@@ -1727,7 +1753,8 @@ class Server {
         cancel = true;
         return;
       }
-      tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
+      if (use_burst) burst.push_back(o.row[row].token);
+      else tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
       const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
       if (!(ctl & kCtlPause) && grace_over && pending_admission() && admissible()) {  // a new request: this one pauses for its prefill
@@ -1737,7 +1764,8 @@ class Server {
         m_.set_ctl(ctl |= kCtlPause);
         pause = woven = true;
       }
-    });
+    }, use_burst ? OnStepFlush(flush_burst) : OnStepFlush());
+    flush_burst();
     if (ctl) m_.set_ctl(0);
     const double dec_dt = now_s() - t_dec;
     f.dec_s += dec_dt;
@@ -1852,8 +1880,17 @@ class Server {
     // DSGB10_END_EARLY: the requests of this run whose DONE went out already (ended or cancelled). Their sessions stay
     // in flight until the run returns, so a request that arrives pauses the run for them as it does for a free slot.
     const bool early = end_early();
+    const bool burst_on = tokens_burst_on();
+    std::vector<std::vector<int32_t>> bursts(n);
+    auto flush_k = [&](int k) {
+      if (!bursts[k].empty()) {
+        tokens_burst(fl[k].rq, bursts[k].data(), (int)bursts[k].size());
+        bursts[k].clear();
+      }
+    };
     int gone = 0;
-    auto end_now = [&](Flight& f, uint32_t reason) {
+    auto end_now = [&](int k, Flight& f, uint32_t reason) {
+      flush_k(k);  // always enqueue Tokens before Done
       done(f.rq, reason, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
       f.t_done = now_s(), f.why_done = reason;
       ++gone;
@@ -1866,17 +1903,18 @@ class Server {
       if (Io::cancelled(f.rq)) {  // its slot's bit: it ends after the step that reads it
         cancel[k] = 1;
         m_.set_ctl(ctl |= 1u << e[k].slot);
-        if (early && f.t_done <= 0) end_now(f, fe::kCancelled);  // its tokens stop here; the run's end says cancelled too
+        if (early && f.t_done <= 0) end_now(k, f, fe::kCancelled);  // its tokens stop here; the run's end says cancelled too
         return;
       }
       if (f.t_done > 0) return;  // never: an ended request has no further token
       const int32_t t = o.row[row].token;
-      tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
+      if (burst_on && drafts && !(f.rq.h.flags & fe::kFlagLogprobs)) bursts[k].push_back(t);
+      else tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(t);
       // a new request pauses the batch when it can have a slot; one waiting for a slot does when this one
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
-      if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
+      if (early && ends) end_now(k, f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
       const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
       if (!(ctl & kCtlPause) && grace_over && pending_admission() && (ends || gone > 0 || admissible())) {
         m_.set_ctl(ctl |= kCtlPause);
@@ -1889,7 +1927,8 @@ class Server {
     std::vector<DecodeEnd> dend;
     SpecBatchStats st;
     if (drafts) {
-      dend = spec_batch_loop(m_, c, e, wd_, cb, &st);
+      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush());
+      for (int k = 0; k < n; ++k) flush_k(k);
       for (int k = 0; k < n; ++k) end[k].sampled = dend[k].sampled, end[k].fed = dend[k].fed, end[k].why = dend[k].why;
     } else {
       end = batch_loop(m_, c, e, wd_, cb);

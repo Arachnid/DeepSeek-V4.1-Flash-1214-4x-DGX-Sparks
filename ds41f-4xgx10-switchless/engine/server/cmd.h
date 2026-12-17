@@ -189,7 +189,9 @@ struct DecodeEnd {
   }
 };
 using OnSample = std::function<void(int i, const model::SampleOut& o, int row)>;  // tok_{i+1} is o.row[row]
-DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on);
+using OnStepFlush = std::function<void()>;
+DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on,
+                      const OnStepFlush& on_flush = nullptr);
 // The threshold the loop gives a spec step: c.spec_thresh, or lambda * dC with lambda the tokens per ms
 // of the steps so far (their emitted tokens over their modelled times, spec_cost; the same on every rank).
 // With the other gates, lambda itself, the steps' times modelled by spec_row_ms (kGateRatio ignores it).
@@ -276,9 +278,10 @@ struct SpecBatchStats {
 // the speculative loop (any bit: kEndCancel), and after `solo` steps without a copy the entry ends with kEndSwitch;
 // ext: its copy state, kept by the caller.
 struct CopySrc;
+using OnBatchFlush = std::function<void(int k)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0);
+                                       int solo = 0, const OnBatchFlush& on_flush = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.

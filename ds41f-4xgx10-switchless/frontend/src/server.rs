@@ -1707,6 +1707,11 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         let mut next_send: tokio::time::Instant = tokio::time::Instant::now();
         let mut out = Vec::new();
         let mut finished: Option<Result<End, String>> = None;
+        let urgent_prefix_on = std::env::var("DSGB10_SSE_URGENT_PREFIX")
+            .ok()
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let mut urgent_remaining: usize = 0;
         let compute_deadline = |front_ts: tokio::time::Instant,
                                 queue_len: usize,
                                 prev_send: Option<tokio::time::Instant>,
@@ -1772,14 +1777,18 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
                 continue;
             }
-            // Due-sender priority: if the front event's deadline has already passed, send it before polling gen.
-            if !pending.is_empty() && tokio::time::Instant::now() >= next_send {
+            // Due-sender priority: if the front event's deadline has already passed (or urgent prefix active), send it before polling gen.
+            if !pending.is_empty() && (urgent_remaining > 0 || tokio::time::Instant::now() >= next_send) {
                 if let Some((ev, _)) = pending.pop_front() {
                     if tx.send(ev).await.is_err() {
                         return;
                     }
-                    last_send = Some(tokio::time::Instant::now());
-                    if let Some((_, front_ts)) = pending.front() {
+                    let sent_at = tokio::time::Instant::now();
+                    last_send = Some(sent_at);
+                    urgent_remaining = urgent_remaining.saturating_sub(1);
+                    if urgent_remaining > 0 {
+                        next_send = sent_at;
+                    } else if let Some((_, front_ts)) = pending.front() {
                         next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
                     }
                     continue;
@@ -1793,8 +1802,12 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                         if tx.send(ev).await.is_err() {
                             return;
                         }
-                        last_send = Some(tokio::time::Instant::now());
-                        if let Some((_, front_ts)) = pending.front() {
+                        let sent_at = tokio::time::Instant::now();
+                        last_send = Some(sent_at);
+                        urgent_remaining = urgent_remaining.saturating_sub(1);
+                        if urgent_remaining > 0 {
+                            next_send = sent_at;
+                        } else if let Some((_, front_ts)) = pending.front() {
                             next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);
                         }
                     }
@@ -1809,13 +1822,17 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                     let mut urgent = false;
                     let mut added = 0usize;
                     for d in out.drain(..) {
-                        if matches!(d, Delta::ToolCallStart(_, _)) {
-                            urgent = true;
-                        }
+                        let is_tool_start = matches!(d, Delta::ToolCallStart(_, _));
                         let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
                         for ev in wire.delta_with_logprobs(d, lp) {
                             pending.push_back((ev, now));
                             added += 1;
+                        }
+                        if is_tool_start {
+                            urgent = true;
+                            if urgent_prefix_on {
+                                urgent_remaining = pending.len();
+                            }
                         }
                     }
                     if added > 0 {
@@ -1841,8 +1858,8 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                                 cur_burst = added as f64;
                             }
                         }
-                        if last_send.is_none() || urgent {
-                            // FIFO urgent flush: flush any queued events up to and including urgent start.
+                        if last_send.is_none() || urgent || urgent_remaining > 0 {
+                            // FIFO urgent flush: flush all queued events up to and including urgent start.
                             next_send = now;
                         } else if let Some((_, front_ts)) = pending.front() {
                             next_send = compute_deadline(*front_ts, pending.len(), last_send, step_ema_ms, burst_ema);

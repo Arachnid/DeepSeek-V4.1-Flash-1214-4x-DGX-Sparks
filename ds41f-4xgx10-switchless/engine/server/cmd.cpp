@@ -192,7 +192,7 @@ namespace {
 // cs (copy drafts, decode_loop): the request's copy state, fed every token; once `enter` tokens in a row repeat a
 // source the loop ends with kEndSwitch, as a stop does (the request goes on in copy steps)
 DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on, CopySrc* cs = nullptr,
-                    int enter = 0, int enter_after = 0) {
+                    int enter = 0, int enter_after = 0, const OnStepFlush& on_flush = nullptr) {
   constexpr int kD = model::ops::kDrafts;
   DecodeEnd e;
   e.written = c.pos0;
@@ -367,6 +367,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
+    if (on_flush) on_flush();
     const bool saw_pause = (o.ctl & kCtlPause) != 0;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
     if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, e.why = kEndPause;
@@ -445,10 +446,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 // rows may be copy windows; back after CopyKnobs::exit steps without a copy. Each change ends one loop as a stop
 // does and starts the other from the last token, as a request's slices do. One DecodeEnd for the whole run.
 int g_bits_mode = 0;  // exact (DSGB10_BITS_LOG): 0 the speculative loop, 1 batch spec steps of one request (copy steps)
-DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on) {
+DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on,
+                    const OnStepFlush& on_flush = nullptr) {
   const CopyKnobs& kn = CopyKnobs::get();
   CopySrc cs;
-  if (c.max_new < 1 || c.pos0 >= c.limit || !copy_init(m, m.slot(), c.pos0, c.tokens[0], cs)) return spec_loop(m, c, wd, on);
+  if (c.max_new < 1 || c.pos0 >= c.limit || !copy_init(m, m.slot(), c.pos0, c.tokens[0], cs))
+    return spec_loop(m, c, wd, on, nullptr, 0, 0, on_flush);
   DecodeEnd tot;
   tot.written = c.pos0;
   tot.spec_tok = c.spec_tok, tot.spec_ms = c.spec_ms;
@@ -464,7 +467,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       e = spec_loop(m, cc, wd, [&](int i, const model::SampleOut& o, int row) {
         last = o.row[row].token;
         if (on) on(base + i, o, row);
-      }, &cs, kn.sw ? kn.enter << std::min(unprod, 3) : kn.enter, kn.mintok - base);
+      }, &cs, kn.sw ? kn.enter << std::min(unprod, 3) : kn.enter, kn.mintok - base, on_flush);
     } else {
       g_bits_mode = 1;
       cs.visit0 = cs.acc;
@@ -483,7 +486,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
         last = o.row[row].token;
         if (on) on(base + i, o, row);
         ++i;
-      }, &st, &cs, kn.exit)[0];
+      }, &st, &cs, kn.exit, on_flush ? OnBatchFlush([&](int) { on_flush(); }) : OnBatchFlush())[0];
       for (int r = 0; r <= model::kMaxRows; ++r) e.gpu_ms[r] = st.gpu_ms[r], e.gpu_n[r] = st.gpu_n[r];
     }
     g_bits_mode = 0;
@@ -539,7 +542,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 
 }  // namespace
 
-DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on0) {
+DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on0, const OnStepFlush& on_flush) {
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   // exact (DSGB10_BITS_LOG=FILE, measurement only, rank 0): every emitted token with the bits of its logit and of its
   // log-probability, and the step that computed it (mode, the step's rows, the row)
@@ -562,8 +565,8 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
   struct BlogFlush {
     ~BlogFlush() { if (blog) std::fflush(blog); }
   } blog_flush;
-  if (c.spec && CopyKnobs::get().on && m.spec_copy()) return copy_loop(m, c, wd, on);
-  if (c.spec) return spec_loop(m, c, wd, on);
+  if (c.spec && CopyKnobs::get().on && m.spec_copy()) return copy_loop(m, c, wd, on, on_flush);
+  if (c.spec) return spec_loop(m, c, wd, on, nullptr, 0, 0, on_flush);
   auto may_run = [&](int i) { return i <= c.max_new && c.pos0 + i < c.limit; };
   // a step at position pos; the window snapshot at pos first (the ring then holds pos - 128 .. pos - 1)
   auto launch = [&](int pos, const int32_t* tok) {
@@ -796,7 +799,8 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
-                                       const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo) {
+                                       const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo,
+                                       const OnBatchFlush& on_flush) {
   constexpr int kD = model::ops::kDrafts;
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
@@ -1162,6 +1166,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
+      if (on_flush) on_flush(k);
       const bool saw_pause = (o.ctl & kCtlPause) != 0;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
       if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, d.why = kEndPause;
