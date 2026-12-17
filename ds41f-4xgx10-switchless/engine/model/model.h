@@ -101,6 +101,11 @@ struct SpecBatch {
   int32_t global_r16 = 0;
   uint32_t lambda_q = 0;
   uint32_t cost_us[6][17] = {};
+  // Host-provided speculative continuation (kSpecHostVerify): when verify=true, entry k with rows[k] > 1
+  // supplies rtok[k][0..rows[k]-1] (bonus token + retained draft prefix) on the initial step.
+  bool verify = false;
+  int rows[ops::kMaxSess] = {};
+  int32_t rtok[ops::kMaxSess][ops::kSessTok] = {};
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
@@ -226,7 +231,7 @@ class Model {
   // startup: ~0.2 GiB of device memory each)
   void spec_graphs();
   bool spec() const;
-  uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c);
+  uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify = false);
   uint64_t launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound);
   // B3 (docs/batching.md): drafts across sessions, a spec step of several sessions' rows (SpecBatch;
   // Options::slots > 1). launch_spec_batch: a given step, one row per entry on; launch_verify_batch: the

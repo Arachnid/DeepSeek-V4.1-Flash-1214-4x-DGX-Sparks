@@ -1822,7 +1822,7 @@ void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c) {
   std::copy(c.step_ms, c.step_ms + ops::kDrafts + 1, in.step_ms);
 }
 
-uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c) {
+uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify) {
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   if (!spec) die("model: launch_spec without bind_spec");
   const int pos_last = pos0 + R - 1;
@@ -1833,7 +1833,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
-  spec_fill(in, ops::kSpecGiven, c);
+  spec_fill(in, verify ? ops::kSpecHostVerify : ops::kSpecGiven, c);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
@@ -1935,8 +1935,15 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
     if (b.cap[k] < 0 || b.cap[k] > ops::kDrafts || 1 + b.cap[k] > kMaxSessRows)
       die("model: batch spec entry %d with %d drafts", k, b.cap[k]);
     rows += 1 + b.cap[k];
-    if (given && (b.token[k] < 0 || b.pos0[k] < 0 || b.pos0[k] >= slot_ctx_[b.slot[k]]))
-      die("model: batch spec entry %d: token %d at %d", k, b.token[k], b.pos0[k]);
+    if (given) {
+      const int nr = b.verify && b.rows[k] > 1 ? b.rows[k] : 1;
+      if (nr > ops::kSessTok || b.pos0[k] < 0 || b.pos0[k] + nr - 1 >= slot_ctx_[b.slot[k]])
+        die("model: batch spec entry %d: %d rows at %d", k, nr, b.pos0[k]);
+      for (int j = 0; j < nr; ++j) {
+        const int32_t tk = (b.verify && b.rows[k] > 1) ? b.rtok[k][j] : b.token[k];
+        if (tk < 0) die("model: batch spec entry %d: token %d at %d", k, tk, b.pos0[k] + j);
+      }
+    }
   }
   if (S < 1) die("model: a batch spec step with no entry on");
   if (b.budget > 0 ? S > std::min(b.budget, spec_row_cap()) : rows > spec_row_cap())
@@ -1952,28 +1959,36 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
   int R = 0, pos_last = 0;
-  for (int k = 0; k < b.n; ++k) {  // one row per entry on, in entry order
+  for (int k = 0; k < b.n; ++k) {  // contiguous rows per entry on, in entry order
     if (!b.on[k]) continue;
-    in.tokens[R] = b.token[k], in.pos[R] = b.pos0[k], in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
-    pos_last = std::max(pos_last, b.pos0[k]);
-    ++R;
+    const int nr = b.verify && b.rows[k] > 1 ? b.rows[k] : 1;
+    if (R + nr > spec_row_cap())
+      die("model: batch spec host verify rows %d exceed cap %d", R + nr, spec_row_cap());
+    for (int j = 0; j < nr; ++j) {
+      in.tokens[R] = (b.verify && b.rows[k] > 1) ? b.rtok[k][j] : b.token[k];
+      in.pos[R] = b.pos0[k] + j;
+      in.slot[R] = unit_of[b.slot[k]];
+      in.sess[R] = k;
+      pos_last = std::max(pos_last, in.pos[R]);
+      ++R;
+    }
   }
-  for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
-    in.tokens[r] = 0;
+  for (int r = R; r < kMaxRows; ++r) {  // replicate last real row (matching wide-bucket padding)
+    in.tokens[r] = in.tokens[R - 1];
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = R;
   in.nsess = b.n;
   in.step = (uint32_t)n;
-  spec_fill_batch(in, ops::kSpecGiven, b);
+  spec_fill_batch(in, b.verify ? ops::kSpecHostVerify : ops::kSpecGiven, b);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    engram_rows(R, in.tokens, in.pos, in.slot, seq);
+    engram_rows(R, in.tokens, in.pos, in.slot, seq, ops::spec_body_rows(R));
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -2059,8 +2074,8 @@ float Model::gpu_ms(uint64_t n) const {
   return ms;
 }
 bool Model::spec() const { return d_->spec != nullptr; }
-uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c) {
-  return d_->launch_spec(R, pos0, tokens, sp, c);
+uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify) {
+  return d_->launch_spec(R, pos0, tokens, sp, c, verify);
 }
 uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound) {
   return d_->launch_verify(sp, c, pos_bound);

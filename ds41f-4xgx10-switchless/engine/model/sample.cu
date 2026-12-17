@@ -568,7 +568,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       // one-session rule below (spec_batch.h; no row reads another entry's). Entry k's rows are consecutive,
       // sess[r] = k; the step is published after the entries' draft passes (spec.cu, k_spec_publish_batch).
       SpecVerdict v[kMaxSess];
-      spec_batch_verdicts(*in, vfb, spec == kSpecVerify, v);
+      spec_batch_verdicts(*in, vfb, spec == kSpecVerify || spec == kSpecHostVerify, v);
       for (int k = 0; k < kMaxSess; ++k) {
         o.sess_row0[k] = v[k].row0, o.sess_step_rows[k] = v[k].step_rows, o.sess_rows[k] = v[k].rows;
         o.sess_pos0[k] = v[k].pos0;
@@ -587,7 +587,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     // before it (row[] then holds exactly the tokens it emits), and the token after them. Published
     // after the draft pass (spec.cu).
     int n = R - 1;
-    if (spec == kSpecVerify) {
+    if (spec == kSpecVerify || spec == kSpecHostVerify) {
       n = 0;
       while (n < R - 1 && vfb[n] == in->tokens[n + 1]) ++n;
     }

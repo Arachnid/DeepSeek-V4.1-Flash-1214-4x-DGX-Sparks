@@ -504,7 +504,18 @@ struct Flight {
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
   uint32_t why_done = 0;
   int turn = 0;  // tokens of its turn decoded so far, when the interleave cut the turn into several runs
+  // Saved speculative continuation from the previous paused run (cleared on slot change/restore).
+  int next_slot = -1, next_rows = 0, next_pos0 = 0;
+  int32_t next_tok[model::ops::kSessTok] = {};
+  void clear_cont() { next_slot = -1, next_rows = 0, next_pos0 = 0; }
 };
+
+int valid_cont(const Flight& f, int slot, int pos, int pos_end) {
+  if (f.next_rows <= 1 || f.next_slot != slot || f.next_pos0 != pos) return 0;
+  if (f.out.empty() || f.next_tok[0] != f.out.back()) return 0;
+  const int max_r = std::min({f.next_rows, (int)model::ops::kSessTok, pos_end - pos});
+  return max_r > 1 ? max_r : 0;
+}
 
 // A prompt read in progress (docs/batching.md, the prefill interleave): a flight's first run, or the resume
 // of one whose session lost its slot, from its plan to its first token (Server::begin, chunk, end). Between
@@ -1587,6 +1598,7 @@ class Server {
       }
       f.paused_s += now_s() - f.t_paused;
       if (!live) {  // its session lost its slot: the prompt and the tokens sent so far, read from the store
+        f.clear_cont();
         reads_.emplace_back();
         const auto rd = std::prev(reads_.end());
         rd->f = std::move(f);
@@ -1677,6 +1689,16 @@ class Server {
     c.sp = f.sp;
     c.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
     c.limit = m_.slot_ctx(S->slot);
+    const int pos_end_solo = (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new);
+    const int rr = o_.spec ? valid_cont(f, S->slot, pos, pos_end_solo) : 0;
+    if (rr > 1) {
+      c.rows = rr;
+      std::copy(f.next_tok, f.next_tok + rr, c.tokens);
+    } else {
+      c.rows = 1;
+      c.tokens[0] = f.out.back();
+    }
+    f.clear_cont();
     c.n_stop = (int)f.rq.stop.size();
     std::copy(f.rq.stop.begin(), f.rq.stop.end(), c.stop);
     c.ahead = 1;
@@ -1737,7 +1759,17 @@ class Server {
                          : (int)f.out.size() >= max_new                      ? fe::kLength
                          : pause                                             ? kPaused
                                                                              : kTurn;
-    return turn_end(f, turns, woven, e.sampled, why);
+    const uint32_t res_why = turn_end(f, turns, woven, e.sampled, why);
+    if (res_why == kPaused && e.why == kEndPause && e.next_rows > 1) {
+      const int npos = (int)(f.rq.prompt.size() + f.out.size()) - 1;
+      if (e.next_pos0 == npos && !f.out.empty() && e.next_tok[0] == f.out.back()) {
+        f.next_slot = S->slot;
+        f.next_rows = e.next_rows;
+        f.next_pos0 = e.next_pos0;
+        std::copy(e.next_tok, e.next_tok + e.next_rows, f.next_tok);
+      }
+    }
+    return res_why;
   }
 
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
@@ -1748,8 +1780,10 @@ class Server {
     const bool drafts = o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
     std::vector<Session*> S(n);
+    std::vector<int> rr(n, 1);
+    int tot_rr = 0;
     for (int k = 0; k < n; ++k) {
-      const Flight& f = fl[k];
+      Flight& f = fl[k];
       S[k] = find(f.rq.h.session_id);
       const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1;
       rejoin(*S[k], pos, f.rq.h.req_id);
@@ -1762,6 +1796,31 @@ class Server {
       std::copy(f.rq.stop.begin(), f.rq.stop.end(), x.stop);
       x.sp = f.sp;
       x.spec_tok = f.spec_tok, x.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
+      const int pos_end_k = (int)std::min<int64_t>(x.limit, (int64_t)pos + x.max_new);
+      const int vc = drafts ? valid_cont(f, S[k]->slot, pos, pos_end_k) : 0;
+      rr[k] = vc > 1 ? vc : 1;
+      tot_rr += rr[k];
+    }
+    if (drafts) {
+      static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
+      const int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
+      while (tot_rr > rows_cap) {
+        int best = -1;
+        for (int k = 0; k < n; ++k)
+          if (rr[k] > 1 && (best < 0 || rr[k] >= rr[best])) best = k;
+        if (best < 0) break;
+        --rr[best];
+        --tot_rr;
+      }
+      for (int k = 0; k < n; ++k) {
+        if (rr[k] > 1) {
+          e[k].resume_rows = rr[k];
+          std::copy(fl[k].next_tok, fl[k].next_tok + rr[k], e[k].resume_tokens);
+        }
+        fl[k].clear_cont();
+      }
+    } else {
+      for (int k = 0; k < n; ++k) fl[k].clear_cont();
     }
     Cmd c{};
     c.op = drafts ? kCmdSpecBatch : kCmdBatch;
@@ -1858,6 +1917,15 @@ class Server {
                : x.why == kEndPause                                            ? kPaused
                                                                                : kTurn;
       why[k] = turn_end(f, turns, woven, x.sampled, why[k]);
+      if (drafts && why[k] == kPaused && dend[k].why == kEndPause && dend[k].next_rows > 1) {
+        const int npos = (int)(f.rq.prompt.size() + f.out.size()) - 1;
+        if (dend[k].next_pos0 == npos && !f.out.empty() && dend[k].next_tok[0] == f.out.back()) {
+          f.next_slot = S[k]->slot;
+          f.next_rows = dend[k].next_rows;
+          f.next_pos0 = dend[k].next_pos0;
+          std::copy(dend[k].next_tok, dend[k].next_tok + dend[k].next_rows, f.next_tok);
+        }
+      }
       if (f.t_done > 0 && why[k] != f.why_done) {  // never: its DONE went out with the reason the run's end gives
         std::printf("serve: req %llu: DONE went out early with reason %u, the run ended it with %u\n",
                     (unsigned long long)f.rq.h.req_id, f.why_done, why[k]);

@@ -17,7 +17,7 @@ using bf16 = __nv_bfloat16;
 // thing, so one captured graph serves every step of its row count.
 constexpr int kInSlots = 4;
 constexpr int kDrafts = 7;  // DSpark's drafts per pass AT MOST (dspark::kDraft; blk7: the passes run dspark::draft_rows())
-enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
+enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2, kSpecHostVerify = 3 };
 // How a spec step chooses the next step's drafts (StepIn::gate; spec.cu k_spec_next):
 // - kGateThresh: draft j while survival[j - 1] >= thresh;
 // - kGateRatio: the prefix of n drafts with the most expected tokens per ms,

@@ -179,6 +179,9 @@ struct DecodeEnd {
   int gate_n = 0;
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) at the end: the next slice's start
   int copy_steps = 0, copy_rows = 0, copy_acc = 0;  // copy drafts: steps with them, their drafts, the accepted ones
+  // Saved speculative continuation from the final step on kEndPause (next_rows > 1: bonus + retained drafts).
+  int next_rows = 0, next_pos0 = 0;
+  int32_t next_tok[model::ops::kSessTok] = {};
   void gate(float t) {
     gate_min = gate_n ? std::min(gate_min, t) : t, gate_max = gate_n ? std::max(gate_max, t) : t;
     gate_sum += t, ++gate_n;
@@ -216,6 +219,10 @@ struct BatchEntry {
   int32_t stop[kMaxStop] = {};
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
+  // Host-provided speculative continuation (kSpecHostVerify): resume_rows > 1 supplies bonus token at [0]
+  // and retained draft prefix at [1..resume_rows-1].
+  int32_t resume_rows = 0;
+  int32_t resume_tokens[model::ops::kSessTok] = {};
 };
 constexpr uint32_t kCtlPause = 1u << 31;
 enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags

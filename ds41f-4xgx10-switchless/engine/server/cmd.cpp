@@ -247,19 +247,23 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const int32_t hd[4] = {-1, c.pos0, c.max_new, 0};
     std::fwrite(hd, 4, 4, mhf);
   }
-  std::vector<int32_t> slog_in{c.tokens[0]};
+  const int init_rows =
+      (c.rows > 1 && c.rows <= model::kMaxSessRows && c.pos0 + c.rows <= pos_end) ? c.rows : 1;
+  const bool init_ver = init_rows > 1;
+  std::vector<int32_t> slog_in(c.tokens, c.tokens + init_rows);
   if (slog)
     std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.4f,\"top_p\":%.4f,\"seed\":%llu,\"n_top\":%d}\n",
                  c.pos0, c.max_new, c.sp.temperature, c.sp.top_p, (unsigned long long)c.sp.seed, c.sp.n_top);
   uint64_t first = 0;
   {
     WatchdogGuard wg(wd);
-    first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
+    first = m.launch_spec(init_rows, c.pos0, c.tokens, c.sp, cfg, init_ver);
   }
-  int launched = 1, prev_rows = 1;
+  int launched = 1, prev_rows = init_rows;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
-  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kD), ++launched;
+  if (c.ahead && (c.max_steps <= 0 || launched < c.max_steps) && c.pos0 + init_rows <= feed)
+    verify(c.pos0 + init_rows + kD), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -322,7 +326,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     g_t_late.push_back(now_s());
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + dspark::draft_rows()));  // blk7: the block's rows
-    if (i > 0) {
+    if (i > 0 || init_ver) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       ++e.rows_hist[std::min(o.step_rows - 1, kD)];
     }
@@ -371,8 +375,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     // whose KV the next step's first row makes)
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
     bool next_ran = false;
-    // (copy drafts: not at a change of step kind: the other loop's first row is that token)
-    if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
+    // (copy drafts: not at a change of step kind: the other loop's first row is that token; not on planned pause)
+    if (stop && i + 1 == launched && H > F && H <= feed && e.why != kEndPause && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
       verify(H), ++launched;
       WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
@@ -400,6 +404,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       }
       e.fed = kv_end - c.pos0;
       e.last = toks[e.fed - 1];
+      if (e.why == kEndPause && !next_ran && o.next_rows > 1 && o.next_pos0 == H) {
+        e.next_rows = std::min<int>(o.next_rows, model::ops::kSessTok);
+        e.next_pos0 = o.next_pos0;
+        std::copy(o.next_tok, o.next_tok + e.next_rows, e.next_tok);
+      }
       return e;
     }
     if (i + 1 == launched) {  // not queued ahead: the rows are known now
@@ -476,13 +485,21 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     tot.spec_tok = e.spec_tok, tot.spec_ms = e.spec_ms;
     (void)first;
-    if (e.why != kEndSwitch) break;
+    if (e.why != kEndSwitch) {
+      if (!copy && e.next_rows > 1) {
+        tot.next_rows = e.next_rows;
+        tot.next_pos0 = e.next_pos0;
+        std::copy(e.next_tok, e.next_tok + e.next_rows, tot.next_tok);
+      }
+      break;
+    }
     if (tot.sampled >= c.max_new) {  // never: a loop ends with kEndLength first
       tot.why = kEndLength;
       break;
     }
     // the other kind of step, from the last token sampled (it goes in again when a step fed it already)
-    cc.pos0 = c.pos0 + tot.sampled, cc.tokens[0] = last, cc.max_new = c.max_new - tot.sampled;
+    cc.pos0 = c.pos0 + tot.sampled, cc.rows = 1, cc.tokens[0] = last, cc.max_new = c.max_new - tot.sampled;
+    if (cc.max_steps > 0) cc.max_steps = std::max(1, cc.max_steps - std::max(1, e.vsteps));
     cc.spec_tok = e.spec_tok, cc.spec_ms = e.spec_ms;
     copy = !copy, ++switches;
     if (copy && at0 < 0) at0 = tot.sampled, src0 = cs.src, mlen0 = cs.mlen;
@@ -792,6 +809,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   std::vector<int> pin;
   for (const int32_t h : c.live)
     if (h > 0) pin.push_back(h);
+  bool any_resume = false;
   for (int k = 0; k < n; ++k) {
     const BatchEntry& x = e[k];
     DecodeEnd& d = end[k];
@@ -801,7 +819,19 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     pos_end[k] = (int)std::min<int64_t>(x.limit, (int64_t)x.pos0 + x.max_new);
     feed[k] = std::min(pos_end[k], x.limit - 1);
     toks[k].push_back(x.token);
-    nx[k].pos0 = x.pos0, nx[k].tok[0] = x.token;
+    const int rr = (x.resume_rows > 1 && x.resume_rows <= model::ops::kSessTok &&
+                    x.pos0 + x.resume_rows <= pos_end[k])
+                       ? x.resume_rows
+                       : 1;
+    nx[k].rows = rr;
+    nx[k].pos0 = x.pos0;
+    if (rr > 1) {
+      std::copy(x.resume_tokens, x.resume_tokens + rr, nx[k].tok);
+      any_resume = true;
+    } else {
+      nx[k].tok[0] = x.token;
+    }
+    run_rows[k] = rr;
     next_snap[k] = x.snap_every > 0 ? (x.pos0 / x.snap_every + 1) * x.snap_every : INT32_MAX;
     if (x.handle >= 0) pin.push_back(x.handle);
     if (x.max_new < 1 || x.pos0 >= x.limit) live[k] = 0, d.why = x.max_new < 1 ? kEndLength : kEndContext;
@@ -931,6 +961,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
+      if (given && any_resume) {
+        b.verify = true;
+        b.rows[k] = nx[k].rows;
+        std::copy(nx[k].tok, nx[k].tok + nx[k].rows, b.rtok[k]);
+      }
       b.cfg.pos_end = std::max(b.cfg.pos_end, pos_end[k]);
       if (!b.on[k]) continue;
       b.thresh[k] = (batch_gate && S >= 2 && !(c.spec_thresh >= 0.f)) ? agg_thresh : rate[k].thresh(c);
@@ -996,7 +1031,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   }
   uint64_t prev_id = 0;
   int prev_R = 0;
-  bool sw_exit = false;  // copy drafts: the entry leaves for the speculative loop after the step queued
+  bool sw_exit = false;       // copy drafts: the entry leaves for the speculative loop after the step queued
+  bool solo_pending = false;  // kBatchSolo: 1 survivor left while a step is queued; publish it before pausing
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
@@ -1015,7 +1051,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
-    if (i > 0) {
+    if (i > 0 || any_resume) {
       int act_s = 0, step_emit = 0;
       for (int k = 0; k < n; ++k)
         if (s.on[k] && !ending[k]) ++act_s, step_emit += o.sess_rows[k];
@@ -1050,7 +1086,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         finish(k, H[k] + 1);
         continue;
       }
-      if (i > 0) {
+      if (i > 0 || (any_resume && e[k].resume_rows > 1)) {
         ++d.vsteps, d.verified += sr - 1, d.accepted += er - 1;
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
@@ -1103,6 +1139,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       } else if (H[k] > F[k] && H[k] <= feed[k] && d.why != kEndPause) {  // the next step launched feeds its last token
         pend[k] = 0;
       } else {
+        if (d.why == kEndPause && nx[k].rows > 1 && nx[k].pos0 == H[k]) {
+          d.next_rows = std::min<int>(nx[k].rows, model::ops::kSessTok);
+          d.next_pos0 = nx[k].pos0;
+          std::copy(nx[k].tok, nx[k].tok + d.next_rows, d.next_tok);
+        }
         const int kv_end = H[k] <= F[k] ? H[k] + 1 : F[k] + 1;
         snaps(k, kv_end);
         finish(k, kv_end);
@@ -1127,16 +1168,24 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         finish(0, kv_end);
       }
     }
+    solo_pending = false;
     if ((c.flags & kBatchSolo) && n > 1) {  // one entry left decoding: it pauses, to go on alone
       int left = 0, k1 = -1;
       for (int k = 0; k < n; ++k)
         if (live[k] && !ending[k]) ++left, k1 = k;
       if (left == 1) {
-        end[k1].why = kEndPause;
-        ending[k1] = 1;
         if (!q.empty() && q.front().on[k1]) {
-          pend[k1] = 1;
+          // Productive drain: suppress new ahead launches, publish the queued step's verified tokens next
+          // iteration, then pause with a fresh continuation instead of discarding the queued step.
+          solo_pending = true;
         } else {
+          end[k1].why = kEndPause;
+          ending[k1] = 1;
+          if (nx[k1].rows > 1 && nx[k1].pos0 == H[k1]) {
+            end[k1].next_rows = std::min<int>(nx[k1].rows, model::ops::kSessTok);
+            end[k1].next_pos0 = nx[k1].pos0;
+            std::copy(nx[k1].tok, nx[k1].tok + end[k1].next_rows, end[k1].next_tok);
+          }
           const int kv_end = H[k1] <= F[k1] ? H[k1] + 1 : F[k1] + 1;
           snaps(k1, kv_end);
           finish(k1, kv_end);
@@ -1149,7 +1198,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       launch(false, false);
       late_rows(q.back());
     }
-    if (c.ahead && !sw_exit && (c.max_steps <= 0 || n_launch < c.max_steps) && q.size() == 1 && fits()) launch(false, true);
+    if (c.ahead && !sw_exit && !solo_pending && (c.max_steps <= 0 || n_launch < c.max_steps) && q.size() == 1 && fits())
+      launch(false, true);
     g_t_launch.push_back(now_s());
   }
   m.use_slot(slot0);
