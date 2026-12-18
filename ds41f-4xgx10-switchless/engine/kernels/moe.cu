@@ -1348,7 +1348,10 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool live = g < M, odd = lane & 1, lo = t < 2;
-  const int tile0 = blockIdx.x * R;
+  constexpr bool kOverlap = (kT2 % R) != 0;
+  constexpr int kLastCta = (kT2 + R - 1) / R - 1;
+  constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
+  const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   if constexpr (PreUnion) {
     const int un = __ldcg(&a.u->n);
     if (threadIdx.x == 0) U.n = un;
@@ -1509,6 +1512,9 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   __syncthreads();
   for (int i = threadIdx.x; i < M * kCols; i += blockDim.x) {
     const int m = i / kCols, r = i % kCols;
+    if constexpr (kOverlap) {
+      if (int(blockIdx.x) == kLastCta && r < kOverlapCols) continue;
+    }
     float v = 0.f;
 #pragma unroll
     for (int s = 0; s <= K; ++s) v += __bfloat162float(outs[m][s][r]);
@@ -1519,8 +1525,8 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
 // Compact (K+1)-slot single-fold moe_down for M = 9..16 (K=6 main model, K=3 DSpark top-3):
 // replaces round-buffered outs[2][W][RB][16] (~37 syncthreads+fold passes) with static [16][K+1][16R+2],
 // asynchronous barrier-free warp streaming, per-expert live_u activation gating, and 1 single unrolled (K+1)-term fold.
-template <int W, int R, bool CS = false, int K = kTopK, bool PreUnion = false>
-__global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16_compact(Params a) {
+template <int W, int R, bool CS = false, int K = kTopK, bool PreUnion = false, int MinBlocks = 1>
+__global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Params a) {
   constexpr int RB = kMaxRows, kCols = 16 * R, kStride = kCols + 2;
   struct PreCache16 {
     int n;
@@ -1540,7 +1546,10 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16_compact(Params a) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool live = g < M, live2 = g + 8 < M, odd = lane & 1, lo = t < 2, slive = odd ? live2 : live;
-  const int tile0 = blockIdx.x * R;
+  constexpr bool kOverlap = (kT2 % R) != 0;
+  constexpr int kLastCta = (kT2 + R - 1) / R - 1;
+  constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
+  const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   if constexpr (PreUnion) {
     const int un = __ldcg(&a.u->n);
     if (threadIdx.x == 0) U.n = un;
@@ -1721,6 +1730,9 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16_compact(Params a) {
   __syncthreads();
   for (int i = threadIdx.x; i < M * kCols; i += blockDim.x) {
     const int m = i / kCols, r = i % kCols;
+    if constexpr (kOverlap) {
+      if (int(blockIdx.x) == kLastCta && r < kOverlapCols) continue;
+    }
     float v = 0.f;
 #pragma unroll
     for (int s = 0; s <= K; ++s) v += __bfloat162float(outs[m][s][r]);
@@ -2303,16 +2315,39 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   __syncthreads();
 }
 
-template <bool CS, bool DraftTop3 = false>
-__global__ void __launch_bounds__(256, 1) k_moe_down_rg_compact32(Params a) {
-  constexpr int W = 8, R = 4, RB = kMaxRows, K = DraftTop3 ? 3 : kTopK;
-  constexpr int kOut32 = (kWRows32 * 16 * R + 32 * W - 1) / (32 * W);
-  __shared__ __nv_bfloat16 outs[kWRows32][K + 1][16 * R + 2];  // bank-padded [row][ord 0..K-1, sh=K][64]
+struct DownGeom {
+  int wide = 1;
+  int r16 = 1;
+  int small = 1;
+};
+
+static const DownGeom& down_geom() {
+  static const DownGeom g = [] {
+    DownGeom r{};
+    if (const char* v = std::getenv("DSGB10_DOWN_GEOM")) std::sscanf(v, "%d,%d,%d", &r.wide, &r.r16, &r.small);
+    return r;
+  }();
+  return g;
+}
+
+template <bool CS, bool DraftTop3 = false, int W = 8, int R = 4, int MinBlocks = 1>
+__global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact32(Params a) {
+  constexpr int RB = kMaxRows, K = DraftTop3 ? 3 : kTopK;
+  constexpr int kCols = 16 * R, kStride = kCols + 2;
+  constexpr int kOut32 = (kWRows32 * kCols + 32 * W - 1) / (32 * W);
+  constexpr bool kDynOuts = (R > 4);
+  constexpr bool kOverlap = (kT2 % R) != 0;
+  constexpr int kLastCta = (kT2 + R - 1) / R - 1;
+  constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
+  extern __shared__ __align__(16) __nv_bfloat16 outs_dyn[];
+  __shared__ __align__(16) __nv_bfloat16 outs_stat[kDynOuts ? 1 : kWRows32 * (K + 1) * kStride];
+  __nv_bfloat16* const outs = kDynOuts ? outs_dyn : outs_stat;
+  auto out_at = [&](int m, int s, int col) -> __nv_bfloat16& { return outs[(m * (K + 1) + s) * kStride + col]; };
   __shared__ UnionW32 U;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int M = a.M;
   const bool odd = lane & 1, lo = t < 2;
-  const int tile0 = blockIdx.x * R;
+  const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   build_union_w32<DraftTop3>(U, a, M);
   const int nr = U.n * R, nunits = nr + 2 * R;
   __shared__ uint32_t sfl[CS ? kWPicks32 * R : 1];
@@ -2400,21 +2435,21 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg_compact32(Params a) {
       if (live) {
         const int ma = sh ? sa : pa / kTopK;
         const int oa = sh ? K : U.ord[pa];
-        outs[ma][oa][col] = __float2bfloat16_rn(c[0][0]);
-        outs[ma][oa][col + 1] = __float2bfloat16_rn(c[0][1]);
+        out_at(ma, oa, col) = __float2bfloat16_rn(c[0][0]);
+        out_at(ma, oa, col + 1) = __float2bfloat16_rn(c[0][1]);
         if (!sh) {
-          outs[ma][oa][col + 8] = __float2bfloat16_rn(c[1][0]);
-          outs[ma][oa][col + 9] = __float2bfloat16_rn(c[1][1]);
+          out_at(ma, oa, col + 8) = __float2bfloat16_rn(c[1][0]);
+          out_at(ma, oa, col + 9) = __float2bfloat16_rn(c[1][1]);
         }
       }
       if (live2) {
         const int mb = sh ? sb : pb / kTopK;
         const int ob = sh ? K : U.ord[pb];
-        outs[mb][ob][col] = __float2bfloat16_rn(c[0][2]);
-        outs[mb][ob][col + 1] = __float2bfloat16_rn(c[0][3]);
+        out_at(mb, ob, col) = __float2bfloat16_rn(c[0][2]);
+        out_at(mb, ob, col + 1) = __float2bfloat16_rn(c[0][3]);
         if (!sh) {
-          outs[mb][ob][col + 8] = __float2bfloat16_rn(c[1][2]);
-          outs[mb][ob][col + 9] = __float2bfloat16_rn(c[1][3]);
+          out_at(mb, ob, col + 8) = __float2bfloat16_rn(c[1][2]);
+          out_at(mb, ob, col + 9) = __float2bfloat16_rn(c[1][3]);
         }
       }
     }
@@ -2464,14 +2499,17 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg_compact32(Params a) {
     }
   }
   __syncthreads();
-#pragma unroll
+#pragma unroll 1
   for (int j = 0; j < kOut32; ++j) {
     const int o = threadIdx.x + 32 * W * j;
-    if (o >= M * 16 * R) break;
-    const int m = o / (16 * R), col = o % (16 * R);
+    if (o >= M * kCols) break;
+    const int m = o / kCols, col = o % kCols;
+    if constexpr (kOverlap) {
+      if (int(blockIdx.x) == kLastCta && col < kOverlapCols) continue;
+    }
     float x = 0.f;
 #pragma unroll
-    for (int s = 0; s <= K; ++s) x += __bfloat162float(outs[m][s][col]);
+    for (int s = 0; s <= K; ++s) x += __bfloat162float(out_at(m, s, col));
     a.y[(size_t)m * kDim + 16 * tile0 + col] = x;
   }
 }
@@ -2652,6 +2690,14 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
                      dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
           return;
         }
+        if constexpr (W == 16 && R == 4) {
+          if (down_geom().small == 1) {
+            constexpr int kGrid = (kT2 + 7 - 1) / 7;
+            launch_pdl(cs ? k_moe_down_compact<16, 7, true, 6> : k_moe_down_compact<16, 7, false, 6>, dim3(kGrid),
+                       dim3(512), 0, st, cfg.pdl, p);
+            return;
+          }
+        }
         launch_pdl(cs ? k_moe_down_compact<W, R, true, 6> : k_moe_down_compact<W, R, false, 6>, dim3(kDim / 16 / R),
                    dim3(32 * W), 0, st, cfg.pdl, p);
         return;
@@ -2695,6 +2741,14 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
           launch_pdl(cs ? k_moe_down_r16_compact<W, R, true, 6, true> : k_moe_down_r16_compact<W, R, false, 6, true>,
                      dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl, p);
           return;
+        }
+        if constexpr (W == 8 && R == 4) {
+          if (down_geom().r16 == 1) {
+            constexpr int kGrid = (kT2 + 7 - 1) / 7;
+            launch_pdl(cs ? k_moe_down_r16_compact<8, 7, true, 6> : k_moe_down_r16_compact<8, 7, false, 6>, dim3(kGrid),
+                       dim3(256), 0, st, cfg.pdl, p);
+            return;
+          }
         }
         launch_pdl(cs ? k_moe_down_r16_compact<W, R, true, 6> : k_moe_down_r16_compact<W, R, false, 6>, dim3(kDim / 16 / R),
                    dim3(32 * W), 0, st, cfg.pdl, p);
@@ -2845,6 +2899,27 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
     return !v || std::atoi(v) != 0;
   }();
   if (down_rg32 && M <= kWRows32) {
+    if constexpr (!DraftTop3) {
+      if (down_geom().wide == 1) {
+        constexpr int kGrid = (kT2 + 7 - 1) / 7;
+        constexpr size_t kSmem = (size_t)kWRows32 * (kTopK + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+        static bool attr_set[16] = {};
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        if (dev >= 0 && dev < 16 && !attr_set[dev]) {
+          CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<false, false, 8, 7, 1>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
+          CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, false, 8, 7, 1>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
+          attr_set[dev] = true;
+        }
+        if (csd)
+          launch_pdl(k_moe_down_rg_compact32<true, false, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
+        else
+          launch_pdl(k_moe_down_rg_compact32<false, false, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
+        return;
+      }
+    }
     if (csd) launch_pdl(k_moe_down_rg_compact32<true, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
     else launch_pdl(k_moe_down_rg_compact32<false, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   } else {
