@@ -1110,6 +1110,27 @@ static void test_prefill_moe() {
     check_f32_rows("vs decode moe(), 8-row steps", hy.data(), hd.data(), M, D, 1.0 / 64);
     cudaFree(wsd);
   }
+  {  // One entirely invalid group, then a partial row with valid neighbours.
+    auto picks = host(didx, M * 6);
+    const auto ref = host(dy, (size_t)M * D);
+    const int invalid[] = {-1, E, 1 << 30};
+    for (int i = 0; i < 64 * 6 + 3; ++i) picks[i] = invalid[i % 3];
+    CUDA_CHECK(cudaMemcpy(didx, picks.data(), picks.size() * sizeof(int), cudaMemcpyHostToDevice));
+    for (int down : {1, 2}) {
+      dsk::PrefillTuning t;
+      t.down = down;
+      dsk::prefill_tuning(t);
+      CUDA_CHECK(cudaMemset(dy2, 0, (size_t)M * D * 4));
+      dsk::moe_prefill(a.q, a.s, M, didx, dwts, E, mw, ws, dy2, 0);
+      const auto got = host(dy2, (size_t)M * D);
+      bool ok = true;
+      for (int i = 0; i < 65 * D; ++i) ok &= std::isnan(got[i]);
+      ok &= !memcmp(got.data() + 65 * D, ref.data() + 65 * D, (size_t)(M - 65) * D * 4);
+      g_fail += !ok;
+      printf("  invalid prefill picks down=%d: %s\n", down, ok ? "ok" : "FAIL");
+    }
+    dsk::prefill_tuning({});
+  }
   for (auto p : {mw.w1, mw.s1, mw.w3, mw.s3, mw.w2, mw.s2, mw.sh_w1, mw.sh_s1, mw.sh_w3, mw.sh_s3, mw.sh_w2, mw.sh_s2})
     cudaFree((void*)p);
   cudaFree(a.q), cudaFree(a.s), cudaFree(didx), cudaFree(dwts), cudaFree(ws), cudaFree(dy), cudaFree(dy2);
