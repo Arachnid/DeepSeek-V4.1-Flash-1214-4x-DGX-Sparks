@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "comm/peers.h"
+#include "comm/ring.h"
 
 namespace peers = comm::peers;
 
@@ -380,7 +381,42 @@ constexpr Rounds kRounds[] = {
     {3, true, 60, 8, 1900},   {4, false, 72, 11, 6500}, {4, true, 78, 11, 27000},
 };
 
+// Direct-MR: explore all producer/consumer interleavings over 20 bands. A
+// rank may delay its read indefinitely after all posts, even across a wrap.
+// Count a write as an immediate post (earliest possible remote overwrite).
+bool check_bands() {
+  using Steps = std::array<int, comm::kRanks>;  // even: produce next, odd: waiting/reading
+  std::vector<Steps> todo(1);
+  std::unordered_map<unsigned, bool> seen;
+  for (size_t i = 0; i < todo.size(); ++i) {
+    const Steps step = todo[i];
+    bool progress = false;
+    for (int r = 0; r < comm::kRanks; ++r) {
+      if (step[r] == 40) continue;
+      const int seq = step[r] / 2 + 1;
+      bool ready = true;
+      for (int peer : step) {
+        if (step[r] % 2) ready &= (peer + 1) / 2 >= seq;  // wait_all
+        else if (peer / 2 < seq - comm::kSlots) return false;  // still reading reused slot
+      }
+      if (!ready) continue;
+      progress = true;
+      Steps next = step;
+      ++next[r];  // publish only after consuming the preceding band
+      unsigned key = 0;
+      for (int n : next) key = key * 41 + n;
+      if (seen.emplace(key, true).second) todo.push_back(next);
+    }
+    if (!progress)
+      for (int n : step)
+        if (n != 40) return false;
+  }
+  std::printf("Direct-MR: %zu states, 20 bands, delayed consumers safe, no deadlock\n", todo.size());
+  return true;
+}
+
 int main() {
+  if (!check_bands()) return 1;
   size_t total = 0;
   for (const Rounds& want : kRounds) {
     Search s;

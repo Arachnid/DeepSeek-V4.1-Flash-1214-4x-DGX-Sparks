@@ -2549,10 +2549,13 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      if (g_idx >= 3) {
+      // Use the plain ring protocol even for the first wrap across the kernel boundary.
+      // Consuming s-1 implies every peer posted s-1, hence consumed at least s-3.
+      // Gate the send-buffer stores too (NIC source). Earlier tiles have already
+      // been assigned and the resident RS grid needs only those earlier bands.
+      if (g_idx > 0) {
         if (tid == 0) {
-          const uint32_t need = (uint32_t)(g_idx - 2);
-          while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
+          while (ld_acq_gpu_u32(rs_consumed) < (uint32_t)g_idx) __nanosleep(32u);
         }
         __syncthreads();
       }
@@ -3270,7 +3273,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaEventRecord(ev_done, cs));
 
-  // ONE single persistent W2 kernel across all 20 bands (zero inter-band grid barriers!)
+  // One persistent W2 grid. The next band's GEMM can overlap the previous reduction.
   fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
                                           tmW2, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
