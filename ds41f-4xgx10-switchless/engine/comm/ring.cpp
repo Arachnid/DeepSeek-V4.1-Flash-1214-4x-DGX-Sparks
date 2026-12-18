@@ -484,6 +484,7 @@ struct Ring::Impl {
   Link to_next[kDomains], to_prev[kDomains];
   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
   bool direct = false;
+  bool host_bcast = false;
   bool merge = false;  // direct mode: a small contribution goes to a neighbour as one write and one flag pair
   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
   // statistics (Options::stats_s): proxy thread only
@@ -529,8 +530,8 @@ struct Ring::Impl {
   void proxy_loop();
   void check_peers();
   [[noreturn]] void leave(peers::Verdict v);
-  void put(const void* p, size_t n);
-  void get(void* p, size_t n);
+  void put(const void* p, size_t n, peers::Side side = peers::kNext);
+  void get(void* p, size_t n, peers::Side side = peers::kPrev);
   std::string describe();
   bool post_chain(Link& l, ibv_send_wr* wrs, int n);
   int poll(Link& l);
@@ -558,6 +559,8 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     const int v = o.direct >= 0 ? o.direct : (e ? atoi(e) : 0);
     I.direct = v != 0;
     I.merge = v >= 2;
+    const char* bc = std::getenv("DSGB10_RING_BCAST");
+    I.host_bcast = !bc || std::atoi(bc);
     const char* b = std::getenv("DSGB10_RING_RSBAL");
     I.rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
     const char* cs = std::getenv("DSGB10_COMM_STATS");
@@ -697,14 +700,16 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[3] = {rank, (int32_t)L.cap, direct ? 1 : 0}, got_n[3], got_p[3];
+  // Keep the original hello size and fail closed with an old binary.
+  const int mode = (direct ? 1 : 0) | (host_bcast ? 2 : 0);
+  int32_t hello[3] = {rank, (int32_t)L.cap, mode}, got_n[3], got_p[3];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
   recv_all(sock_prev, got_p, sizeof got_p);
   if (got_n[0] != next || got_p[0] != prev) die("comm: ring order mismatch (%d, %d)", got_n[0], got_p[0]);
   if (got_n[1] != (int32_t)L.cap || got_p[1] != (int32_t)L.cap) die("comm: ranks disagree on cap");
-  if (got_n[2] != hello[2] || got_p[2] != hello[2]) die("comm: ranks disagree on direct mode (DSGB10_RING_DIRECT)");
+  if (got_n[2] != hello[2] || got_p[2] != hello[2]) die("comm: ranks disagree on DSGB10_RING_DIRECT or DSGB10_RING_BCAST");
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
   recv_all(sock_next, theirs_next, sizeof theirs_next);
@@ -726,26 +731,26 @@ void Ring::Impl::bootstrap() {
   }
 }
 
-// The main thread's writes (to the next rank) and reads (from the previous one) once the ring is up:
-// barrier and allgather_host. A neighbour that has gone ends them as it ends the proxy's look (peers::lost:
+// The main thread's writes and reads once the ring is up:
+// barrier, broadcast and allgather. A neighbour that has gone ends them as it ends the proxy's look (peers::lost:
 // exit 3 and no core), and a read that waits sees it before that look does; they used to abort ("socket
 // read: peer closed"), with a core where cores are written, and a write to die of SIGPIPE.
-void Ring::Impl::put(const void* p, size_t n) {
+void Ring::Impl::put(const void* p, size_t n, peers::Side side) {
   const char* c = (const char*)p;
   while (n) {
-    ssize_t w = send(sock_next, c, n, MSG_NOSIGNAL);
-    if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) leave(peers::lost(peers::kNext));
+    ssize_t w = send(side == peers::kNext ? sock_next : sock_prev, c, n, MSG_NOSIGNAL);
+    if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) leave(peers::lost(side));
     if (w <= 0) die("socket write: %s", strerror(errno));
     c += w;
     n -= w;
   }
 }
 
-void Ring::Impl::get(void* p, size_t n) {
+void Ring::Impl::get(void* p, size_t n, peers::Side side) {
   char* c = (char*)p;
   while (n) {
-    ssize_t r = read(sock_prev, c, n);
-    if (r == 0 || (r < 0 && errno == ECONNRESET)) leave(peers::lost(peers::kPrev));
+    ssize_t r = read(side == peers::kPrev ? sock_prev : sock_next, c, n);
+    if (r == 0 || (r < 0 && errno == ECONNRESET)) leave(peers::lost(side));
     if (r < 0) die("socket read: %s", strerror(errno));
     c += r;
     n -= r;
@@ -782,6 +787,28 @@ void Ring::allgather_host(const void* mine, void* all, size_t n) {
     I.put(a + out * n, n);
     I.get(a + in * n, n);
   }
+}
+
+// Only rank zero supplies bytes. Rank 1 can forward a piece while 0
+// sends it to 3. Each directed stream consumes exactly n bytes or none,
+// so a following collective always starts on its own byte boundary.
+bool Ring::try_bcast_host(void* data, size_t n) {
+  static_assert(kRanks == 4);
+  Impl& I = *impl_;
+  if (!I.host_bcast) return false;
+  auto* p = static_cast<uint8_t*>(data);
+  while (n) {
+    const size_t len = std::min<size_t>(n, 256 * 1024);
+    switch (I.rank) {
+      case 0: I.put(p, len); I.put(p, len, peers::kPrev); break;
+      case 1: I.get(p, len); I.put(p, len); break;
+      case 2: I.get(p, len); break;
+      case 3: I.get(p, len, peers::kNext); break;
+    }
+    p += len;
+    n -= len;
+  }
+  return true;
 }
 
 std::string Ring::describe() const { return impl_->describe(); }

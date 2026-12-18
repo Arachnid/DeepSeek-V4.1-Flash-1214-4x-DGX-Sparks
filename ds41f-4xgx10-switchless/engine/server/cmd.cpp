@@ -111,12 +111,16 @@ void apply_ops(model::Model& m, const Cmd& c) {
 }
 
 Cmd bcast(comm::Ring& ring, const Cmd& mine) {
+  Cmd cmd;
+  std::memcpy(&cmd, &mine, sizeof cmd);
+  if (ring.try_bcast_host(&cmd, sizeof cmd)) return cmd;
   Cmd all[4];
   ring.allgather_host(&mine, all, sizeof(Cmd));
   return all[0];
 }
 
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
+  if (ring.try_bcast_host(data, nbytes)) return;
   constexpr size_t kPiece = 65536;  // allgather_host's limit
   std::vector<uint8_t> all(4 * kPiece), mine(kPiece);
   for (size_t off = 0; off < nbytes; off += kPiece) {

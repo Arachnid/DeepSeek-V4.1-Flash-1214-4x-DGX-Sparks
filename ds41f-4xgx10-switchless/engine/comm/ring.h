@@ -136,6 +136,7 @@ class Ring {
 
   // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
   void barrier();
+  bool try_bcast_host(void* data, size_t n);  // rank 0 -> all, false for legacy allgather or loopback
   void allgather_host(const void* mine, void* all, size_t n);  // all = 4 × n bytes, rank order
 
  private:
