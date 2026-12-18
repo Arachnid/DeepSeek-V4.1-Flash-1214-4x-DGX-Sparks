@@ -226,6 +226,24 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
   finish_grid(ch, s0 + nchunks - 1);
 }
 
+// Exact division in 16-byte units. For d > 0 and m = floor((2^32 - 1) / d),
+// 1 <= 2^32 - m*d <= d. Thus x*m/2^32 undershoots x/d by less than one,
+// and q*d <= x, so the remainder test needs no wider subtraction.
+struct FastDiv {
+  uint32_t d, mul;
+
+  static constexpr FastDiv make(uint32_t d) { return {d, UINT32_MAX / d}; }
+  __host__ __device__ constexpr uint32_t quotient(uint32_t x) const {
+    const uint32_t q = (uint64_t(x) * mul) >> 32;
+    return q + (x - q * d >= d);
+  }
+};
+
+static_assert(FastDiv::make(1).quotient(UINT32_MAX) == UINT32_MAX);
+static_assert(FastDiv::make(320).quotient(319) == 0 && FastDiv::make(320).quotient(320) == 1);
+static_assert(FastDiv::make(3).quotient(UINT32_MAX) == UINT32_MAX / 3);
+static_assert(FastDiv::make(UINT32_MAX).quotient(UINT32_MAX) == 1);
+
 // Reduce-scatter of more than cap bytes: post i carries piece i (`piece` bytes, the last one shorter)
 // of every quarter, so quarter k of the send buffer is again rank k's. A quarter is `rows` rows of
 // `rb` bytes (row r of quarter k at in + (k rows + r) ld_in bytes; its sum at out + r ld_out), taken
@@ -240,14 +258,16 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
 template <bool kBf16>
 __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChannel ch, const uint8_t* in, size_t ld_in,
                                                                        uint8_t* out, size_t ld_out, uint32_t rows,
-                                                                       uint32_t rb, uint32_t piece) {
+                                                                       FastDiv upr, uint32_t piece) {
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
-  const size_t qbytes = (size_t)rows * rb, npieces = (qbytes + piece - 1) / piece;
-  const uint32_t upr = rb / 16;  // 16-byte units per row
+  const size_t qbytes = (size_t)rows * upr.d * 16, npieces = (qbytes + piece - 1) / piece;
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
   // byte offset of 16-byte unit u of a quarter's stream, relative to the quarter's (out's) first row
-  auto at = [&](size_t u, size_t ld) { return (u / upr) * ld + (u % upr) * 16; };
+  auto at = [&](size_t u, size_t ld) {
+    const uint32_t row = upr.quotient(uint32_t(u));  // rs_bulk bounds the whole quarter
+    return row * ld + (u - row * upr.d) * 16;
+  };
   auto copy = [&](size_t i, uint64_t s) {
     const uint32_t pl = len(i) / 16;
     const size_t u0 = i * (piece / 16);
@@ -334,6 +354,7 @@ struct A2aArgs {
   const uint8_t* in[kMaxA2aSegs];  // quarter k of segment g at in[g] + k rows ld_in[g]
   uint8_t* out[kMaxA2aSegs];       // rank k's quarter for this rank at out[g] + k rows ld_out[g]
   size_t ld_in[kMaxA2aSegs], ld_out[kMaxA2aSegs], rb[kMaxA2aSegs];
+  FastDiv upr[kMaxA2aSegs];  // d == 0: retain size_t division for large segments
   size_t off[kMaxA2aSegs + 1];  // stream offset of each segment's rows within a quarter; off[nseg] = total
   int nseg, rows;
 };
@@ -350,7 +371,9 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
   auto where = [&](size_t x, int& g, size_t& o_in, size_t& o_out) {
     g = 0;
     while (g + 1 < a.nseg && x >= a.off[g + 1]) ++g;
-    const size_t l = x - a.off[g], row = l / a.rb[g], col = l - row * a.rb[g];
+    const size_t l = x - a.off[g];
+    const size_t row = a.upr[g].d ? a.upr[g].quotient(uint32_t(l / 16)) : l / a.rb[g];
+    const size_t col = l - row * a.rb[g];
     o_in = row * a.ld_in[g] + col, o_out = row * a.ld_out[g] + col;
   };
   auto copy = [&](size_t i, uint64_t s) {
@@ -525,12 +548,12 @@ void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStr
 template <bool kBf16>
 void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size_t ld_out, size_t rows, size_t rb,
              cudaStream_t st, int blocks) {
-  if (rb % 16 || !rb || !rows || rows * rb > 0xffffffffull * 16 || rb > 0xffffffffu || rows > 0xffffffffu)
+  if (rb % 16 || !rb || !rows || rb > UINT32_MAX || rows > UINT32_MAX / (rb / 16))
     die("comm: bulk reduce-scatter of %zu rows of %zu bytes per quarter (a multiple of 16)", rows, rb);
   const uint32_t piece = (ch.cap / 4) & ~63u;
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   reduce_scatter_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out, ld_out,
-                                                                  (uint32_t)rows, (uint32_t)rb, piece);
+                                                                  (uint32_t)rows, FastDiv::make(uint32_t(rb / 16)), piece);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -653,6 +676,8 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
       die("comm: all-to-all segment of %zu-byte rows (strides %zu, %zu; multiples of 16)", e.rb, e.ld_in, e.ld_out);
     a.in[g] = (const uint8_t*)e.in, a.out[g] = (uint8_t*)e.out;
     a.ld_in[g] = e.ld_in, a.ld_out[g] = e.ld_out, a.rb[g] = e.rb;
+    if (e.rb / 16 <= UINT32_MAX / size_t(rows)) a.upr[g] = FastDiv::make(uint32_t(e.rb / 16));
+    if (e.rb > (SIZE_MAX - a.off[g]) / rows) die("comm: all-to-all stream size overflow");
     a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
   }
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
