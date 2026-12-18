@@ -3177,8 +3177,9 @@ void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_sl
 }
 
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq) {
+  // Default off: safe prior-band reuse guard (1fd29492) serializes DMR below exact non-DMR RS throughput; opt in via =1.
   static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
   static const int pf_up96 = std::getenv("DSGB10_PF_UP96") ? std::atoi(std::getenv("DSGB10_PF_UP96")) : 1;
   if (!pf_dmr || !pf_up96 || M < 2048 || moe_prefill_fuses(M)) return false;
   return (size_t)4 * rq * 256 * 4 <= ch.cap;
@@ -3187,8 +3188,9 @@ bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq) {
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
                        bool ab_remap, bool hq_perm) {
+  // Default off: safe prior-band reuse guard (1fd29492) serializes DMR below exact non-DMR RS throughput; opt in via =1.
   static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
   if (!pf_dmr || M < 2048 || moe_prefill_fuses(M)) return false;
   const size_t band_tx_bytes = (size_t)4 * rq * 256 * 4;
   if (band_tx_bytes > ch.cap) return false;

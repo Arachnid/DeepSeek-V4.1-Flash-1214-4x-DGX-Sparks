@@ -671,7 +671,8 @@ static void rs_join(Prefill& p, cudaStream_t st) {
 
 static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
-  static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  // Default off: safe prior-band reuse guard (1fd29492) serializes DMR below exact non-DMR RS throughput; opt in via =1.
+  static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
   return on && dmr_on && M == 4 * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)4 * Q * 256 * 4 <= ch_cap;
 }
 
