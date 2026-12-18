@@ -192,7 +192,7 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
-// with q/s non-null also act_quant(y) into them.
+// with q/s non-null also act_quant(y) into them. Pass y == nullptr for quantized output only.
 // threads (exact; 0: D / 8): the CTA's threads, a multiple of 32 up to 1024. A row's sum of squares is added in an
 // order set by the thread count (common.cuh rmsnorm_scale), so with the thread count of a fused kernel (32 * wn * wk of
 // its GemvCfg) the outputs are that kernel's normed rows bit for bit; with D / 8 the 1/rms may differ in its last bit.

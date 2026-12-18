@@ -1231,6 +1231,14 @@ static void test_rows16_gemv() {
           d8 += diff8(seg2[i].y, y8[i], m, seg2[i].N);
           dref += diffd(seg[i].y, seg2[i].y, (size_t)m * seg[i].N);
         }
+        // Omitting the BF16 copy must preserve standalone codes/scales and fused projection bits.
+        CUDA_CHECK(cudaMemset(q2, 0xFF, (size_t)m * K));
+        CUDA_CHECK(cudaMemset(s2, 0xFF, (size_t)m * K / 32));
+        dsk::rmsnorm(dx, dnw, m, K, 1e-20f, nullptr, q2, s2, 0, 32 * cfg.wn * cfg.wk);
+        dref += diffd(q1, q2, (size_t)m * K) + diffd(s1, s2, (size_t)m * K / 32);
+        for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg2[i].y, 0xFF, (size_t)m * seg2[i].N * 2));
+        dsk::gemv_fp8_norm(dx, dnw, 1e-20f, m, seg2, nseg, K, cfg, 0, nullptr);
+        for (int i = 0; i < nseg; ++i) dref += diffd(seg[i].y, seg2[i].y, (size_t)m * seg[i].N);
         char what[96];
         snprintf(what, sizeof what, "fp8 norm K=%d M=%d mt=%d wk=%d", K, m, cfg.mt, cfg.wk);
         verdict(what, d8, (long)dref);
