@@ -53,10 +53,18 @@ struct AttnArgs {
   const float* sink;
   float scale;
   int nwin, nblocks, per_split, splits;
+  int ratio, elide;
   uint16_t* out;
   float* po;
   float* pml;
 };
+
+__device__ __forceinline__ bool empty_target_split(int split, int p, int ratio, bool win_skip) {
+  if (split < 2) return win_skip && split == 1 && p < 64;
+  if (ratio <= 0) return false;
+  const int len = min(512, (p + 1) / ratio);
+  return (split - 2) * 64 >= len;
+}
 
 // o (bf16) of heads h, dims (d, d+1), with the inverse RoPE on dims 448..511 applied to the bf16 values
 __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, bool rope, float2 cs) {
@@ -87,6 +95,23 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   int r = blockIdx.y, split = blockIdx.x;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   int p = a.pos[r];
+  if ((a.elide & 4) && a.splits > 1 && a.per_split == 1 && !a.wb.lo && !a.wb.hi &&
+      empty_target_split(split, p, a.ratio, (a.elide & 16) != 0)) {
+    const size_t base = ((size_t)r * a.splits + split) * kHeads;
+    if ((a.elide & 8) == 0) {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const int d = warp * 128 + i * 8 + 2 * t;
+        *reinterpret_cast<float2*>(a.po + (base + g) * kHead + d) = make_float2(0.f, 0.f);
+        *reinterpret_cast<float2*>(a.po + (base + g + 8) * kHead + d) = make_float2(0.f, 0.f);
+      }
+    }
+    if (warp == 0 && t == 0) {
+      *reinterpret_cast<float2*>(a.pml + (base + g) * 2) = make_float2(-1e30f, 0.f);
+      *reinterpret_cast<float2*>(a.pml + (base + g + 8) * 2) = make_float2(-1e30f, 0.f);
+    }
+    return;
+  }
   const Window win = win_at(a.win, r);  // the row's session's
   const Compressed ckv = ckv_at(a.ckv, r);
   int whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
@@ -302,12 +327,13 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
 // before the PDL wait)
 __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, const float* pml, const float* sink,
                                                            const int* pos, const float2* table, int splits,
-                                                           uint16_t* out) {
+                                                           uint16_t* out, int ratio, int elide) {
   int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x * 4;
   pdl_trigger();
   float sk = sink[h];
   pdl_wait();
-  const float2* tb = table + (size_t)pos[r] * 32;
+  const int p = pos[r];
+  const float2* tb = table + (size_t)p * 32;
   bool rope = d >= kHead - kRope;
   float2 cs0 = make_float2(0.f, 0.f), cs1 = cs0;
   if (rope) {
@@ -322,7 +348,9 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
     float2 ml = *reinterpret_cast<const float2*>(pml + (base + (size_t)s * kHeads) * 2);
     float f = expf(__fsub_rn(ml.x, m));
     l = __fadd_rn(l, __fmul_rn(ml.y, f));
-    float4 v = *reinterpret_cast<const float4*>(po + (base + (size_t)s * kHeads) * kHead + d);
+    float4 v = (elide && empty_target_split(s, p, ratio, (elide & 16) != 0))
+                   ? make_float4(0.f, 0.f, 0.f, 0.f)
+                   : *reinterpret_cast<const float4*>(po + (base + (size_t)s * kHeads) * kHead + d);
     acc[0] = __fadd_rn(acc[0], __fmul_rn(v.x, f));
     acc[1] = __fadd_rn(acc[1], __fmul_rn(v.y, f));
     acc[2] = __fadd_rn(acc[2], __fmul_rn(v.z, f));
@@ -338,7 +366,7 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
 
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl) {
+                 AttnScratch scratch, cudaStream_t s, bool pdl, int ratio, int elide_flags) {
   static bool once = [] {
     CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
     return true;
@@ -363,6 +391,8 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   splits = std::max(1, std::min(splits, a.nblocks));
   a.per_split = (a.nblocks + splits - 1) / splits;
   a.splits = (a.nblocks + a.per_split - 1) / a.per_split;
+  a.ratio = ratio;
+  a.elide = (a.splits > 1 && a.per_split == 1 && !wb.lo && !wb.hi && kmax <= 512) ? (elide_flags & 28) : 0;
   if (a.splits > 1 && a.splits > scratch.max_splits) die("sparse_attn: %d splits, scratch for %d", a.splits, scratch.max_splits);
   a.out = out;
   a.po = scratch.o;
@@ -370,8 +400,9 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
   CUDA_CHECK(cudaGetLastError());
   if (a.splits > 1) {
+    const int comb_elide = ((a.elide & 12) == 12) ? a.elide : 0;
     launch(attn_combine_kernel, dim3(rows, kHeads), dim3(kHead / 4), 0, s, pdl, (const float*)scratch.o,
-           (const float*)scratch.ml, sink, pos, table, a.splits, out);
+           (const float*)scratch.ml, sink, pos, table, a.splits, out, ratio, comb_elide);
     CUDA_CHECK(cudaGetLastError());
   }
 }

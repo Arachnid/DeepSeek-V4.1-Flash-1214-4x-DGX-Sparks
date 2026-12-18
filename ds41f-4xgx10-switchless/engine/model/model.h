@@ -37,6 +37,23 @@ using ops::SampleOut;
 // On the path: a truncated row takes the Gumbel-max winner among today's kept tokens; with DSGB10_GCOUPLE the drafts
 // are picked by the request's own noise. Greedy requests are never on it.
 int gsample_mode();  // model.cu: DSGB10_GSAMPLE, read once
+
+// Resolved runtime collective/attention config exchanged across all 4 ranks at startup.
+struct RankConfig {
+  int32_t wide_ar = 0;
+  int32_t wide_ar2 = 0;
+  int32_t bulk_min_ffn = 0;
+  int32_t bulk_min_attn = 0;
+  int32_t fuse_mask = 0;
+  int32_t attn_elide = 0;
+  int32_t draft_bulk_ffn = 0;
+  int32_t draft_bulk_attn = 0;
+  int32_t pf_toa = 0;
+  int32_t wide_rows = 0;
+  uint32_t channel_cap = 0;
+};
+static_assert(sizeof(RankConfig) == 44, "RankConfig must have no padding");
+RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows);
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
   int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
   const int mode = gsample_mode();

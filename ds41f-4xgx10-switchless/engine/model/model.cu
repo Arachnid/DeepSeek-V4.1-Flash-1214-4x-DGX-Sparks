@@ -124,8 +124,38 @@ bool wide_ar2() {
 // DSGB10_AR_FUSE_RS=mask: opt-in fused single-chunk FP32 RS -> BF16 AG -> hc_post/hc_pre (default 0, off).
 // Must match identically across all 4 ranks. Bit 1: narrow R=9..16; bit 2: wide R=17..28;
 // bit 4: reserved (narrow early_res removed due to STACK:8 spill); bit 8: wide early_res.
+int parse_strict_int_env(const char* name, int def_val) {
+  const char* e = getenv(name);
+  if (!e || !*e) return def_val;
+  char* end = nullptr;
+  errno = 0;
+  const long v = strtol(e, &end, 10);
+  if (errno != 0 || end == e || *end != '\0' || v < INT_MIN || v > INT_MAX)
+    die("%s=%s: expected base-10 integer", name, e);
+  return (int)v;
+}
+// DSGB10_ATTN_ELIDE=mask: short-context decode attention elision (default 31; 0 restores exact v13 path).
+// Bit 1: row-bounded reindex scan; bit 2: positions-only direct selection when all rows <= 512;
+// bit 4: early-exit empty compressed target splits; bit 8 (needs 4): elide empty po scratch writes/reads;
+// bit 16 (needs 4): also skip default window split 1 when pos < 64.
+int attn_elide() {
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_ATTN_ELIDE", 31);
+    if ((v & ~31) != 0 || (((v & (8 | 16)) != 0) && (v & 4) == 0))
+      die("DSGB10_ATTN_ELIDE=%d: invalid mask (allowed 0..31; bits 8/16 require bit 4)", v);
+    if (v != 31) fprintf(stderr, "attn: DSGB10_ATTN_ELIDE=%d\n", v);
+    return v;
+  }();
+  return m;
+}
 int ar_fuse_rs() {
-  static const int m = getenv("DSGB10_AR_FUSE_RS") ? atoi(getenv("DSGB10_AR_FUSE_RS")) : 0;
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_AR_FUSE_RS", 2);
+    if ((v & ~11) != 0 || ((v & 8) != 0 && (v & 2) == 0))
+      die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed bits 1,2,8; bit 4 reserved; bit 8 requires bit 2)", v);
+    if (v != 2) fprintf(stderr, "comm: DSGB10_AR_FUSE_RS=%d\n", v);
+    return v;
+  }();
   return m;
 }
 int ar_bulk_min(int attn) {
@@ -773,14 +803,14 @@ void Model::Impl::indexer(int L, int R, int ctx) {
     const float* wp = wproj + (size_t)r0 * kIdxHeads;
     if (reindex(L)) {
       attn::index_dense_blocks(iq, wp, pos_d + r0, rope_yarn, m, ratio, ik, pool + (size_t)r0 * kPoolBlocks, kPoolBlocks,
-                               keys, kstride, top, dense_scratch, true, st);
+                               keys, kstride, top, dense_scratch, true, st, -1, attn_elide());
       continue;
     }
     const attn::IndexSel ps = L == 20 ? attn::IndexSel{kPoolBlocks, pool + (size_t)r0 * kPoolBlocks,
                                                        poolkey + (size_t)r0 * kPoolBlocks, kPoolBlocks}
                                       : attn::IndexSel{};
     attn::index_dense(iq, wp, pos_d + r0, rope_yarn, m, ratio, ik, ctx / ratio, keys, kstride, bkeys, kstride / 8, top, ps,
-                      dense_scratch, true, st);
+                      dense_scratch, true, st, -1, attn_elide());
   }
 }
 
@@ -919,7 +949,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int* tk = L < 2 ? nullptr : topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
   attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), 2 + kmax / 64,
-                    attn::AttnScratch{po, pml, kMaxSplits}, st, true);
+                    attn::AttnScratch{po, pml, kMaxSplits}, st, true, L < 2 ? 0 : ratio_of(kv_source(L)), attn_elide());
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
   if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
@@ -1851,5 +1881,30 @@ bool Model::cert_stats(uint32_t out[8]) const {
 }
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }
+
+RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
+  RankConfig c{};
+  c.wide_ar = wide_ar() ? 1 : 0;
+  c.wide_ar2 = wide_ar2() ? 1 : 0;
+  c.bulk_min_ffn = ar_bulk_min(0);
+  c.bulk_min_attn = ar_bulk_min(1);
+  c.fuse_mask = ar_fuse_rs();
+  c.attn_elide = attn_elide();
+  c.draft_bulk_ffn = 32;
+  c.draft_bulk_attn = 0;
+  if (const char* e = getenv("DSGB10_DRAFT_AR_BULK")) {
+    int a = 0, b = 0;
+    const int got = sscanf(e, "%d,%d", &a, &b);
+    if (got == 1) b = a;
+    if (got >= 1) {
+      c.draft_bulk_ffn = a > 0 ? a : 0;
+      c.draft_bulk_attn = b > 0 ? b : 0;
+    }
+  }
+  c.pf_toa = (!getenv("DSGB10_PF_TOA") || atoi(getenv("DSGB10_PF_TOA")) != 0) ? 1 : 0;
+  c.wide_rows = wide_rows;
+  c.channel_cap = channel_cap;
+  return c;
+}
 
 }  // namespace model

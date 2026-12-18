@@ -635,6 +635,22 @@ int main(int argc, char** argv) {
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
+  {
+    const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
+    model::RankConfig all_cfg[comm::kRanks] = {};
+    ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
+    for (int r = 1; r < comm::kRanks; ++r) {
+      if (std::memcmp(&all_cfg[0], &all_cfg[r], sizeof my_cfg) != 0)
+        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u; "
+            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u)",
+            a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
+            all_cfg[0].fuse_mask, all_cfg[0].attn_elide, all_cfg[0].draft_bulk_ffn, all_cfg[0].draft_bulk_attn,
+            all_cfg[0].pf_toa, all_cfg[0].wide_rows, all_cfg[0].channel_cap, r, all_cfg[r].wide_ar,
+            all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn, all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask,
+            all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn, all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa,
+            all_cfg[r].wide_rows, all_cfg[r].channel_cap);
+    }
+  }
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;

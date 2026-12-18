@@ -506,11 +506,11 @@ __global__ void __launch_bounds__(kThreads)
     }
   }
   comm::wait_all(ch, s);
-  const uint32_t tid = blockIdx.x * kThreads + t;
-  constexpr uint32_t stride = kArGrid * kThreads;
+  const uint32_t warp = (uint32_t)t >> 5, lane = (uint32_t)t & 31u;
+  const uint32_t j = 32u * ((uint32_t)blockIdx.x + (uint32_t)kArGrid * warp) + lane;
   uint2* red = reinterpret_cast<uint2*>(comm::send_buf(ch, s + 1));
   const size_t qoff = (size_t)ch.rank * (size_t)J * 16;
-  for (uint32_t j = tid; j < J; j += stride) {
+  if (j < J) {
     const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
     __nv_bfloat16 b[4] = {__float2bfloat16_rn(a.x), __float2bfloat16_rn(a.y), __float2bfloat16_rn(a.z),
                           __float2bfloat16_rn(a.w)};

@@ -173,7 +173,7 @@ struct WinBounds {
 // path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl = false);
+                 AttnScratch scratch, cudaStream_t s, bool pdl = false, int ratio = 0, int elide_flags = 0);
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are
@@ -296,16 +296,20 @@ void index_fused(const uint16_t* iq_pre, const float* wproj, const int* pos, con
 // pos, so the launch is the same for every context; max_scan only checks the strides. bkeys: required, the block maxima
 // are written for every scan (the top's selection starts from them). scratch: index_dense_scratch() bytes,
 // zero before and left zero. cand: the most candidates a selection gathers in shared memory (-1: all it has
-// room for).
+// cand: the most candidates a selection gathers in shared memory (-1: all it has room for).
+// elide_flags: internal model-only decode opt-in (default 0 preserves full key outputs for all callers):
+//   bit 1: bound block-list scans to ceil(slen/8)*8; bit 2: when all rows fit top.kmax==512, write ascending
+//   positions [0, slen) directly (requires dense-prefix block lists for index_dense_blocks; leaves keys unwritten).
 size_t index_dense_scratch();
 void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows, int ratio,
                  IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
-                 IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1);
+                 IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1,
+                 int elide_flags = 0);
 // index_fused of a block-list scan (layer 20's pool: each row's nblocks blocks of 8, nblocks * 8 <= 32768)
 // on index_dense's grid, the same outputs bit for bit: a row's blocks are its own, so a row group is one row.
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows,
                         int ratio, IndexKeys ik, const int* blocks, int nblocks, uint16_t* keys, int keys_stride,
-                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1);
+                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1, int elide_flags = 0);
 // index_merge of the gathered candidates, and of the gathered pool candidates when pool.pos is given, in
 // one launch.
 void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n, IndexSel top, const int* pcand_pos,
