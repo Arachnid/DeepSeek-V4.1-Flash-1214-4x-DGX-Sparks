@@ -9,6 +9,7 @@
 // head's dot product, relu, times the head weight, rounded, fp32 sum over heads in head order, then over
 // the lane quad), with the relu-multiply-round done two heads at a time in bf16x2: keys are bit-identical.
 #include <algorithm>
+#include <cstdlib>
 
 #include "attn/attn_common.cuh"
 #include "common/check.h"
@@ -37,6 +38,8 @@ struct SArgs {
   int keys_stride;
   uint16_t* bkeys;
   int bkeys_stride;
+  uint32_t* hist;
+  uint16_t* maxima;
 };
 
 __device__ __forceinline__ uint32_t key_from_bf16(uint32_t b) { return (b & 0x8000) ? (~b & 0xFFFF) : (b | 0x8000); }
@@ -60,7 +63,7 @@ struct SSmem {
   int len[2][kSRows];
 };
 
-template <bool POOL>
+template <bool POOL, bool HIST = false>
 __global__ void __launch_bounds__(kSThreads) score_p_kernel(SArgs a) {
   __shared__ __align__(16) SSmem sm;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -169,6 +172,25 @@ __global__ void __launch_bounds__(kSThreads) score_p_kernel(SArgs a) {
       }
       if (lane < 8 * kSTiles)
         reinterpret_cast<uint32_t*>(a.keys + (size_t)r * a.keys_stride + base + warp * kSTiles * 16)[lane] = wd;
+      if constexpr (HIST) {
+        // Count exactly the words just stored, once per position. A zero
+        // (padding or absent) gets its own group and is never counted.
+        if (lane < 16) {
+          const unsigned lo = wd & 65535, hi = wd >> 16;
+          unsigned mx = max(lo, hi);
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const unsigned key = j ? hi : lo;
+            const unsigned bin = key ? key >> 5 : 2048;
+            const unsigned group = __match_any_sync(0xffffu, bin);
+            if (key && lane == __ffs(group) - 1)
+              atomicAdd(a.hist + (size_t)r * 2048 + bin, __popc(group));
+            mx = max(mx, __shfl_xor_sync(0xffffu, mx, 1 << j, 4));
+          }
+          if (!(lane & 3))
+            a.maxima[(size_t)r * (a.keys_stride / 8) + base / 8 + warp * 4 + lane / 4] = mx;
+        }
+      }
       if constexpr (POOL) {  // block maxima over g: blocks i0/8 and i0/8 + 1 of each tile
         const int pin = len > 0 ? (len - 1) >> 3 : -1;
 #pragma unroll
@@ -192,8 +214,9 @@ __global__ void __launch_bounds__(kSThreads) score_p_kernel(SArgs a) {
 
 }  // namespace
 
-void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
-                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s) {
+static void score_batch(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
+                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s,
+                   uint32_t* hist, uint16_t* maxima) {
   static const int nsm = [] {
     int d, v;
     CUDA_CHECK(cudaGetDevice(&d));
@@ -209,18 +232,38 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
   const int ysplit = std::min(rchunks, std::max(1, (8 * nsm + nblk - 1) / nblk));
   const int rows_per_cta = (rchunks + ysplit - 1) / ysplit * kSRows;
   SArgs a{q.q, q.sc, q.w, pos, rows, ratio, rows_per_cta, ik.k, reinterpret_cast<const uint32_t*>(ik.sc),
-          keys, keys_stride, bkeys, bkeys_stride};
+          keys, keys_stride, bkeys, bkeys_stride, hist, maxima};
   dim3 grid(nblk, (rows + rows_per_cta - 1) / rows_per_cta);
-  if (bkeys)
+  if (hist) {
+    CUDA_CHECK(cudaMemsetAsync(hist, 0, (size_t)rows * 2048 * sizeof(uint32_t), s));
+    if (bkeys) score_p_kernel<true, true><<<grid, kSThreads, 0, s>>>(a);
+    else score_p_kernel<false, true><<<grid, kSThreads, 0, s>>>(a);
+  } else if (bkeys)
     score_p_kernel<true><<<grid, kSThreads, 0, s>>>(a);
   else
     score_p_kernel<false><<<grid, kSThreads, 0, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
 
+void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
+                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s) {
+  score_batch(q, pos, rows, ratio, ik, max_n, keys, keys_stride, bkeys, bkeys_stride, s, nullptr, nullptr);
+}
+
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, int pos0, int pos_stride) {
+  static const bool enabled = !std::getenv("DSGB10_PF_IDX_HIST") || std::atoi(std::getenv("DSGB10_PF_IDX_HIST"));
+  // Carve scratch out of the existing key buffer, in uint16_t units. No
+  // allocation, cross-stream lifetime or change to the pool's pinned keys.
+  uint32_t* hist = nullptr;
+  uint16_t* maxima = nullptr;
+  if (enabled && max_n > 32768 && keys_stride >= max_n && keys_stride % kSPos == 0 && std::min(rows, batch) >= 2) {
+    const size_t capacity = (size_t)std::min(rows, batch) * keys_stride;
+    batch = capacity / (keys_stride + 4096 + keys_stride / 8);
+    hist = reinterpret_cast<uint32_t*>(keys + (size_t)batch * keys_stride);
+    maxima = reinterpret_cast<uint16_t*>(hist + (size_t)batch * 2048);
+  }
   for (int r0 = 0; r0 < rows; r0 += batch) {
     const int nr = std::min(batch, rows - r0);
     const int bmax = (pos0 >= 0)
@@ -228,9 +271,13 @@ void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, at
                                                attn::kScoreAlign * attn::kScoreAlign)
                          : max_n;
     const attn::IndexQ qb{q.q + (size_t)r0 * kIdxHeads * 64, q.sc + (size_t)r0 * kIdxHeads, q.w + (size_t)r0 * kIdxHeads};
-    index_score_p(qb, pos + r0, nr, ratio, ik, bmax, keys, keys_stride, bkeys, keys_stride / 8, s);
-    attn::index_topk(keys, keys_stride, pos + r0, nr, ratio, attn::IndexScan{}, bmax, false, kmax,
-                     out_pos + (size_t)r0 * kmax, out_key + (size_t)r0 * kmax, kmax, s);
+    score_batch(qb, pos + r0, nr, ratio, ik, bmax, keys, keys_stride, bkeys, keys_stride / 8, s, hist, maxima);
+    if (hist)
+      attn::index_topk_hist(keys, keys_stride, pos + r0, nr, ratio, hist, maxima, kmax,
+                            out_pos + (size_t)r0 * kmax, out_key + (size_t)r0 * kmax, s);
+    else
+      attn::index_topk(keys, keys_stride, pos + r0, nr, ratio, attn::IndexScan{}, bmax, false, kmax,
+                       out_pos + (size_t)r0 * kmax, out_key + (size_t)r0 * kmax, kmax, s);
     if (bkeys)
       attn::index_topk(bkeys, keys_stride / 8, pos + r0, nr, ratio, attn::IndexScan{}, bmax, true, pool_k,
                        pool_pos + (size_t)r0 * pool_k, pool_key + (size_t)r0 * pool_k, pool_k, s);

@@ -580,6 +580,23 @@ __device__ __forceinline__ void select_row(const SelectArgs& a, int r) {
 
 __global__ void __launch_bounds__(kSelThreads) select_kernel(SelectArgs a) { select_row<false>(a, blockIdx.x); }
 
+// Reuse the dense selector including its full rescan on candidate overflow.
+// Every listed block contains at least one candidate (no pinned maxima),
+// so the same capacity bounds both lists. Blocks and keys within them are
+// enumerated in increasing order, including every tie in the threshold bin.
+__global__ void __launch_bounds__(kSelThreads) select_hist_kernel(SelectArgs a, const uint32_t* hist,
+                                                                const uint16_t* maxima) {
+  constexpr int cap = 4096;
+  __shared__ uint16_t keys[cap], blocks[cap];
+  __shared__ uint32_t indices[cap];
+  const int r = blockIdx.x, n = (a.pos[a.rows - 1] + 1) / a.ratio;
+  const uint32_t* h = hist + (size_t)r * 2048;
+  // select_bins represents block indices with 16 bits and one high bit.
+  const auto* b = n <= 8 * 131072 ? maxima + (size_t)r * (a.keys_stride / 8) : nullptr;
+  select_bins<false>(a, r, 0, n, h[2047 - 2 * threadIdx.x], h[2046 - 2 * threadIdx.x],
+                     cap, keys, indices, b, blocks);
+}
+
 // ---- the fused decode path ----------------------------------------------------------------------
 // index_q_prep + index_score + index_topk in one launch: grid (CTAs of 2048 scan positions, rows). Every CTA
 // prepares its row's 32 queries (warp h: head h, as q_prep_kernel) while its tiles' keys load, scores as
@@ -957,6 +974,14 @@ void index_topk(const uint16_t* keys, int keys_stride, const int* pos, int rows,
   (void)max_scan;
   SelectArgs a = topk_args(keys, keys_stride, pos, rows, ratio, scan, pool, kmax, out_pos, out_key, out_stride);
   select_kernel<<<rows, kSelThreads, 0, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void index_topk_hist(const uint16_t* keys, int keys_stride, const int* pos, int rows, int ratio,
+                     const uint32_t* hist, const uint16_t* maxima, int kmax, int* out_pos, uint16_t* out_key,
+                     cudaStream_t s) {
+  auto a = topk_args(keys, keys_stride, pos, rows, ratio, IndexScan{}, false, kmax, out_pos, out_key, kmax);
+  select_hist_kernel<<<rows, kSelThreads, 0, s>>>(a, hist, maxima);
   CUDA_CHECK(cudaGetLastError());
 }
 
