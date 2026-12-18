@@ -59,7 +59,7 @@ struct StateOp {
 };
 void apply_state(model::Model& m, const StateOp& o);
 
-// What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
+// What rank 0 tells every rank to do next (over the bootstrap sockets,
 // once per request or chunk, never per decode step).
 constexpr int kMaxStop = 32;
 constexpr int kMaxSnaps = 16;
@@ -144,7 +144,7 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine);
 // c's state operations, on every rank before c's own work, with the sessions c uses pinned in the
 // store until the next command: its operations', its handle and the slots' (model.h state_pin)
 void apply_ops(model::Model& m, const Cmd& c);
-// rank 0's payload of nbytes, to every rank (in pieces of 64 KiB, the bootstrap sockets' limit)
+// rank 0's payload of nbytes, to every rank
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
 model::Ctl to_ctl(const Cmd& c);
 

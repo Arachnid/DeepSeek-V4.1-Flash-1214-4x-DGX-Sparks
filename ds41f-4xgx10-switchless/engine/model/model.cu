@@ -584,6 +584,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     }
     {
       dsk::MoeWeights& m = w.moe;
+      m.experts = kExperts;
       const std::string e = p + "ffn.experts.";
       uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
       uint8_t* s1 = need(e + "w1.scale", DType::F8_E8M0, {kExperts, kInterPart, kDim / 32});
@@ -836,9 +837,11 @@ void Model::Impl::project(const bf16* stream, int L, int h, int R) {
 void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   project(x, L, 0, R);
-  // attn_norm + wq_a + wkv of this rank in one launch (CTA 0 also writes the normed input y);
+  // attn_norm + wq_a + wkv of this rank in one launch (optional BF16 copy from CTA 0);
   // the compressor's slice, then all into the full rows by one fused all-gather
   const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  static const bool skip_dead_y = parse_strict_int_env("DSGB10_SKIP_DEAD_Y", 1) != 0;
+  bf16* const attn_y = (!skip_dead_y || dumps || ncomp || idx_src(L)) ? y : nullptr;
   bf16* pqa = reinterpret_cast<bf16*>(pack);
   bf16* pkv = pqa + (size_t)R * kQaPart;
   float* pck = reinterpret_cast<float*>(pkv + (size_t)R * kKvPart);
@@ -851,25 +854,25 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqa, w.sqa, pqa + (size_t)r0 * kQaPart, kQaPart}, {w.wkv, w.skv, pkv + (size_t)r0 * kKvPart, kKvPart}};
       dsk::gemv_fp8_norm(yraw + (size_t)r0 * kDim, w.attn_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, 2, kDim, c8k, st,
-                         y + (size_t)r0 * kDim);
+                         attn_y ? attn_y + (size_t)r0 * kDim : nullptr);
     }
   } else if ((wx & 65) == 65) {  // exact wide: the 16-row GEMV's sums, one read of the weights
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
     dsk::gemv_fp8_rows(yq, ys, R, seg, 2, kDim, c8k, st);
   } else if (wx & 1) {  // exact: the 16-row GEMV in groups
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqa, w.sqa, pqa + (size_t)r0 * kQaPart, kQaPart}, {w.wkv, w.skv, pkv + (size_t)r0 * kKvPart, kKvPart}};
       dsk::gemv_fp8_multi(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), std::min(kDecodeRows, R - r0), g, 2, kDim, c8k, st);
     }
   } else if (wide) {
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(yq, ys, R, seg, 2, kDim, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: 9..16 rows: norm once, then the plain r16 GEMV (same bits)
-    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(c8k, R));
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, attn_y, yq, ys, st, norm_nt(c8k, R));
     dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);  // c8k: the fused call's split-K, same bits
   } else {
-    dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, y);
+    dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, attn_y);
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
   if (ncomp) {  // this rank's 128 rows of the compressor's wkv (and wgate)
@@ -1221,6 +1224,7 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
   in.nsess = 1;
   in.step = (uint32_t)n;
   in.sbatch = 0;
+  in.spec = ops::kSpecOff;
   return in;
 }
 
@@ -1295,6 +1299,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   in.nsess = b.nsess;
   in.step = (uint32_t)n;
   in.sbatch = 0;
+  in.spec = ops::kSpecOff;
   if (store) {
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;

@@ -81,6 +81,8 @@ void hash_positions(const HashMap& m, const int32_t* tokens, const uint8_t* live
     for (int s = 0; s < kMaxNgram; s++) {
       const int64_t src = pos - s < 0 ? 0 : pos - s;
       blocked = blocked || pos < s || (live && !live[src]) || tokens[src] < 0;  // < 0: an image span (vision)
+      if (!blocked && size_t(tokens[src]) >= m.token_map.size())
+        die("engram: token %d at position %lld outside map of size %zu", tokens[src], (long long)src, m.token_map.size());
       t[s] = blocked ? m.pad : m.token_map[tokens[src]];
     }
     for (int l = 0; l < kLayers; l++) {

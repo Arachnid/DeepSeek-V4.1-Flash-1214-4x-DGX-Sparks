@@ -1540,6 +1540,7 @@ Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
              f.u8(e + "w3.scale", up_s),          f.u8(e + "w2.weight", dn),          f.u8(e + "w2.scale", dn_s),
              f.u8(sh + "w1.weight", 576ull * kDim), f.u8(sh + "w1.scale", 18 * 160), f.u8(sh + "w3.weight", 576ull * kDim),
              f.u8(sh + "w3.scale", 18 * 160),     f.u8(sh + "w2.weight", 576ull * kDim), f.u8(sh + "w2.scale", 160 * 18)};
+    b.moe.experts = kExperts;
   }
   w.main_proj = f.u8("mtp.0.main_proj.weight", 1280ull * kMainK);
   w.main_proj_s = f.u8("mtp.0.main_proj.scale", 40 * 480);

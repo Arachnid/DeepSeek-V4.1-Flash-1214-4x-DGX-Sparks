@@ -73,7 +73,7 @@ L0 is the ring's bandwidth bottleneck: 12.25 GB/s per direction.
 
 **Region.** Each rank has one host region from `cuMemCreate` on the host NUMA node (2 MiB
 granules), mapped for the GPU and the CPU at the same address and registered with all four RDMA
-devices. Collective s uses buffer set p = s % 3 (`kSlots`); each set holds `send[p]`,
+devices. Collective s uses buffer set p = s % 6 (`kSlots`); each set holds `send[p]`,
 `from_prev[p]`, `from_next[p]` and `opp[p]` (cap bytes each) and eight 64-byte flags. The layout is identical on every rank, so a remote
 address is the peer's base plus the same offset. Kernels find rank k's contribution in `send`
 (their own), `from_prev`, `from_next` or `opp`.
@@ -102,29 +102,51 @@ neighbour and the two relayed halves (`wait_all`).
 and round once (bf16: round to nearest even). Every rank therefore holds bit-identical results, and
 a bulk all-reduce gives the same bits as an all-exchange one.
 
-**Flow control** needs no credits and no resets. Every rank runs the same collectives in the same
-order, and posts s only once it has (1) consumed s − 2 and (2) seen every rank's s − 1 arrive.
-Plain collectives consume s − 1 before they post s, which is stricter; the bulk all-reduce uses
-the slack to pipeline.
+**Flow control.** Every rank executes the same collective sequence. With Direct-MR depth
+`P = 3` and `S = kSlots = 6`, the GPU must have passed `wait_all(s − P)` before it writes
+sequence s, and finished all local reads through s − P before it posts s. The proxy sends
+doorbells in sequence even if the GPU finishes bands out of order.
 
-- A rank that writes s into a peer's buffer set (last used by s − 3) has seen the peer's s − 1,
-  which the peer posted only after consuming s − 3.
-- The opposite rank's `opp` buffer follows by the same argument, through the relaying neighbour.
-- The own send buffer is free again once the neighbours have consumed its last use, because our NIC
-  has then finished reading it.
-- The relay sources are the exception, because the NIC reads them asynchronously. A relay of s
-  towards prev is posted only after the relay of s − 1 towards next has completed (CQE), and vice
-  versa. Before next can write s + 3 into our `from_next` it must have consumed s + 1, which needs
-  our relay of s + 1 towards next, which we post only after our relay of s towards prev (the one
-  that reads `from_next`) has completed.
-- The own send buffer has readers inside the grid too. The pipelined reduce-scatters (the bulk
-  reduce-scatter, the all-to-all by rows, the MoE's combine) have each block read its part of the
-  own quarter as it reduces s, and write s + 2's send buffer (s − 1's) while s + 1 travels. Quarter k
-  sits at k × the piece's length, so with a shorter last piece one block's copy lands on another
-  block's part, and a block still reducing s − 1 would read the new piece. The copy therefore waits
-  until every block has posted s + 1 (`wait_posted`), which each does only after reducing s − 1.
-  The other kernels write only what the same block reads, or after a `wait_all` that every block
-  passes only after its reads.
+- For zero-based band g, the W2 epilogue waits for `rs_consumed ≥ max(0, g + 1 − P)`
+  after GEMM and before the first send-buffer store. The last RS block to finish each band
+  releases the count. That block must also arrive at the next band before its count can advance.
+  All tiles needed for the wait have already been assigned and the RS grid is resident.
+- Plain collectives consume s − 1 before writing s. Bulk kernels can pre-copy s after
+  `wait_all(s − 2)`, then post after s − 1 arrives and every block finishes s − 2.
+  A bulk reduction's `wait_posted` also protects against local blocks reading different
+  offsets when a short final piece changes the quarter stride.
+- At entry the router all-gather on the main stream or the joined second half-gather has
+  completed locally. The prep event orders the RS stream after that work. Even the last
+  of the first P writes therefore has the required wait. At exit the RS kernel finishes
+  all 20 bands and advances the sequence. The next Engram gather is ordered on that stream,
+  and the main stream waits for `ev_done`. Neither boundary assumes a global barrier.
+- Seeing s − P arrive implies **every peer** posted it, hence finished reading through
+  s − 2P. This protects the previous occupant s − S on every direct and relayed destination
+  when S ≥ 2P. The bound is tight. With all ranks done through t, one can post through t + P
+  and stall before reading t + 1. The others can finish through t + P and send through t + 2P.
+  With 2P − 1 slots that overwrites t + 1. The proxy can keep forwarding traffic while its
+  GPU stalls. The same argument gives four slots for P = 2.
+- A remote arrival alone does not retire a local NIC source. The proxy signals the last
+  WR of **each** send chain and publishes `sent[t % S] = t` after all its CQEs. Lane 7 of
+  `wait_all(t + S − P)` acquires that flag before the earliest possible write of t + S.
+  It polls alongside the arrival lanes. A loopback rank has no DMA source to protect.
+- A relay of t + 1 towards next requires the CQE for relay t towards prev, and vice versa.
+  Before next can overwrite the source of relay t in our `from_next`, it must have received
+  our reverse relay t + 1 since S − P ≥ 1. Opposite-direction ordering also means relay
+  t + 2 cannot start until t completes. Track a contiguous prefix since t + 1 can complete
+  before t when the PCI domain changes. A QP has at most S direct chains of up to four WRs
+  and two relays of up to two WRs, or 28 WRs against 2048 send and 4096 completion entries.
+  Each chain has at most three unsignaled WRs before its signaled tail.
+
+`comm/tests/peers_model.cpp` checks these dependencies over 20 bands with plain and pipelined
+kernels on either side. Acyclic event dependencies allow every legal interleaving to be
+checked by transitive closure. The model also explores relay posting and CQE delivery orders
+and checks that removing either completion guard exposes unsafe reuse.
+
+The bootstrap compares S in the existing mode word and rejects legacy peers. The region uses
+4 × S × cap bytes plus 512 bytes per slot, rounded up to the host allocation granularity.
+At the launcher's 16 MiB cap and 2 MiB granularity that is 386 MiB per ring, up from 194 MiB.
+The server sizes the session store after allocating the ring, so a memory-limited pool may shrink.
 
 **Sequence numbers live in device memory** (`ch.seq`). Kernels read `next_seq(ch)`, which is the
 last finished collective + 1, and the last block of `finish_grid` advances it. Graph replays

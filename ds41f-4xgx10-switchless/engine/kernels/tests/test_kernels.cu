@@ -239,6 +239,7 @@ static void test_moe() {
     return (const uint8_t*)t;
   };
   dsk::MoeWeights mw{};
+  mw.experts = E;
   tile4(w1, s1, E * I, D, mw.w1, mw.s1);
   tile4(w3, s3, E * I, D, mw.w3, mw.s3);
   tile4(w2, s2, E * D, I, mw.w2, mw.s2);
@@ -411,6 +412,25 @@ static void test_moe() {
              same_sel ? "equal" : "DIFFERS");
     }
   CUDA_CHECK(cudaDeviceSynchronize());
+  // No winning keys in row 0. Keep the sentinel visible and exclude it from both kinds of union.
+  CUDA_CHECK(cudaMemset(dl, 0xff, E * sizeof(float)));
+  auto* u = dev_alloc<dsk::RouteUnion>(1);
+  for (int m : {1, 8}) {
+    dsk::router_topk_union(dl, db, m, E, di1, dw1, u, 1.5f, 0);
+    dsk::MoeCfg cfg{};
+    cfg.compact = true, cfg.route_u = u;
+    dsk::moe(dq, dqs, m, di1, dw1, mw, ws, dy, cfg, 0);
+    dsk::moe_routed(dq, dqs, m, dl, db, E, 1.5f, mw, ws, dy2, {}, 0);
+    const auto picks = host(di1, 6);
+    const auto a = host(dy, (size_t)m * D), b = host(dy2, (size_t)m * D);
+    bool ok = host(u, 1)[0].bad == 1;
+    for (int id : picks) ok &= id == (1 << 30);
+    for (int i = 0; i < m * D; ++i)
+      ok &= i < D ? std::isnan(a[i]) && std::isnan(b[i]) : a[i] == b[i];
+    g_fail += !ok;
+    printf("  invalid router M=%d: %s\n", m, ok ? "ok" : "FAIL");
+  }
+  cudaFree(u);
   cudaFree(dl), cudaFree(db), cudaFree(dw1), cudaFree(dw2), cudaFree(di1), cudaFree(di2), cudaFree(dy2);
 }
 
@@ -1001,6 +1021,7 @@ static void test_prefill_moe() {
     wt = t, st = ts;
   };
   dsk::MoeWeights mw{};
+  mw.experts = E;
   tile4(w1, s1, E * I, D, mw.w1, mw.s1);
   tile4(w3, s3, E * I, D, mw.w3, mw.s3);
   tile4(w2, s2, E * D, I, mw.w2, mw.s2);
@@ -1089,6 +1110,44 @@ static void test_prefill_moe() {
     auto hy = host(dy, (size_t)M * D), hd = host(dy2, (size_t)M * D);
     check_f32_rows("vs decode moe(), 8-row steps", hy.data(), hd.data(), M, D, 1.0 / 64);
     cudaFree(wsd);
+  }
+  {  // One entirely invalid group, then a partial row with valid neighbours.
+    auto picks = host(didx, M * 6);
+    const auto ref = host(dy, (size_t)M * D);
+    const int invalid[] = {-1, E, 1 << 30};
+    for (int i = 0; i < 64 * 6 + 3; ++i) picks[i] = invalid[i % 3];
+    CUDA_CHECK(cudaMemcpy(didx, picks.data(), picks.size() * sizeof(int), cudaMemcpyHostToDevice));
+    for (int down : {1, 2}) {
+      dsk::PrefillTuning t;
+      t.down = down;
+      dsk::prefill_tuning(t);
+      CUDA_CHECK(cudaMemset(dy2, 0, (size_t)M * D * 4));
+      dsk::moe_prefill(a.q, a.s, M, didx, dwts, E, mw, ws, dy2, 0);
+      const auto got = host(dy2, (size_t)M * D);
+      bool ok = true;
+      for (int i = 0; i < 65 * D; ++i) ok &= std::isnan(got[i]);
+      ok &= !memcmp(got.data() + 65 * D, ref.data() + 65 * D, (size_t)(M - 65) * D * 4);
+      g_fail += !ok;
+      printf("  invalid prefill picks down=%d: %s\n", down, ok ? "ok" : "FAIL");
+      for (bool split : {false, true}) {
+        CUDA_CHECK(cudaMemset(dy2, 0, (size_t)M * D * 4));
+        dsk::MoePCfg cfg;
+        if (split) {
+          cfg.phases = 1 | 2 | 4;
+          dsk::moe_prefill(a.q, a.s, M, didx, dwts, E, mw, ws, nullptr, 0, cfg);
+          cfg.phases = 8 | 16;
+        }
+        cfg.col0 = 128, cfg.cols = 128;
+        dsk::moe_prefill(a.q, a.s, M, didx, dwts, E, mw, ws, dy2, 0, cfg);
+        const auto part = host(dy2, (size_t)M * D);
+        bool bounded = true;
+        for (int i = 0; i < M * D; ++i)
+          bounded &= i % D < 128 || i % D >= 256 ? part[i] == 0.f : i < 65 * D ? std::isnan(part[i]) : part[i] == got[i];
+        g_fail += !bounded;
+        printf("  invalid prefill column range down=%d split=%d: %s\n", down, split, bounded ? "ok" : "FAIL");
+      }
+    }
+    dsk::prefill_tuning({});
   }
   for (auto p : {mw.w1, mw.s1, mw.w3, mw.s3, mw.w2, mw.s2, mw.sh_w1, mw.sh_s1, mw.sh_w3, mw.sh_s3, mw.sh_w2, mw.sh_s2})
     cudaFree((void*)p);
@@ -1231,6 +1290,14 @@ static void test_rows16_gemv() {
           d8 += diff8(seg2[i].y, y8[i], m, seg2[i].N);
           dref += diffd(seg[i].y, seg2[i].y, (size_t)m * seg[i].N);
         }
+        // Omitting the BF16 copy must preserve standalone codes/scales and fused projection bits.
+        CUDA_CHECK(cudaMemset(q2, 0xFF, (size_t)m * K));
+        CUDA_CHECK(cudaMemset(s2, 0xFF, (size_t)m * K / 32));
+        dsk::rmsnorm(dx, dnw, m, K, 1e-20f, nullptr, q2, s2, 0, 32 * cfg.wn * cfg.wk);
+        dref += diffd(q1, q2, (size_t)m * K) + diffd(s1, s2, (size_t)m * K / 32);
+        for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg2[i].y, 0xFF, (size_t)m * seg2[i].N * 2));
+        dsk::gemv_fp8_norm(dx, dnw, 1e-20f, m, seg2, nseg, K, cfg, 0, nullptr);
+        for (int i = 0; i < nseg; ++i) dref += diffd(seg[i].y, seg2[i].y, (size_t)m * seg[i].N);
         char what[96];
         snprintf(what, sizeof what, "fp8 norm K=%d M=%d mt=%d wk=%d", K, m, cfg.mt, cfg.wk);
         verdict(what, d8, (long)dref);
@@ -1528,6 +1595,7 @@ static void test_rows16_moe() {
     return (const uint8_t*)t;
   };
   dsk::MoeWeights ref{};
+  ref.experts = E0;
   tile4(w1, s1, E0 * I, D, ref.w1, ref.s1);
   tile4(w3, s3, E0 * I, D, ref.w3, ref.s3);
   tile4(w2, s2, E0 * D, I, ref.w2, ref.s2);
@@ -1537,6 +1605,7 @@ static void test_rows16_moe() {
   constexpr int kPoolE = 128;
   const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
   dsk::MoeWeights pool = ref;  // already in the tiled layouts: random bytes in any layout are random
+  pool.experts = kPoolE;
   pool.w1 = dev_fill16(kPoolE * w13, 1), pool.s1 = dev_fill16(kPoolE * s13, 2, 118, 8);
   pool.w3 = dev_fill16(kPoolE * w13, 3), pool.s3 = dev_fill16(kPoolE * s13, 4, 118, 8);
   pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = dev_fill16(kPoolE * s2b, 6, 118, 8);
@@ -1721,6 +1790,7 @@ static void test_moe_code() {
     return (const uint8_t*)t;
   };
   dsk::MoeWeights ref{};
+  ref.experts = E0;
   tile4(w1, s1, E0 * I, D, ref.w1, ref.s1);
   tile4(w3, s3, E0 * I, D, ref.w3, ref.s3);
   tile4(w2, s2, E0 * D, I, ref.w2, ref.s2);
@@ -1744,6 +1814,7 @@ static void test_moe_code() {
     return (const uint8_t*)d;
   };
   dsk::MoeWeights pool = ref;  // the shared expert's stays
+  pool.experts = kPoolE;
   pool.w1 = dev_fill16(kPoolE * w13, 1), pool.s1 = synth(s13);
   pool.w3 = dev_fill16(kPoolE * w13, 3), pool.s3 = synth(s13);
   pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = synth(s2b);
@@ -2217,6 +2288,7 @@ static void test_rg() {
     constexpr int kPoolE = 128;
     const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
     dsk::MoeWeights pool{};
+    pool.experts = kPoolE;
     pool.sh_w1 = tile8(shw1, I, D), pool.sh_s1 = dev(shs1);
     pool.sh_w3 = tile8(shw3, I, D), pool.sh_s3 = dev(shs3);
     pool.sh_w2 = tile8(shw2, D, I), pool.sh_s2 = dev(shs2);
@@ -2303,6 +2375,14 @@ static void test_rg() {
         printf("  TIME %-14s M=%2d: wide moe_prefill %.3f (code %.3f) | 16-row groups %.3f | row-group gq2 %.3f gq4 %.3f code %.3f\n",
                rname[routing], m, tw, twc, tg, t2, t4, tc);
       }
+    }
+    // Duplicate expert within one row, on both sides of the 32-row mask boundary.
+    for (int m : {32, 64}) {
+      const int i = (m - 1) * 6;
+      CUDA_CHECK(cudaMemcpy(didx + i + 1, didx + i, sizeof(int), cudaMemcpyDeviceToDevice));
+      dsk::moe_rows(dq, dqs, m, didx, dwts, pool, wsr, y2, 0);
+      const auto row = host(y2 + (size_t)(m - 1) * D, D);
+      rg_verdict("moe duplicate pick", m, std::count_if(row.begin(), row.end(), [](float v) { return !std::isnan(v); }));
     }
     CUDA_CHECK(cudaDeviceSynchronize());
   }

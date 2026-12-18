@@ -2,6 +2,7 @@
 // One thread owns a ring. SQEs are used in ring order, so the SQ index array is the identity.
 #pragma once
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -96,8 +97,32 @@ class Uring {
     s->user_data = user_data;
   }
 
+  // Store only: a single issuer, no SQPOLL and no other queued SQEs.
+  // The kernel consumes the SQ synchronously inside enter. On a short
+  // submit retract only an unconsumed entry, never a pending demand read.
+  bool try_read_fixed(int file, void* buf, unsigned len, uint64_t off, uint64_t tag) {
+    const unsigned head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+    if (local_tail_ != head || published_ != head) return false;
+    auto* s = sqe();
+    if (!s) return false;
+    prep_read_fixed(s, file, buf, len, off, 0, tag);
+    s->flags |= IOSQE_ASYNC;
+    __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
+    const long n = syscall(__NR_io_uring_enter, fd_, 1, 0, 0, nullptr, 0);
+    if (n != 1 && __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE) == head) {
+      local_tail_ = head;
+      __atomic_store_n(sq_tail_, head, __ATOMIC_RELEASE);
+      return false;
+    }
+    published_ = local_tail_;
+    return true;
+  }
+
   // Publishes the queued SQEs and enters the kernel to submit them, optionally waiting for
   // `wait_nr` completions. Returns the number submitted.
+  // No SQPOLL: on a short submit the kernel head identifies the exact
+  // unconsumed suffix, even when enter returns a retryable error.
+  bool pending() const { return local_tail_ != published_; }
   int submit(unsigned wait_nr = 0) {
     const unsigned n = local_tail_ - published_;
     if (n) {
@@ -105,16 +130,26 @@ class Uring {
       published_ = local_tail_;
     }
     if (!n && !wait_nr) return 0;
-    for (;;) {
-      const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
-      if (r >= 0) return int(r);
-      if (errno == EINTR) continue;
-      if (errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
-      die("io_uring_enter: %s", strerror(errno));
-    }
+    const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
+    if (r != long(n)) published_ = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+    if (r >= 0) return int(r);
+    if (errno == EINTR || errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
+    die("io_uring_enter: %s", strerror(errno));
   }
   // Enters the kernel to run completion work without blocking.
-  void poll() { syscall(__NR_io_uring_enter, fd_, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0); }
+  void poll() {
+    if (syscall(__NR_io_uring_enter, fd_, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
+        errno != EINTR && errno != EAGAIN && errno != EBUSY)
+      die("io_uring_enter(GETEVENTS): %s", strerror(errno));
+    // Retryable errors return to the worker's deadline and shutdown checks.
+  }
+  void wait_for_events(int ms) {
+    pollfd p{fd_, POLLIN, 0};
+    const int rc = ::poll(&p, 1, ms);
+    if (rc < 0 && errno != EINTR) die("io_uring wait: %s", strerror(errno));
+    if (rc > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
+      die("io_uring wait: revents=%x", p.revents);
+  }
 
   unsigned cq_ready() const { return __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE) - *cq_head_; }
   const io_uring_cqe& cqe(unsigned i) const { return cqes_[(*cq_head_ + i) & cq_mask_]; }

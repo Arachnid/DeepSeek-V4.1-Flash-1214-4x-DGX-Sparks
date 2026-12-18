@@ -13,12 +13,13 @@
 //   comm::finish_grid(ch, s);                        // every block; the last one advances ch.seq
 //
 // Rules: collectives run in the same order on every rank; producer and consumer of one collective
-// read the same next_seq (so nothing may call finish_grid in between); a rank consumes s - 1 before
-// it posts s (or, at most, s - (kSlots - 1) after seeing s - 1 arrive, see ring.h); a block writes
-// send_buf(ch, s) only once every block of its grid is done reading s - kSlots there (wait_posted);
-// a kernel that waits must not have more blocks than can be resident at once (the last producer
+// read the same next_seq (so nothing may call finish_grid in between). Follow the write and post
+// bounds in ring.h. A block writes send_buf(ch, s) only once every block of its grid is done
+// reading s - kSlots there (wait_posted).
+// A kernel that waits must not have more blocks than can be resident at once (the last producer
 // block must run).
 #pragma once
+#include <bit>
 #include <cuda_bf16.h>
 #include <type_traits>
 
@@ -42,8 +43,14 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu(const unsigned long long* p) 
 __device__ __forceinline__ void st_release_gpu(unsigned long long* p, uint64_t v) {
   asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
-__device__ __forceinline__ void st_relaxed_sys_u32(uint32_t* p, uint32_t v) {
-  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+
+// Only the metadata shares a store. The proxy acquires seq before reading either field.
+__device__ __forceinline__ void publish(Flag* f, uint64_t s, uint32_t nbytes, Op op) {
+  static_assert(std::endian::native == std::endian::little);
+  static_assert(alignof(Flag) >= 8 && offsetof(Flag, nbytes) == 8 && offsetof(Flag, op) == 12);
+  const uint64_t meta = nbytes | (uint64_t(op) << 32);
+  asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(&f->nbytes), "l"(meta) : "memory");
+  st_release_sys(&f->seq, s);
 }
 
 // Sequence number of the collective about to run. Every block of the kernel reads the same value.
@@ -80,17 +87,13 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
         asm volatile("fence.acq_rel.sys;" ::: "memory");
       }
     }
-    if (last) {
-      Flag* f = ch.post[slot(s)];
-      st_relaxed_sys_u32(&f->nbytes, nbytes);
-      st_relaxed_sys_u32(&f->op, op);
-      st_release_sys(&f->seq, s);
-    }
+    if (last) publish(ch.post[slot(s)], s, nbytes, op);
   }
 }
 
 // Consumer: every block waits until the four contributions to collective s are complete. In block
-// 0, lanes 0-5 of the first warp each poll one arrival flag and lane 6 this rank's own doorbell, so
+// 0, lanes 0-5 of the first warp each poll one arrival flag, lane 6 polls this rank's own doorbell and
+// lane 7 checks send completion for s - kSendLag (network only). Thus
 // no block gets past wait_all(s) before every block of the grid has passed post_grid(s) (a grid
 // barrier, which kernels that run several collectives in a row rely on). Block 0 then passes the
 // news on through device memory, which the other blocks poll instead of host memory. Acquire loads
@@ -110,9 +113,18 @@ __device__ __forceinline__ void wait_all(const DevChannel& ch, uint64_t s, F bef
     if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) {
       const int lane = threadIdx.x;
       const uint64_t* f = lane < kNumWait ? &ch.wait[slot(s)][lane]->seq : lane == kNumWait ? &ch.post[slot(s)]->seq : nullptr;
-      bool ok = lane > kNumWait;
+      // A peer seeing data need not imply a local send completion. Retire the old
+      // source by the earliest wait on which its next writer can depend. No extra
+      // poll per W2 tile or per block. The first kSendLag sequences have no debt.
+      uint64_t expected = s;
+      if (lane == kNumWait + 1 && s > kSendLag) {
+        expected = s - kSendLag;
+        const Flag* sent = ch.sent[slot(expected)];
+        if (sent) f = &sent->seq;
+      }
+      bool ok = !f;
       while (!__all_sync(0xffffffffu, ok)) {
-        if (!ok) ok = ld_acquire_sys(f) == s;
+        if (!ok) ok = ld_acquire_sys(f) == expected;
       }
     }
     __syncthreads();
@@ -165,23 +177,33 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
   }
 }
 
-// Fixed-order sum of the 16-byte chunk at byte offset off: ((c0 + c1) + c2) + c3 in fp32.
+// Issue the independent reads together after wait_all. Keep the fold in rank order
+// ((c0 + c1) + c2) + c3 in fp32, starting with rank 0 even for signed zeros.
+__device__ __forceinline__ void load_ranks(const DevChannel& ch, uint64_t s, size_t off, uint4 (&v)[kRanks]) {
+#pragma unroll
+  for (int k = 0; k < kRanks; ++k) v[k] = ld_cv16(src(ch, s, k) + off);
+}
+
 __device__ __forceinline__ void sum8_bf16(const DevChannel& ch, uint64_t s, size_t off, float out[8]) {
-  bf16x8_to_f32(ld_cv16(src(ch, s, 0) + off), out);
+  uint4 v[kRanks];
+  load_ranks(ch, s, off, v);
+  bf16x8_to_f32(v[0], out);
 #pragma unroll
   for (int k = 1; k < kRanks; k++) {
     float f[8];
-    bf16x8_to_f32(ld_cv16(src(ch, s, k) + off), f);
+    bf16x8_to_f32(v[k], f);
 #pragma unroll
     for (int j = 0; j < 8; j++) out[j] += f[j];
   }
 }
 __device__ __forceinline__ float4 sum4_f32(const DevChannel& ch, uint64_t s, size_t off) {
-  uint4 v = ld_cv16(src(ch, s, 0) + off);
-  float4 a = make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
+  uint4 values[kRanks];
+  load_ranks(ch, s, off, values);
+  const uint4 first = values[0];
+  float4 a = make_float4(__uint_as_float(first.x), __uint_as_float(first.y), __uint_as_float(first.z), __uint_as_float(first.w));
 #pragma unroll
   for (int k = 1; k < kRanks; k++) {
-    v = ld_cv16(src(ch, s, k) + off);
+    const uint4 v = values[k];
     a.x += __uint_as_float(v.x);
     a.y += __uint_as_float(v.y);
     a.z += __uint_as_float(v.z);

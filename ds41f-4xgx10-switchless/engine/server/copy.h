@@ -30,12 +30,16 @@
 //   DSGB10_COPY_DELTA=1    copy drafts: a request's prompt goes to the other ranks from the first token their history of
 //                          the slot does not hold already (at most 3 before the restart point, as without copy
 //                          drafts), with a hash of what is not sent; 0 (default): from position 0
+//   DSGB10_COPY_SELF=1   also match this run's emitted tokens (default off)
+//   DSGB10_COPY_SAM=1    use suffix automata with three occurrence anchors (default off)
+//                         Both require COPY=1, COPY_SHARED=0, COPY_ROWS<=8, no relaxed acceptance.
 //   DSGB10_COPY_LOG=1      a line per request on rank 0's stderr
 #pragma once
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <vector>
 
 namespace srv {
@@ -43,6 +47,7 @@ namespace srv {
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
   int mintok = 0;
+  bool self = false, sam = false;
   int sw = 0, delta = 0;  // copy drafts
   static int env(const char* k, int d) {
     const char* v = getenv(k);
@@ -68,6 +73,12 @@ struct CopyKnobs {
       c.mintok = std::max(0, env("DSGB10_COPY_MINTOK", 0));
       c.sw = env("DSGB10_COPY_SW", 0) > 0;
       c.delta = env("DSGB10_COPY_DELTA", 0) > 0;
+      // Don't change the existing row budget. Only propose on the
+      // row-independent 1..8 decode bodies (docs/copy.md).
+      if (c.on && !c.shared && c.rows <= 8 && !getenv("DSGB10_RELAX") && !getenv("DSGB10_RELAX_P")) {
+        c.self = env("DSGB10_COPY_SELF", 0) > 0;
+        c.sam = env("DSGB10_COPY_SAM", 0) > 0;
+      }
       return c;
     }();
     return k;
@@ -134,16 +145,117 @@ class CopyIndex {
   int n_ = 0;
 };
 
+// An online suffix automaton. Each state represents substrings with
+// the same end positions. Splitting a state preserves its old anchors.
+// Only lengths up to kBack are queried, so updating anchors takes at
+// most kBack suffix links even for a reply of all one token.
+class CopySAM {
+  struct State {
+    int len = 0, link = -1;
+    int first = -1, previous = -1, latest = -1;
+    std::map<int32_t, int> edges;
+    int next(int32_t t) const {
+      const auto it = edges.find(t);
+      return it == edges.end() ? -1 : it->second;
+    }
+  };
+  std::vector<State> states;
+  int last = 0;
+
+ public:
+  void append(const int32_t* c, int end) {
+    if (states.empty()) states.emplace_back();
+    const int32_t t = c[end];
+    const int cur = (int)states.size();
+    states.emplace_back();
+    states[cur].len = end + 1;
+    int p = last;
+    while (p >= 0 && states[p].edges.emplace(t, cur).second) p = states[p].link;
+    if (p < 0) {
+      states[cur].link = 0;
+    } else {
+      const int q = states[p].next(t);
+      if (states[p].len + 1 == states[q].len) {
+        states[cur].link = q;
+      } else {
+        const int clone = (int)states.size();
+        states.push_back(states[q]);
+        states[clone].len = states[p].len + 1;
+        while (p >= 0 && states[p].next(t) == q) {
+          states[p].edges[t] = clone;
+          p = states[p].link;
+        }
+        states[q].link = states[cur].link = clone;
+      }
+    }
+    last = cur;
+    int v = 0;
+    for (int i = std::max(0, end + 1 - CopyIndex::kBack); i <= end; ++i) v = states[v].next(c[i]);
+    for (; v > 0; v = states[v].link) {
+      State& s = states[v];
+      if (s.first < 0) s.first = end;
+      s.previous = s.latest;
+      s.latest = end;
+    }
+  }
+
+  int find(const int32_t* c, int n, const int32_t* tail, int tn, int* len, int near) const {
+    *len = 0;
+    if (states.empty()) return -1;
+    int v = 0, l = 0;
+    for (int i = std::max(0, tn - CopyIndex::kBack); i < tn; ++i) {
+      if (tail[i] < 0) { v = l = 0; continue; }
+      while (v && states[v].next(tail[i]) < 0) {
+        v = states[v].link;
+        l = states[v].len;
+      }
+      const int next = states[v].next(tail[i]);
+      if (next >= 0) v = next, ++l;
+    }
+    while (l >= CopyIndex::kGram) {
+      const State& s = states[v];
+      int best = -1;
+      for (int end : {s.latest, s.previous, s.first}) {
+        if (end < l - 1 || end + 1 >= n || c[end + 1] < 0) continue;
+        // Prefer the latest occurrence, or the closest one at/after
+        // the previous cursor. Never offer the tail itself.
+        if (best < 0 || (near >= 0 && end + 1 >= near)) best = end + 1;
+      }
+      if (best >= 0) { *len = l; return best; }
+      v = s.link;
+      l = states[v].len;
+    }
+    return -1;
+  }
+};
+
 // A corpus and its index; a session slot's prompt is kept between requests and extended when the new one starts
 // with the old one (an agent's next turn).
 struct CopyCorpus {
   std::vector<int32_t> c;
   CopyIndex ix;
+  CopySAM sam;
+  // Bound per-slot automaton memory on long contexts. Larger corpora
+  // continue with the existing gram index over the entire sequence.
+  static constexpr size_t kSamLimit = 65536;
+  void extend(size_t keep) {
+    if (CopyKnobs::get().sam && c.size() <= kSamLimit) {
+      for (size_t i = keep; i < c.size(); ++i) sam.append(c.data(), (int)i);
+    } else {
+      if (keep <= kSamLimit) sam = {};
+      ix.extend(c.data(), (int)c.size());
+    }
+  }
+  int find(const int32_t* tail, int tn, int* len, int near) const {
+    if (CopyKnobs::get().sam && c.size() <= kSamLimit)
+      return sam.find(c.data(), (int)c.size(), tail, tn, len, near);
+    return ix.find(c.data(), tail, tn, (int)c.size(), len, near);
+  }
   void set(const int32_t* t, int n) {
     size_t keep = c.size();
-    if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, c.clear(), ix.clear();
+    if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, c.clear(), ix.clear(), sam = {};
     c.insert(c.end(), t + keep, t + n);
-    ix.extend(c.data(), n);
+    extend(keep);
   }
 };
 
@@ -151,11 +263,11 @@ struct CopyCorpus {
 // stands, how wide it may be, and its figures.
 struct CopySrc {
   const CopyCorpus* prompt = nullptr;
-  CopyCorpus pred;
+  CopyCorpus pred, generated;
   std::vector<int32_t> tail;  // the last tokens of the sequence (kBack at most are read)
-  int src = -1, sp = -1;      // the copy: source (0 prompt, 1 prediction) and the index of the token predicted next
+  int src = -1, sp = -1;      // the copy: source (0 prompt, 1 prediction, 2 generated) and the index of the token predicted next
   int mlen = 0;               // tokens in a row that matched behind it
-  int near[2] = {-1, -1};     // where the last copy of each source stood
+  int near[3] = {-1, -1, -1};     // where the last copy of each source stood
   int width = 0;              // drafts of the next copy step
   int idle = 0;               // steps without a copy since the last one
   int fails = 0;              // copies in a row that were not accepted whole (CopyKnobs::backoff)
@@ -166,18 +278,25 @@ struct CopySrc {
   // run starts from (at position n); pr: the prediction's tokens (may be empty)
   void init(const CopyCorpus* p, const int32_t* hist, int n, int32_t first, const std::vector<int32_t>& pr) {
     prompt = p;
-    pred.c.clear(), pred.ix.clear();
+    pred = {};
+    generated = {};
     if (!pr.empty()) pred.set(pr.data(), (int)pr.size());
     const int t = std::min(n, (int)CopyIndex::kBack);
     tail.assign(hist + n - t, hist + n);
     src = sp = -1, mlen = 0, idle = 0, fails = 0;
-    near[0] = near[1] = -1;
+    near[0] = near[1] = near[2] = -1;
     width = CopyKnobs::get().n0;
     feed(first);
   }
-  const CopyCorpus* corpus(int s) const { return s == 1 ? &pred : prompt; }
+  const CopyCorpus* corpus(int s) const { return s == 2 ? &generated : s == 1 ? &pred : prompt; }
   // a token the model wrote
   void feed(int32_t t) {
+    // feed() receives the initial real token and emitted samples only.
+    // Rejected rows never enter this index. A fresh run resets it.
+    if (CopyKnobs::get().self) {
+      generated.c.push_back(t);
+      generated.extend(generated.c.size() - 1);
+    }
     tail.push_back(t);
     if (tail.size() > 4096) tail.erase(tail.begin(), tail.end() - CopyIndex::kBack);
     if (sp >= 0) {
@@ -191,10 +310,15 @@ struct CopySrc {
     src = sp = -1, mlen = 0;
     int l0 = 0, l1 = 0;
     const int n = (int)tail.size();
-    const int a = prompt ? prompt->ix.find(prompt->c.data(), tail.data(), n, (int)prompt->c.size(), &l0, near[0]) : -1;
-    const int b = pred.c.empty() ? -1 : pred.ix.find(pred.c.data(), tail.data(), n, (int)pred.c.size(), &l1, near[1]);
+    const int a = prompt ? prompt->find(tail.data(), n, &l0, near[0]) : -1;
+    const int b = pred.c.empty() ? -1 : pred.find(tail.data(), n, &l1, near[1]);
     if (b >= 0 && l1 >= l0) src = 1, sp = b, mlen = l1;  // equal matches: the prediction
     else if (a >= 0) src = 0, sp = a, mlen = l0;
+    if (!generated.c.empty()) {
+      int l2 = 0;
+      const int g = generated.find(tail.data(), n, &l2, -1);
+      if (g >= 0 && (l2 > mlen || (l2 == mlen && src != 1))) src = 2, sp = g, mlen = l2;
+    }
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
   // the tokens predicted next, at most cap of them: how many

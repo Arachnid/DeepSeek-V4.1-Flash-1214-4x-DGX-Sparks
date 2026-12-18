@@ -129,7 +129,9 @@
 #include "engram/engram.h"
 #include "model/attic.h"
 #include "model/model.h"
+#include "model/spec_batch.h"
 #include "server/cmd.h"
+#include "server/copy.h"
 #include "server/golden.h"
 #include "server/serve.h"
 #include "weights/loader.h"
@@ -531,6 +533,47 @@ Args parse(int argc, char** argv) {
   return a;
 }
 
+// The command carries the per-request spec gate and sampling parameters. The
+// matcher and local acceptance overrides also decide which graph runs next.
+void check_copy_config(comm::Ring& ring, const Args& a) {
+  const auto& c = CopyKnobs::get();
+  auto number = [](const char* name, double fallback) {
+    const char* v = std::getenv(name);
+    return v ? std::atof(v) : fallback;
+  };
+  auto integer = [](const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    return v ? std::atoi(v) : fallback;
+  };
+  // Exchange only numeric values, never struct padding, pointers or rank-local logging.
+  const std::pair<const char*, double> fields[] = {
+      {"COPY", c.on}, {"COPY_SELF", c.self}, {"COPY_SAM", c.sam}, {"COPY_ROWS", c.rows},
+      {"COPY_SHARED", c.shared}, {"COPY_MATCH", c.match}, {"COPY_N0", c.n0}, {"COPY_RESET", c.reset},
+      {"COPY_MODE", c.mode}, {"COPY_ENTER", c.enter}, {"COPY_EXIT", c.exit}, {"COPY_BACKOFF", c.backoff},
+      {"COPY_MINTOK", c.mintok}, {"COPY_SW", c.sw}, {"COPY_DELTA", c.delta},
+      {"spec", a.spec}, {"slots", a.slots}, {"draft_rows", dspark::draft_rows()},
+      {"draft_rows_batch", dspark::draft_rows_batch()}, {"WIDE_S", integer("DSGB10_WIDE_S", 6)},
+      {"EXACT_SOLO", integer("DSGB10_EXACT_SOLO", 0) & ((1 << model::ops::kNumWideBuckets) - 1)},
+      {"BATCH_EXACT", integer("DSGB10_BATCH_EXACT", 1) != 0}, {"WIDE_EXACT", integer("DSGB10_WIDE_EXACT", 0)},
+      {"NORM_EXACT", integer("DSGB10_NORM_EXACT", 0) != 0}, {"BUDGET", integer("DSGB10_BUDGET", 0) > 0},
+      {"RELAX", number("DSGB10_RELAX", 0)}, {"RELAX_P", number("DSGB10_RELAX_P", 0)},
+      {"RELAX_THRESH", number("DSGB10_RELAX_THRESH", -1)}, {"CF_ALPHA", number("DSGB10_CF_ALPHA", 1)},
+      {"SOLO_NET", integer("DSGB10_SOLO_NET", 1)}, {"SOLO_LAMBDA_SCALE", number("DSGB10_SOLO_LAMBDA_SCALE", 0.95)},
+      {"BATCH_GATE", integer("DSGB10_BATCH_GATE", 1) != 0}, {"BATCH_GLOBAL", integer("DSGB10_BATCH_GLOBAL", 2)},
+      {"BATCH_ALLOC_V7", integer("DSGB10_BATCH_ALLOC_V7", 1) != 0},
+      {"BATCH_LAM_SCALE", number("DSGB10_BATCH_LAM_SCALE", 1)}, {"BATCH_DC", number("DSGB10_BATCH_DC", 2.5)}};
+  double mine[std::size(fields)], all[comm::kRanks][std::size(fields)];
+  for (size_t i = 0; i < std::size(fields); ++i) mine[i] = fields[i].second;
+  ring.allgather_host(mine, all, sizeof mine);
+  for (int r = 1; r < comm::kRanks; ++r)
+    for (size_t i = 0; i < std::size(fields); ++i) {
+      if (i && !all[0][0]) break;  // both disabled
+      if (std::memcmp(&all[0][i], &all[r][i], sizeof(double)))
+        die("rank %d: startup copy config mismatch for %s (rank 0 %.17g, rank %d %.17g)",
+            ring.rank(), fields[i].first, all[0][i], r, all[r][i]);
+    }
+}
+
 // What a kept session's state depends on besides the store's layout (state.cu checks that): this
 // binary's bytes, the weights' and the Engram files' paths, sizes and times, and the options that change
 // what a request computes. A start whose id differs from the stop's starts clean (a new build does).
@@ -652,6 +695,7 @@ int main(int argc, char** argv) {
             all_cfg[r].pf_segment, all_cfg[r].verified_publish);
     }
   }
+  check_copy_config(ring, a);
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;

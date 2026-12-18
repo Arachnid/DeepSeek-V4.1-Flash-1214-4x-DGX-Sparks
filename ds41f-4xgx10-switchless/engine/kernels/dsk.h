@@ -192,7 +192,7 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
-// with q/s non-null also act_quant(y) into them.
+// with q/s non-null also act_quant(y) into them. Pass y == nullptr for quantized output only.
 // threads (exact; 0: D / 8): the CTA's threads, a multiple of 32 up to 1024. A row's sum of squares is added in an
 // order set by the thread count (common.cuh rmsnorm_scale), so with the thread count of a fused kernel (32 * wn * wk of
 // its GemvCfg) the outputs are that kernel's normed rows bit for bit; with D / 8 the 1/rms may differ in its last bit.
@@ -202,6 +202,7 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
 // written by single-CTA router_topk_union() and read directly by moe_up / moe_down (skipping per-CTA build_union).
 struct alignas(16) RouteUnion {
   int n;
+  uint32_t bad;  // rows with missing experts, excluded from the compact fold
   int id[kMaxUnion];
   uint32_t rows[kMaxUnion];          // bit m: row m picked union expert u
   uint64_t ord_pk[kMaxUnion];        // 4 bits per row m (bits [4m..4m+3]): ascending-ID ordinal 0..5 of u in row m
@@ -261,6 +262,7 @@ struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
+  int experts = 0;  // decode requires the allocated stack depth, independent of bitmap capacity
 };
 
 struct MoeCfg {

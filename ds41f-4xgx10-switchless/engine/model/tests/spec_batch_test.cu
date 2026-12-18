@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "model/spec_batch.h"
+#include "server/copy.h"
 
 using namespace model;
 using namespace model::ops;
@@ -37,9 +38,55 @@ int lone_rows(int R, const int32_t* fb, const int32_t* tok, bool verify) {
   return n + 1;
 }
 
+// Check the generated source against an exhaustive backwards search.
+// Its newest occurrence is always the just-appended tail, so the next
+// most recent occurrence with a continuation must win.
+void check_copy() {
+  for (int alphabet : {1, 2, 7, 31}) {
+    srv::CopySAM sam;
+    std::vector<int32_t> seq;
+    uint32_t seed = 42;
+    for (int i = 0; i < 512; ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      seq.push_back((seed >> 16) % alphabet);
+      sam.append(seq.data(), i);
+      int len = 0, best = -1, longest = 0;
+      const int at = sam.find(seq.data(), i + 1, seq.data(), i + 1, &len, -1);
+      for (int j = i - 1; j >= 0; --j) {
+        int l = 0;
+        while (l <= j && l < srv::CopyIndex::kBack && seq[i - l] == seq[j - l]) ++l;
+        if (l >= srv::CopyIndex::kGram && l > longest) longest = l, best = j + 1;
+      }
+      check(at == best && len == longest, "SAM: longest earlier suffix, latest tie", i);
+    }
+  }
+  srv::CopyCorpus prompt;
+  const int32_t a[] = {1,2,3,4,5, 1,2,3,4,6, 1,2,3,4,7};
+  prompt.set(a, 15);
+  int len;
+  check(prompt.find(a, 4, &len, 4) == 4, "copy: first anchor", 0);
+  check(prompt.find(a, 4, &len, 9) == 9, "copy: previous anchor", 0);
+  check(prompt.find(a, 4, &len, -1) == 14, "copy: latest anchor", 0);
+  const int32_t fork[] = {7,6,5,4,3,2,1};
+  prompt.set(fork, 7);
+  check(prompt.find(a, 4, &len, -1) < 0, "copy: fork drops old matches", 0);
+  srv::CopySrc ranks[4];
+  for (int r = 0; r < 4; ++r) {
+    auto& src = ranks[r];
+    src.init(&prompt, fork, 7, a[0], {});
+    for (int j = 1; j < 9; ++j) src.feed(a[j]);
+    int32_t token = -1;
+    const int n = src.window(&token, 1);
+    check(srv::CopyKnobs::get().self ? (n == 1 && token == 5) : n == 0, "copy: private history", r);
+    src.init(&prompt, fork, 7, a[0], {});
+    check(!src.ready(1), "copy: restart drops generated suffixes", r);
+  }
+}
+
 }  // namespace
 
 int main() {
+  check_copy();
   constexpr int kIters = 20000;
   for (int it = 0; it < kIters; ++it) {
     StepIn d{};

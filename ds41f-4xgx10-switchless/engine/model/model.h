@@ -237,6 +237,8 @@ class Model {
   // The history and Engram lookups of a launched step whose tokens were left to the device (a verify
   // step: its positions and rows too, SampleOut::next_* of the step before it).
   void engram_late(int pos0, int R, const int32_t* tokens);
+  // Solo decode only, after wait(step) and the next step's demand lookup.
+  void engram_prefetch(uint64_t step, int slot, int pos, int rows);
   // A step of rows from several sessions (Batch; Options::slots > 1 for more than one): as launch(), with
   // each row in its own session's slot and Engram history, and each session's own sampling. Every row
   // computes what it would in a step of its session alone: the same tokens and logits, bit for bit.

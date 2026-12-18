@@ -12,6 +12,7 @@
 //    in fp32 and adds the shared expert (dense FP8 GEMMs) last, as the reference does. The routed
 //    scales from their 1-bit code when the weights carry it (dsk.h, ScaleCode), as in the decode.
 #include <algorithm>
+#include <cmath>
 
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
@@ -1025,9 +1026,11 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
   pdl_launch_dependents();
   pdl_wait();
   for (int i = e; i < ndone; i += 1024) done[i] = 0;
+  if (e == 0) ntiles[1] = 0;  // cursor for missing picks, outside all expert buckets
   __syncthreads();
   for (int i = e; i < P; i += 1024) {
     const int x = idx[i];
+    if (unsigned(x) >= unsigned(E)) continue;
     const unsigned peers = __match_any_sync(__activemask(), x);
     if (lane == __ffs(peers) - 1) atomicAdd(&sc[x], __popc(peers));
   }
@@ -1083,24 +1086,36 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
       tiles[tile_pos(snt[rank] + j, stot, ord)] = make_int4(e, ex + j * kTileRows, min(kTileRows, c - j * kTileRows), c);
 }
 
-__global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restrict__ wts, int n,
-                              const int* __restrict__ off, int* __restrict__ cursor, int* __restrict__ perm_tok,
-                              float* __restrict__ perm_w, int* __restrict__ pos_of) {
+__global__ void k_moe_scatter(MoePArgs a, bool fused) {
   pdl_launch_dependents();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
-  if (i >= n) return;
+  if (i >= a.M * kTopK) return;
   // one atomic per group of lanes with the same expert; a pick's place inside its bucket does not
   // change any result
-  const int e = idx[i];
+  const int e = a.idx[i];
+  if (unsigned(e) >= unsigned(a.E)) {
+    // off[E] counts valid picks. Give each missing pick a distinct unused output slot at
+    // the tail, never an expert. Keep the six-way combines complete and propagate NaNs.
+    const int pos = a.off[a.E] + atomicAdd(a.ntiles + 1, 1);
+    const int m = i / kTopK;
+    a.pos_of[i] = pos;
+    a.perm_tok[pos] = m;
+    for (int c = 0; c < kDimP; ++c) a.dout[(size_t)pos * kDimP + c] = __float2bfloat16_rn(NAN);
+    if (fused) {
+      const int ng = (a.M + kGroupRows - 1) / kGroupRows;
+      for (int cb = 0; cb < kColBlocks; ++cb) atomicAdd(a.done + cb * ng + m / kGroupRows, 1);
+    }
+    return;
+  }
   const unsigned peers = __match_any_sync(__activemask(), e);
   const int leader = __ffs(peers) - 1;
   int pos = 0;
-  if (lane == leader) pos = atomicAdd(&cursor[e], __popc(peers));
-  pos = off[e] + __shfl_sync(peers, pos, leader) + __popc(peers & ((1u << lane) - 1));
-  perm_tok[pos] = i / kTopK;
-  perm_w[pos] = wts[i];
-  pos_of[i] = pos;
+  if (lane == leader) pos = atomicAdd(&a.cursor[e], __popc(peers));
+  pos = a.off[e] + __shfl_sync(peers, pos, leader) + __popc(peers & ((1u << lane) - 1));
+  a.perm_tok[pos] = i / kTopK;
+  a.perm_w[pos] = a.wts[i];
+  a.pos_of[i] = pos;
 }
 
 // Each row's six bucket positions in ascending expert id (the order the combine sums them in).
@@ -1308,6 +1323,19 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
     a.hq[(size_t)(base + r) * kInterP + q * 64 + 32 * jb + lane] = (uint8_t)quant_e4m3(v, ex);
     if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + q * 2 + jb] = (uint8_t)ex;
   }
+}
+
+// Before fused down, done counts only missing picks in these columns. An
+// entirely missing group has no down CTA to trigger its combine.
+__global__ void k_moe_missing_groups(MoePArgs a) {
+  pdl_launch_dependents();
+  pdl_wait();
+  const int grp = blockIdx.x, first = grp * kGroupRows;
+  const int rows = min(kGroupRows, a.M - first);
+  if (a.done[a.cb0 * gridDim.x + grp] != rows * kTopK) return;
+  for (int r = first; r < first + rows; ++r)
+    for (int c = a.cb0 * 128 + threadIdx.x; c < (a.cb0 + a.ncb) * 128; c += blockDim.x)
+      a.y[(size_t)r * kDimP + c] = NAN;
 }
 
 // The fused combine for one (column block, row group) whose picks are all done: per row, the outputs
@@ -1809,7 +1837,7 @@ MoePWs carve(void* base, int M, int E) {
   w.cnt = reinterpret_cast<int*>(take(E * 4));
   w.off = reinterpret_cast<int*>(take((E + 1) * 4));
   w.cursor = reinterpret_cast<int*>(take(E * 4));
-  w.ntiles = reinterpret_cast<int*>(take(4));
+  w.ntiles = reinterpret_cast<int*>(take(8));  // tile count and missing-pick cursor
   w.done = reinterpret_cast<int*>(take((size_t)kColBlocks * ((M + kGroupRows - 1) / kGroupRows) * 4));
   w.tiles = reinterpret_cast<int4*>(take(maxt * 16));
   w.perm_tok = reinterpret_cast<int*>(take(P * 4));
@@ -2162,12 +2190,27 @@ __global__ void __launch_bounds__(256) k_moe_prep_p24a(const int* __restrict__ o
       const int o0 = off[e], cnt = off[e + 1] - o0;
       for (int m0 = 0; m0 < cnt; m0 += 128) tiles128[nt++] = make_int4(e, o0 + m0, min(128, cnt - m0), cnt);
     }
+    // The ticketed epilogue needs all six slots, even for an entirely invalid batch.
+    for (int i = off[E]; i < M * kTopK; i += 128)
+      tiles128[nt++] = make_int4(-1, i, min(128, M * kTopK - i), 0);
     *ntiles128 = nt;
     for (int i = 0; i < n_ctrs; ++i) work_ctr[i] = 0u;
   }
   if (tid < M) {
+    const int* pos = pos_srt + tid * kTopK;
+    bool missing = false;
+    if (off[E] != M * kTopK)
+      for (int j = 0; j < kTopK; ++j) missing |= pos[j] >= off[E];
 #pragma unroll
-    for (int k = 0; k < kTopK; ++k) perm_slot[pos_srt[tid * kTopK + k]] = (uint8_t)k;
+    for (int k = 0; k < kTopK; ++k) {
+      int slot = k;
+      if (missing) {
+        // Missing picks run last in tail order, including negative ids.
+        slot = 0;
+        for (int j = 0; j < kTopK; ++j) slot += pos[j] < pos[k];
+      }
+      perm_slot[pos[k]] = (uint8_t)slot;
+    }
   }
 }
 
@@ -2278,7 +2321,6 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
   constexpr int M_TILE = 128, N_TILE = 256, NS = kP2P, ST = 3;
   uint64_t s0_dmr = 0;
-  if constexpr (DMR) s0_dmr = comm::next_seq(ch);
   __shared__ bool sm_last_tile;
   __shared__ __align__(8) uint64_t tma_mbar[ST];
   extern __shared__ __align__(128) uint8_t dsm[];
@@ -2323,6 +2365,13 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const int tile_id = sm_tile_id;
     if (tile_id >= total_work) break;
 
+    // Only a CTA holding real work may sample ch.seq. Its band cannot be
+    // posted yet, so RS cannot advance the sequence during this load. A late
+    // CTA finding no work never races finish_grid on the other stream.
+    if constexpr (DMR) {
+      if (!s0_dmr) s0_dmr = comm::next_seq(ch);
+    }
+
     const int grp_span = nt * B;
     const int g_idx = (n_groups == 1) ? 0 : tile_id / grp_span;
     const int rem = tile_id - g_idx * grp_span;
@@ -2343,7 +2392,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const uint64_t pol_h = l2_policy(loc + 1 < cur_B ? 0 : 1);
 
     const uint8_t* hq_row = a.hq + (size_t)(base + (rA < rows ? rA : 0)) * kInterP + 16 * c16A;
-    const uint8_t* w2_base = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb256 * 16 + warp) * kP2P * 32 + lane) * 16;
+    const uint8_t* w2_base =
+        e < 0 ? nullptr : a.w.w2 + (size_t)e * kW2P + ((size_t)(cb256 * 16 + warp) * kP2P * 32 + lane) * 16;
 
     auto issue_stage = [&](int st, int p) {
       cp_async16<false>(smA0 + st * 8192 + swA_off, hq_row + p * 64, rA < rows, 0);
@@ -2358,6 +2408,15 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
       dsk::cp_async_commit();
     };
 
+    float acc[4][4][4];
+    if (e < 0) {  // missing picks: no weight loads, MMA or TMA barrier advances
+      if (tid < rows) {
+        sm_tok[tid] = __ldg(a.perm_tok + base + tid);
+        sm_slot[tid] = __ldg(perm_slot + base + tid);
+      }
+      for (int i = tid; i < rows * N_TILE; i += 512) sO[i] = __float2bfloat16_rn(NAN);
+      goto combine;
+    }
     // Prime first 2 stages into 3-stage ring while loading scales + metadata
     issue_stage(0, 0);
     issue_stage(1, 1);
@@ -2390,7 +2449,6 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
       }
     }
 
-    float acc[4][4][4];
     if (warp_active) {
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi)
@@ -2484,6 +2542,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         }
       }
     }
+  combine:
     __syncthreads();
     if (skip_epi) {
       // WRITE_DOUT probe: write 128 x 256 bf16 to a.dout[base+r][col_global..] with evict_first!
@@ -2506,10 +2565,15 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      if (g_idx >= 3) {
+      // B=1. Wait after GEMM, before any epilogue store (including padding).
+      // rs_consumed counts completed bands. The prior kernel drained locally,
+      // so for g_idx < P it already covers s-P. Thereafter every peer posted
+      // s-P and consumed through s-2P. Earlier tiles are already assigned.
+      constexpr int P = comm::kDmrDepth;
+      static_assert(comm::kSlots >= 2 * P, "Direct-MR needs two full windows");
+      if (g_idx >= P) {
         if (tid == 0) {
-          const uint32_t need = (uint32_t)(g_idx - 2);
-          while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
+          while (ld_acq_gpu_u32(rs_consumed) < (uint32_t)(g_idx - (P - 1))) __nanosleep(32u);
         }
         __syncthreads();
       }
@@ -2646,10 +2710,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         }
         if (tid == 0) {
           asm volatile("fence.acq_rel.sys;" ::: "memory");
-          comm::Flag* f = ch.post[comm::slot(s_dmr)];
-          comm::st_relaxed_sys_u32(&f->nbytes, (uint32_t)((size_t)4 * rq * N_TILE * 4));
-          comm::st_relaxed_sys_u32(&f->op, comm::kOpReduceScatter);
-          comm::st_release_sys(&f->seq, s_dmr);
+          comm::publish(ch.post[comm::slot(s_dmr)], s_dmr, (uint32_t)((size_t)4 * rq * N_TILE * 4), comm::kOpReduceScatter);
         }
       }
     }
@@ -2677,7 +2738,12 @@ __global__ void __launch_bounds__(256) k_rs_finish_bf16_all(comm::DevChannel ch,
     __syncthreads();
     if (threadIdx.x == 0) {
       asm volatile("fence.acq_rel.gpu;" ::: "memory");
-      if (atomicAdd(rs_arr + bi, 1u) == gridDim.x - 1) st_rel_gpu_u32(rs_consumed, (uint32_t)(bi + 1));
+      if (atomicAdd(rs_arr + bi, 1u) == gridDim.x - 1) {
+        // Acquire every CTA's reads before releasing the band to W2. This CTA
+        // must also arrive at bi+1, so the count can never go backwards.
+        fence_acq_rel_gpu();
+        st_rel_gpu_u32(rs_consumed, (uint32_t)(bi + 1));
+      }
     }
   }
   comm::finish_grid(ch, s0 + (uint64_t)(n_bands - 1));
@@ -3230,7 +3296,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaEventRecord(ev_done, cs));
 
-  // ONE single persistent W2 kernel across all 20 bands (zero inter-band grid barriers!)
+  // One persistent W2 grid. The next band's GEMM can overlap the previous reduction.
   fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
                                           tmW2, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
@@ -3282,8 +3348,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   if (cfg.phases & 1) {
     launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles,
                b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder);
-    launch_pdl(k_moe_scatter, dim3((P + 255) / 256), dim3(256), 0, st, true, idx, wts, P, (const int*)b.off,
-               b.cursor, b.perm_tok, b.perm_w, b.pos_of);
+    launch_pdl(k_moe_scatter, dim3((P + 255) / 256), dim3(256), 0, st, true, a, fused);
     if (!fused)
       launch_pdl(k_moe_sortpos, dim3((M + 255) / 256), dim3(256), 0, st, true, idx, (const int*)b.pos_of, M, b.pos_srt);
   }
@@ -3312,6 +3377,8 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
     return;
   }
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
+    if (fused && ncb > 0)
+      launch_pdl(k_moe_missing_groups, dim3(ndone / kColBlocks), dim3(256), 0, st, true, a);
     static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
     static const int pf_smg = std::getenv("DSGB10_PF_SMG") ? std::atoi(std::getenv("DSGB10_PF_SMG")) : 10;
     const int G = g_tune.dgrp >= 0 ? g_tune.dgrp

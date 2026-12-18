@@ -210,6 +210,7 @@ struct Bench {
     const size_t w13 = (size_t)576 * kD / 2, s13 = (size_t)576 * kD / 32, w2 = (size_t)kD * 576 / 2,
                  s2 = (size_t)kD * 576 / 32;
     dsk::MoeWeights base{};
+    base.experts = kNE;
     base.w1 = dev_bytes(kNE * w13, 0xFF, 0), base.s1 = dev_bytes(kNE * s13, 7, 120);
     base.w3 = dev_bytes(kNE * w13, 0xFF, 0), base.s3 = dev_bytes(kNE * s13, 7, 120);
     base.w2 = dev_bytes(kNE * w2, 0xFF, 0), base.s2 = dev_bytes(kNE * s2, 7, 120);

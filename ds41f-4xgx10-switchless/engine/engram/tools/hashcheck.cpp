@@ -12,9 +12,23 @@
 
 using namespace engram;
 
+// A masked, out-of-range token and a negative image marker both block the entire look-back.
+static void check_boundary(const HashMap& m) {
+  if (m.token_map.empty() || m.token_map.size() > INT32_MAX) die("unexpected token map size");
+  const int32_t end = int32_t(m.token_map.size());
+  int32_t tok[] = {end, end, end - 1};
+  const uint8_t live[] = {1, 0, 1};
+  uint32_t masked[kLayers * kCols], image[kLayers * kCols];
+  hash_positions(m, tok, live, 2, 1, masked);
+  tok[1] = -1;
+  hash_positions(m, tok, nullptr, 2, 1, image);
+  if (std::memcmp(masked, image, sizeof(image))) die("masked and negative look-back differ");
+}
+
 int main(int argc, char** argv) {
   if (argc != 3) die("usage: %s <engram_hashmap.bin> <hash_cases.bin>", argv[0]);
   const HashMap m = HashMap::load(argv[1]);
+  check_boundary(m);
   std::printf("hash map: %lld tokens -> %lld compressed ids, pad %lld, layers %lld,%lld; primes and offsets check\n",
               (long long)m.n_tokens, (long long)m.vocab, (long long)m.pad, (long long)m.layer_ids[0],
               (long long)m.layer_ids[1]);

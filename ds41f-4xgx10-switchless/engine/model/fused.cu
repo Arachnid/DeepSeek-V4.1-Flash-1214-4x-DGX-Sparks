@@ -222,6 +222,8 @@ __global__ void __launch_bounds__(256) k_allgather_attn(comm::DevChannel ch, con
     reinterpret_cast<float*>(sb + per_rank)[gi] = v < 25 ? chunk_sum(chunks, nchunks, R, gi / kMixStride, v) : 0.f;
   }
   comm::post_grid(ch, s, per_rank + (chunks ? (uint32_t)R * kMixStride * 4 : 0));
+  // All four CTAs have to post before wait_all can complete. Keep the existing overlap
+  // until a post-wait PDL trigger is tested with rank skew and concurrent streams.
   launch_dependents();
   comm::wait_all(ch, s);
   const int k = blockIdx.x;

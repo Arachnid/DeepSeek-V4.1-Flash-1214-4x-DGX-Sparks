@@ -145,6 +145,11 @@ void index_score(const IndexQ& q, const int* pos, int rows, int ratio, IndexKeys
 // From a scan's keys: positions. From block maxima (pool = true): block indices.
 void index_topk(const uint16_t* keys, int keys_stride, const int* pos, int rows, int ratio, const IndexScan& scan,
                 int max_scan, bool pool, int kmax, int* out_pos, uint16_t* out_key, int out_stride, cudaStream_t s);
+// Dense prefill, with precomputed nonzero-key counts [rows][2048] and
+// unpinned maxima [rows][keys_stride/8]. Same output and tie rule as index_topk.
+void index_topk_hist(const uint16_t* keys, int keys_stride, const int* pos, int rows, int ratio,
+                     const uint32_t* hist, const uint16_t* maxima, int kmax, int* out_pos, uint16_t* out_key,
+                     cudaStream_t s);
 // The same selection over gathered candidates: cand_pos/cand_key [rows][n] (each part's list in rank
 // order, so positions ascend), e.g. 4 ranks x 512 positions or 4 x 2048 pool blocks.
 void index_merge(const int* cand_pos, const uint16_t* cand_key, int n, int rows, int kmax, int* out_pos,
