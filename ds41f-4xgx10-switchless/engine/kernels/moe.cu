@@ -16,6 +16,7 @@
 #include "kernels/dsk.h"
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <type_traits>
 
@@ -67,9 +68,12 @@ struct Params {
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
+// Never index the masks with a missing pick. Carry bad rows through to the down kernel's
+// output as NaNs for the sampler's numerical check, even if the entire union is empty.
 template <int RB, bool FusedRouter = true>
 struct Union {
   int n;
+  uint32_t bad;  // one bit per row with an invalid pick
   int id[RB * kTopK];
   uint32_t rows[RB * kTopK];  // bit m: row m picked it
   float rw[RB * kTopK][RB];
@@ -85,6 +89,7 @@ struct Union {
 template <int RB, bool FusedRouter = true>
 __device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
   const int tid = threadIdx.x, ne = M * kTopK;
+  if (tid == 0) U.bad = 0;
   if (tid < kMaskWords) U.mask[tid] = 0;
   if (tid < RB * kTopK) U.rows[tid] = 0;
   if constexpr (FusedRouter) {
@@ -101,7 +106,7 @@ __device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
         int id;
         float w;
         router_row(a.logits + (size_t)r * a.E, b, a.E, a.route_scale, id, w);
-        if ((tid & 31) < a.oea_k0) atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
+        if ((tid & 31) < a.oea_k0 && unsigned(id) < unsigned(a.E)) atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
       }
       __syncthreads();
     }
@@ -130,7 +135,8 @@ __device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
       id = __ldcg(a.idx + tid);
       w = __ldcg(a.wts + tid);
     }
-    atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    if (unsigned(id) < unsigned(a.E)) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    else atomicOr(&U.bad, 1u << (tid / kTopK));
   }
   __syncthreads();
   if (tid < 32) {
@@ -144,7 +150,7 @@ __device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
     if (tid == 31) U.n = incl;
   }
   __syncthreads();
-  if (tid < ne) {
+  if (tid < ne && unsigned(id) < unsigned(a.E)) {
     int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     int m = tid / kTopK;
     U.id[r] = id;
@@ -1067,7 +1073,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
     for (int u = 0; u < U.n; ++u)
       if (U.rows[u] >> m & 1) v += __bfloat162float(outs[((size_t)u * M + m) * (16 * R) + r]);
     v += __bfloat162float(outs[((size_t)U.n * M + m) * (16 * R) + r]);
-    a.y[(size_t)m * kDim + 16 * tile0 + r] = v;
+    a.y[(size_t)m * kDim + 16 * tile0 + r] = (U.bad >> m & 1) ? NAN : v;
   }
 }
 
@@ -1269,7 +1275,8 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   for (int j = 0; j < kOut; ++j) {
     const int o = threadIdx.x + 32 * W * j;
     if (o >= M * 16 * R) break;
-    a.y[(size_t)(o / (16 * R)) * kDim + 16 * tile0 + o % (16 * R)] = v[j];
+    const int m = o / (16 * R);
+    a.y[(size_t)m * kDim + 16 * tile0 + o % (16 * R)] = (U.bad >> m & 1) ? NAN : v[j];
   }
 }
 
@@ -1278,6 +1285,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
 template <int RB, int K = kTopK>
 struct UnionDown {
   int n;
+  uint32_t bad;  // one bit per row with an invalid pick
   int id[RB * K];
   uint32_t rows[RB * K];         // bit m: row m picked expert u
   uint8_t ordinal[RB * K][RB];   // ascending expert-ID slot 0..K-1 for (u, m)
@@ -1289,6 +1297,7 @@ struct UnionDown {
 template <int RB, int K = kTopK>
 __device__ void build_union_down(UnionDown<RB, K>& U, const Params& a, int M) {
   const int tid = threadIdx.x, ne = M * K;
+  if (tid == 0) U.bad = 0;
   if (tid < kMaskWords) U.mask[tid] = 0;
   if (tid < RB * K) U.rows[tid] = 0;
   __syncthreads();
@@ -1296,8 +1305,9 @@ __device__ void build_union_down(UnionDown<RB, K>& U, const Params& a, int M) {
   if (tid < ne) {
     const int m = tid / K, k = tid % K;
     id = __ldcg(a.idx + m * kTopK + k);
-    U.row_ids[m][k] = (uint16_t)id;
-    atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    U.row_ids[m][k] = unsigned(id) < unsigned(a.E) ? id : a.E;
+    if (unsigned(id) < unsigned(a.E)) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    else atomicOr(&U.bad, 1u << m);
   }
   __syncthreads();
   if (tid < 32) {
@@ -1311,7 +1321,7 @@ __device__ void build_union_down(UnionDown<RB, K>& U, const Params& a, int M) {
     if (tid == 31) U.n = incl;
   }
   __syncthreads();
-  if (tid < ne) {
+  if (tid < ne && unsigned(id) < unsigned(a.E)) {
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = tid / K;
     U.id[r] = id;
@@ -1333,6 +1343,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   constexpr int kCols = 16 * R, kStride = kCols + 2;
   struct PreCache {
     int n;
+    uint32_t bad;  // one bit per row with an invalid pick
     int id[kLowRows * K];
     uint32_t rows[kLowRows * K];
     uint32_t ord[kLowRows * K];  // low 32 bits of ord_pk (8 rows * 4 bits)
@@ -1355,7 +1366,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   if constexpr (PreUnion) {
     const int un = __ldcg(&a.u->n);
-    if (threadIdx.x == 0) U.n = un;
+    if (threadIdx.x == 0) U.n = un, U.bad = __ldcg(&a.u->bad);
     for (int i = threadIdx.x; i < un; i += blockDim.x) {
       U.id[i] = __ldcg(&a.u->id[i]);
       U.rows[i] = __ldcg(&a.u->rows[i]);
@@ -1516,6 +1527,10 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
     if constexpr (kOverlap) {
       if (int(blockIdx.x) == kLastCta && r < kOverlapCols) continue;
     }
+    if (U.bad >> m & 1) {  // at least one compact slot was never written
+      a.y[(size_t)m * kDim + 16 * tile0 + r] = NAN;
+      continue;
+    }
     float v = 0.f;
 #pragma unroll
     for (int s = 0; s <= K; ++s) v += __bfloat162float(outs[m][s][r]);
@@ -1531,6 +1546,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
   constexpr int RB = kMaxRows, kCols = 16 * R, kStride = kCols + 2;
   struct PreCache16 {
     int n;
+    uint32_t bad;  // one bit per row with an invalid pick
     int id[RB * K];
     uint32_t rows[RB * K];
     uint64_t ord[RB * K];
@@ -1553,7 +1569,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   if constexpr (PreUnion) {
     const int un = __ldcg(&a.u->n);
-    if (threadIdx.x == 0) U.n = un;
+    if (threadIdx.x == 0) U.n = un, U.bad = __ldcg(&a.u->bad);
     for (int i = threadIdx.x; i < un; i += blockDim.x) {
       U.id[i] = __ldcg(&a.u->id[i]);
       U.rows[i] = __ldcg(&a.u->rows[i]);
@@ -1734,6 +1750,10 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
     if constexpr (kOverlap) {
       if (int(blockIdx.x) == kLastCta && r < kOverlapCols) continue;
     }
+    if (U.bad >> m & 1) {  // at least one compact slot was never written
+      a.y[(size_t)m * kDim + 16 * tile0 + r] = NAN;
+      continue;
+    }
     float v = 0.f;
 #pragma unroll
     for (int s = 0; s <= K; ++s) v += __bfloat162float(outs[m][s][r]);
@@ -1754,6 +1774,7 @@ constexpr int kWRows = 64, kWPicks = kWRows * kTopK;
 
 struct UnionW {
   int n;                                 // experts in the union
+  unsigned long long bad;  // one bit per row with an invalid pick
   int id[kWPicks];                       // sorted
   int off[kWPicks + 1];                  // expert r's picks: pk[off[r] .. off[r + 1])
   uint16_t pk[kWPicks];                  // pick indices (row * 6 + k) by expert, rows ascending
@@ -1768,6 +1789,7 @@ struct UnionW {
 template <bool DraftTop3 = false>
 __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
+  if (tid == 0) U.bad = 0;
   if (tid < kMaskWords) U.mask[tid] = 0;
   for (int i = tid; i < kWPicks; i += nt) U.rlo[i] = 0, U.rhi[i] = 0, U.off[i + 1] = 0;
   if (tid == 0) U.off[0] = 0;
@@ -1776,7 +1798,8 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
     if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
     U.w[i] = __ldcg(a.wts + i);
-    atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    if (unsigned(id) < unsigned(a.E)) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    else atomicOr(&U.bad, 1ull << (i / kTopK));
   }
   __syncthreads();
   if (tid < 32) {
@@ -1793,6 +1816,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   for (int i = tid; i < ne; i += nt) {
     if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
+    if (unsigned(id) >= unsigned(a.E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     U.id[r] = id;
@@ -1807,6 +1831,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   for (int i = tid; i < ne; i += nt) {
     if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
+    if (unsigned(id) >= unsigned(a.E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const int below = m < 32 ? __popc(U.rlo[r] & ((1u << m) - 1)) : __popc(U.rlo[r]) + __popc(U.rhi[r] & ((1u << (m - 32)) - 1));
@@ -2235,7 +2260,8 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   for (int j = 0; j < kOut; ++j) {
     const int o = threadIdx.x + 32 * W * j;
     if (o >= M * 16 * R) break;
-    a.y[(size_t)(o / (16 * R)) * kDim + 16 * tile0 + o % (16 * R)] = v[j];
+    const int m = o / (16 * R);
+    a.y[(size_t)m * kDim + 16 * tile0 + o % (16 * R)] = (U.bad >> m & 1) ? NAN : v[j];
   }
 }
 
@@ -2245,6 +2271,7 @@ constexpr int kWRows32 = 32, kWPicks32 = kWRows32 * kTopK;
 
 struct UnionW32 {
   int n;
+  uint32_t bad;  // one bit per row with an invalid pick
   int id[kWPicks32];
   int off[kWPicks32 + 1];
   uint16_t pk[kWPicks32];
@@ -2258,6 +2285,7 @@ template <bool DraftTop3 = false>
 __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   constexpr int K = DraftTop3 ? 3 : kTopK;
   const int tid = threadIdx.x, nt = blockDim.x, ne = M * kTopK;
+  if (tid == 0) U.bad = 0;
   if (tid < kMaskWords) U.mask[tid] = 0;
   for (int i = tid; i < kWPicks32; i += nt) U.rlo[i] = 0, U.off[i + 1] = 0;
   if (tid == 0) U.off[0] = 0;
@@ -2265,7 +2293,8 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   for (int i = tid; i < ne; i += nt) {
     if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
-    atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    if (unsigned(id) < unsigned(a.E)) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    else atomicOr(&U.bad, 1u << (i / kTopK));
   }
   if (tid < M) {
     int e[K];
@@ -2295,6 +2324,7 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   for (int i = tid; i < ne; i += nt) {
     if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
+    if (unsigned(id) >= unsigned(a.E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     U.id[r] = id;
@@ -2308,6 +2338,7 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
   for (int i = tid; i < ne; i += nt) {
     if constexpr (DraftTop3) if (i % kTopK >= 3) continue;
     const int id = __ldcg(a.idx + i);
+    if (unsigned(id) >= unsigned(a.E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const int below = __popc(U.rlo[r] & ((1u << m) - 1));
@@ -2507,6 +2538,10 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact32(Par
     const int m = o / kCols, col = o % kCols;
     if constexpr (kOverlap) {
       if (int(blockIdx.x) == kLastCta && col < kOverlapCols) continue;
+    }
+    if (U.bad >> m & 1) {  // at least one compact slot was never written
+      a.y[(size_t)m * kDim + 16 * tile0 + col] = NAN;
+      continue;
     }
     float x = 0.f;
 #pragma unroll
@@ -2867,9 +2902,9 @@ void run_moe(const Params& p, MoeCfg cfg, cudaStream_t st) {
 
 void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
          float* y, MoeCfg cfg, cudaStream_t st) {
-  if (M < 1 || M > kMaxRows) die("moe: M=%d", M);
+  if (M < 1 || M > kMaxRows || w.experts < 1 || w.experts > 512) die("moe: M=%d E=%d", M, w.experts);
   uint8_t* hq = static_cast<uint8_t*>(ws);
-  Params p{xq, xs, idx, wts, M, w, hq, hq + moe_hs_offset(M), y};
+  Params p{xq, xs, idx, wts, M, w, hq, hq + moe_hs_offset(M), y, nullptr, nullptr, w.experts};
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
   p.u = cfg.route_u;
   run_moe(p, cfg, st);
@@ -2937,9 +2972,9 @@ void moe_init() {
 
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq, bool top3) {
-  if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
+  if (M < 1 || M > kWRows || w.experts < 1 || w.experts > 512) die("moe_rows: M=%d E=%d", M, w.experts);
   uint8_t* hq = static_cast<uint8_t*>(ws);
-  Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
+  Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y, nullptr, nullptr, w.experts};
   if (top3) run_moe_rows<true>(p, M, w, st, gq);
   else run_moe_rows<false>(p, M, w, st, gq);
 }

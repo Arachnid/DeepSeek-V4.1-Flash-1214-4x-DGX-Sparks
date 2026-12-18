@@ -584,6 +584,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     }
     {
       dsk::MoeWeights& m = w.moe;
+      m.experts = kExperts;
       const std::string e = p + "ffn.experts.";
       uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
       uint8_t* s1 = need(e + "w1.scale", DType::F8_E8M0, {kExperts, kInterPart, kDim / 32});

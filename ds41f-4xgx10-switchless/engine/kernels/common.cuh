@@ -385,7 +385,8 @@ __device__ __forceinline__ void router_row_oea(const float* logits, const float*
   for (int k = 0; k < k0; ++k) cid[n] = ids[k], cs[n] = scs[k], ++n, used |= 1u << k;
   for (int k = k0; k < kp && n < kTopK; ++k) {
     const int e = ids[k];
-    if (e < E && (cmask[e >> 5] >> (e & 31) & 1u)) cid[n] = e, cs[n] = scs[k], ++n, used |= 1u << k;
+    if (unsigned(e) < unsigned(E) && (cmask[e >> 5] >> (e & 31) & 1u))
+      cid[n] = e, cs[n] = scs[k], ++n, used |= 1u << k;
   }
   for (int k = k0; k < kp && n < kTopK; ++k)
     if (!(used >> k & 1u)) cid[n] = ids[k], cs[n] = scs[k], ++n;

@@ -57,7 +57,7 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
     int id;
     float w;
     router_row(logits + (size_t)r * E, b, E, route_scale, id, w);
-    if (lane < k0) atomicOr(&cmask[id >> 5], 1u << (id & 31));
+    if (lane < k0 && unsigned(id) < unsigned(E)) atomicOr(&cmask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
   for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
@@ -92,10 +92,12 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
 #pragma unroll
     for (int j = 0; j < kTopK; ++j) {
       const int oid = __shfl_sync(0xffffffffu, id, j);
-      ord += (oid < id);
+      ord += (unsigned(oid) < unsigned(id));
     }
-    if (lane == 0) u->n = kTopK;
-    if (lane < kTopK) {
+    const bool valid = lane < kTopK && unsigned(id) < unsigned(E);
+    const int n = __popc(__ballot_sync(0xffffffffu, valid));
+    if (lane == 0) u->n = n, u->bad = n != kTopK;
+    if (valid) {
       u->id[ord] = id;
       u->rows[ord] = 1u;
       u->ord_pk[ord] = (uint64_t)ord;
@@ -110,6 +112,8 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
   __shared__ uint32_t s_ord_hi[kMaxUnion];
   __shared__ uint16_t row_ids[kMaxRows][kTopK];
   __shared__ int s_n;
+  __shared__ uint32_t bad;
+  if (tid == 0) bad = 0;
   const int ne = M * kTopK;
   for (int i = tid; i < 16; i += blockDim.x) mask[i] = 0;
   for (int i = tid; i < ne; i += blockDim.x) s_rows[i] = 0, s_ord_lo[i] = 0, s_ord_hi[i] = 0;
@@ -122,8 +126,9 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
     if (lane < kTopK) {
       idx[warp * kTopK + lane] = id;
       wts[warp * kTopK + lane] = wv;
-      row_ids[warp][lane] = (uint16_t)id;
-      atomicOr(&mask[id >> 5], 1u << (id & 31));
+      row_ids[warp][lane] = unsigned(id) < unsigned(E) ? id : E;
+      if (unsigned(id) < unsigned(E)) atomicOr(&mask[id >> 5], 1u << (id & 31));
+      else atomicOr(&bad, 1u << warp);
     }
   }
   __syncthreads();
@@ -135,10 +140,10 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
       if (lane >= o) incl += v;
     }
     if (lane < 16) pre[lane] = incl - c;
-    if (lane == 31) s_n = incl, u->n = incl;
+    if (lane == 31) s_n = incl, u->n = incl, u->bad = bad;
   }
   __syncthreads();
-  if (warp < M && lane < kTopK) {
+  if (warp < M && lane < kTopK && unsigned(id) < unsigned(E)) {
     const int r = pre[id >> 5] + __popc(mask[id >> 5] & ((1u << (id & 31)) - 1));
     int ord = 0;
 #pragma unroll

@@ -411,6 +411,26 @@ static void test_moe() {
              same_sel ? "equal" : "DIFFERS");
     }
   CUDA_CHECK(cudaDeviceSynchronize());
+  // No winning keys in row 0. Keep the sentinel visible and exclude it from both kinds of union.
+  CUDA_CHECK(cudaMemset(dl, 0xff, E * sizeof(float)));
+  auto* u = dev_alloc<dsk::RouteUnion>(1);
+  mw.experts = E;
+  for (int m : {1, 8}) {
+    dsk::router_topk_union(dl, db, m, E, di1, dw1, u, 1.5f, 0);
+    dsk::MoeCfg cfg{};
+    cfg.compact = true, cfg.route_u = u;
+    dsk::moe(dq, dqs, m, di1, dw1, mw, ws, dy, cfg, 0);
+    dsk::moe_routed(dq, dqs, m, dl, db, E, 1.5f, mw, ws, dy2, {}, 0);
+    const auto picks = host(di1, 6);
+    const auto a = host(dy, (size_t)m * D), b = host(dy2, (size_t)m * D);
+    bool ok = host(u, 1)[0].bad == 1;
+    for (int id : picks) ok &= id == (1 << 30);
+    for (int i = 0; i < m * D; ++i)
+      ok &= i < D ? std::isnan(a[i]) && std::isnan(b[i]) : a[i] == b[i];
+    g_fail += !ok;
+    printf("  invalid router M=%d: %s\n", m, ok ? "ok" : "FAIL");
+  }
+  cudaFree(u);
   cudaFree(dl), cudaFree(db), cudaFree(dw1), cudaFree(dw2), cudaFree(di1), cudaFree(di2), cudaFree(dy2);
 }
 

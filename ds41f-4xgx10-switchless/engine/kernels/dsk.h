@@ -202,6 +202,7 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
 // written by single-CTA router_topk_union() and read directly by moe_up / moe_down (skipping per-CTA build_union).
 struct alignas(16) RouteUnion {
   int n;
+  uint32_t bad;  // rows with missing experts, excluded from the compact fold
   int id[kMaxUnion];
   uint32_t rows[kMaxUnion];          // bit m: row m picked union expert u
   uint64_t ord_pk[kMaxUnion];        // 4 bits per row m (bits [4m..4m+3]): ascending-ID ordinal 0..5 of u in row m
@@ -261,6 +262,7 @@ struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
+  int experts = 512;  // bounds for decode with externally supplied picks (default: bitmap capacity)
 };
 
 struct MoeCfg {
