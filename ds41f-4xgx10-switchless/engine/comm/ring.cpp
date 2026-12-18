@@ -942,7 +942,10 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
     wrs[n - 1].send_flags |= IBV_SEND_SIGNALED;
     l.unsignaled = 0;
   }
+  const ibv_send_wr* first = wrs;
+  uint64_t retry_start = 0, last_progress = 0, last_check = 0, attempts = 0;
   for (;;) {
+    int completions = 0;
     ibv_send_wr* bad = nullptr;
     const uint64_t start = stats_s ? now_ns() : 0;
     int e;
@@ -962,9 +965,14 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
       // A failed complete aborts the whole batch. Outside the critical
       // region we can post that same chain via the legacy API on this QP.
       if (e) {
-        if (e != ENOMEM) l.ex = nullptr;
-        st.post_retries.fetch_add(1, std::memory_order_relaxed);
-        poll(l);
+        if (e != ENOMEM) {
+          std::fprintf(stderr, "comm: rank %d QP %u ibv_wr_complete: %s (%d), switching to legacy posts\n",
+                       rank, l.me.qpn, strerror(e), e);
+          l.ex = nullptr;
+        } else {
+          st.post_retries.fetch_add(1, std::memory_order_relaxed);
+        }
+        completions = poll(l);
         e = ibv_post_send(l.qp, wrs, &bad);
         st.post_calls.fetch_add(1, std::memory_order_relaxed);
       }
@@ -974,9 +982,30 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
     st.post_calls.fetch_add(1, std::memory_order_relaxed);
     if (stats_s) st.post_ns.fetch_add(now_ns() - start, std::memory_order_relaxed);
     if (!e) return true;
-    if (e != ENOMEM || !bad) die("comm: post_send: %s", strerror(e));
+    if (e != ENOMEM || !bad)
+      die("comm: rank %d QP %u->%u post_send: %s (%d), bad_wr=%p", rank, l.me.qpn, l.peer.qpn,
+          strerror(e), e, (void*)bad);
     st.post_retries.fetch_add(1, std::memory_order_relaxed);
-    poll(l);
+    completions += poll(l);
+    const uint64_t t = now_ns();
+    if (!attempts++) retry_start = last_progress = t;
+    if (bad != wrs || completions) last_progress = t;
+    if (t - last_check >= 10'000'000ull) {
+      last_check = t;
+      check_peers();
+      // Service the other CQs too. Their progress cannot reset this QP's deadline.
+      for (int d = 0; d < kDomains; ++d) {
+        if (&to_next[d] != &l) poll(to_next[d]);
+        if (&to_prev[d] != &l) poll(to_prev[d]);
+        if (direct && &to_opp[d] != &l) poll(to_opp[d]);
+      }
+    }
+    const bool stopping = stop.load(std::memory_order_relaxed);
+    if (stopping || t - last_progress >= 5'000'000'000ull || t - retry_start >= 30'000'000'000ull)
+      die("comm: rank %d %s QP %u->%u post_send ENOMEM at WR %td/%d (id %lx, next_post %lu): "
+          "%lu retries, %.1f ms elapsed, %.1f ms without progress, shutdown=%d; check SQ and fabric health",
+          rank, ibv_get_device_name(l.ctx->device), l.me.qpn, l.peer.qpn, bad - first + 1, n,
+          (unsigned long)bad->wr_id, next_post, attempts, (t - retry_start) / 1e6, (t - last_progress) / 1e6, stopping);
     wrs = bad;  // resume from the first request that was not taken
   }
 }
