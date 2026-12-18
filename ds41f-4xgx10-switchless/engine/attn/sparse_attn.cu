@@ -4,6 +4,8 @@
 // sink added to the denominator at the end. Keys are dequantised to bf16 in shared memory (exactly:
 // e4m3 x 2^k and e2m1 x e4m3 both fit bf16) and multiplied with bf16 mma.sync m16n8k16.
 #include <cmath>
+#include <cstdlib>
+#include <cuda_fp16.h>
 
 #include "attn/attn.h"
 #include "attn/attn_common.cuh"
@@ -40,6 +42,31 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], 
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) { return (uint32_t)f2bf(lo) | (uint32_t)f2bf(hi) << 16; }
+
+// Reference half bits of e2m1_to_f, including the two signed zeros.
+// E2M1 has no exceptional codes. Its subnormal magnitude 1/2 is normal
+// in half, as are all the larger values. Widening to float is exact.
+constexpr bool check_e2m1_pairs() {
+  constexpr uint16_t mag[] = {0, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600};
+  for (unsigned b = 0; b < 256; ++b) {
+    for (unsigned lane = 0; lane < 2; ++lane) {
+      const unsigned n = (b >> (4 * lane)) & 15, e = (n >> 1) & 3, m = n & 1;
+      const unsigned half = e ? ((e + 14) << 10) | (m << 9) : (m << 10) * 14;
+      if ((half | ((n >> 3) << 15)) != (mag[n & 7] | ((n & 8) << 12))) return false;
+    }
+  }
+  return true;
+}
+static_assert(check_e2m1_pairs());
+
+// PTX maps the low nibble to the low half. Split each 32-bit load
+// into its original four bytes, with no change to the KV layout.
+__device__ __forceinline__ void unpack_e2m1x8(uint32_t word, uint32_t* pairs) {
+  asm("{ .reg .b8 a,b,c,d; mov.b32 {a,b,c,d}, %4;"
+      " cvt.rn.f16x2.e2m1x2 %0, a; cvt.rn.f16x2.e2m1x2 %1, b;"
+      " cvt.rn.f16x2.e2m1x2 %2, c; cvt.rn.f16x2.e2m1x2 %3, d; }"
+      : "=r"(pairs[0]), "=r"(pairs[1]), "=r"(pairs[2]), "=r"(pairs[3]) : "r"(word));
+}
 
 struct AttnArgs {
   const uint16_t* q;
@@ -81,11 +108,14 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
 // grid (splits, rows), 4 warps. Block b of a row: b < nwin are window positions wlo + 64b + i (up to whi),
 // the rest compressed entries topk[r][64(b-nwin) + i]. Warp w scores keys 16w..16w+15 and owns output dims
 // 128w..128w+127.
+template <bool HW>
 __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   __shared__ float e2m1_lut[16];  // e2m1_to_f by table: the compressed blocks' decode is ALU-bound otherwise
   pdl_trigger();
-  if (threadIdx.x < 16) e2m1_lut[threadIdx.x] = e2m1_to_f(threadIdx.x);
+  if constexpr (!HW) {
+    if (threadIdx.x < 16) e2m1_lut[threadIdx.x] = e2m1_to_f(threadIdx.x);
+  }
   pdl_wait();
   uint16_t* qs = reinterpret_cast<uint16_t*>(smem_raw);  // [16][kRowS]
   uint16_t* ks = qs + kHeads * kRowS;                    // [64][kRowS]
@@ -194,11 +224,23 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       for (int kk = 0; kk < 16; ++kk) {
         float s = e4m3_to_f(e[kk]);
         const uint32_t cw[2] = {c[kk].x, c[kk].y};
-        uint32_t w[8];
+        uint32_t w[8], pairs[8];
+        if constexpr (HW) {
+          unpack_e2m1x8(cw[0], pairs);
+          unpack_e2m1x8(cw[1], pairs + 4);
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          uint32_t b = cw[j >> 2] >> (8 * (j & 3));
-          w[j] = pack_bf16(__fmul_rn(e2m1_lut[b & 15], s), __fmul_rn(e2m1_lut[(b >> 4) & 15], s));
+          float lo, hi;
+          if constexpr (HW) {
+            lo = __half2float(__ushort_as_half((uint16_t)pairs[j]));
+            hi = __half2float(__ushort_as_half((uint16_t)(pairs[j] >> 16)));
+          } else {
+            uint32_t b = cw[j >> 2] >> (8 * (j & 3));
+            lo = e2m1_lut[b & 15];
+            hi = e2m1_lut[(b >> 4) & 15];
+          }
+          w[j] = pack_bf16(__fmul_rn(lo, s), __fmul_rn(hi, s));
         }
         uint4* dst = reinterpret_cast<uint4*>(ks + (warp * 16 + kk) * kRowS + lane * 16);
         dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
@@ -367,11 +409,12 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
                  AttnScratch scratch, cudaStream_t s, bool pdl, int ratio, int elide_flags) {
-  static bool once = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
-    return true;
+  static const auto kernel = [] {
+    const char* v = std::getenv("DSGB10_ATTN_HW_E2M1");
+    auto fn = (!v || std::atoi(v)) ? attn_kernel<true> : attn_kernel<false>;
+    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
+    return fn;
   }();
-  (void)once;
   if (kmax % kBlk) die("sparse_attn: kmax %d", kmax);
   check_slots(win, "sparse_attn");
   check_slots(ckv, "sparse_attn");
@@ -397,7 +440,7 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   a.out = out;
   a.po = scratch.o;
   a.pml = scratch.ml;
-  launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
+  launch(kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
   CUDA_CHECK(cudaGetLastError());
   if (a.splits > 1) {
     const int comb_elide = ((a.elide & 12) == 12) ? a.elide : 0;
