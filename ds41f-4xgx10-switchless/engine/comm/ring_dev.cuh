@@ -13,10 +13,10 @@
 //   comm::finish_grid(ch, s);                        // every block; the last one advances ch.seq
 //
 // Rules: collectives run in the same order on every rank; producer and consumer of one collective
-// read the same next_seq (so nothing may call finish_grid in between); a rank consumes s - 1 before
-// it posts s (or, at most, s - (kSlots - 1) after seeing s - 1 arrive, see ring.h); a block writes
-// send_buf(ch, s) only once every block of its grid is done reading s - kSlots there (wait_posted);
-// a kernel that waits must not have more blocks than can be resident at once (the last producer
+// read the same next_seq (so nothing may call finish_grid in between). Follow the write and post
+// bounds in ring.h. A block writes send_buf(ch, s) only once every block of its grid is done
+// reading s - kSlots there (wait_posted).
+// A kernel that waits must not have more blocks than can be resident at once (the last producer
 // block must run).
 #pragma once
 #include <bit>
@@ -92,7 +92,8 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
 }
 
 // Consumer: every block waits until the four contributions to collective s are complete. In block
-// 0, lanes 0-5 of the first warp each poll one arrival flag and lane 6 this rank's own doorbell, so
+// 0, lanes 0-5 of the first warp each poll one arrival flag, lane 6 polls this rank's own doorbell and
+// lane 7 checks send completion for s - kSendLag (network only). Thus
 // no block gets past wait_all(s) before every block of the grid has passed post_grid(s) (a grid
 // barrier, which kernels that run several collectives in a row rely on). Block 0 then passes the
 // news on through device memory, which the other blocks poll instead of host memory. Acquire loads
@@ -112,9 +113,18 @@ __device__ __forceinline__ void wait_all(const DevChannel& ch, uint64_t s, F bef
     if (threadIdx.x < 32 && threadIdx.y == 0 && threadIdx.z == 0) {
       const int lane = threadIdx.x;
       const uint64_t* f = lane < kNumWait ? &ch.wait[slot(s)][lane]->seq : lane == kNumWait ? &ch.post[slot(s)]->seq : nullptr;
-      bool ok = lane > kNumWait;
+      // A peer seeing data need not imply a local send completion. Retire the old
+      // source by the earliest wait on which its next writer can depend. No extra
+      // poll per W2 tile or per block. The first kSendLag sequences have no debt.
+      uint64_t expected = s;
+      if (lane == kNumWait + 1 && s > kSendLag) {
+        expected = s - kSendLag;
+        const Flag* sent = ch.sent[slot(expected)];
+        if (sent) f = &sent->seq;
+      }
+      bool ok = !f;
       while (!__all_sync(0xffffffffu, ok)) {
-        if (!ok) ok = ld_acquire_sys(f) == s;
+        if (!ok) ok = ld_acquire_sys(f) == expected;
       }
     }
     __syncthreads();

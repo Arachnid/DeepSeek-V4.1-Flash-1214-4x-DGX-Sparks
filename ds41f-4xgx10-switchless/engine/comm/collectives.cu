@@ -1,4 +1,6 @@
 // Standalone collectives on the ring (collectives.h), built from the ring_dev.cuh halves.
+#include <algorithm>
+
 #include "comm/collectives.h"
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
@@ -84,7 +86,7 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_kernel(DevChannel ch,
 // Two collectives per chunk: reduce-scatter s (each rank sums its quarter, straight into its send
 // buffer for s + 1) and all-gather s + 1. Pipelined one deep: chunk i + 1's reduce-scatter is
 // posted as soon as chunk i's all-gather has arrived, and chunk i is copied out while it travels.
-// That posts s + 2 before s + 1 is consumed, which the three buffer sets allow (ring.h). wait_all's
+// That posts s + 2 before s + 1 is consumed, which three or more buffer sets allow (ring.h). wait_all's
 // grid barrier keeps blocks in step, so no block overwrites a buffer another block still reads.
 template <bool kBf16>
 __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch, const uint4* in, uint4* out, size_t nbytes,
@@ -249,12 +251,10 @@ static_assert(FastDiv::make(UINT32_MAX).quotient(UINT32_MAX) == 1);
 // `rb` bytes (row r of quarter k at in + (k rows + r) ld_in bytes; its sum at out + r ld_out), taken
 // as one stream of rows * rb bytes. Pipelined with the copies ahead:
 // piece i + 1 is copied into its send buffer while i travels, so that it is posted the moment i has
-// arrived; then i is reduced and i + 2 copied in while i + 1 travels. The copy of s + 2 reuses the
-// send buffer of s - 1, which every neighbour had received before it posted s (ring.h's rule), so the
-// NIC is done with it once s has arrived. This grid's own blocks read their parts of its quarter
-// while they reduce s - 1, which a slow block may still do: quarter k is at k len(i), so with a
-// shorter last piece one block's copy lands on another block's part. So the copy first waits until
-// every block has posted s + 1, which each does only after reducing s - 1.
+// arrived; then i is reduced and i + 2 copied in while i + 1 travels.
+// wait_all(s) has already retired the NIC source for s + 2. For local readers,
+// wait_posted(s + 1) ensures every block has finished s - 1 and all earlier
+// pieces, even when a shorter last piece changes which block owns a byte.
 template <bool kBf16>
 __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChannel ch, const uint8_t* in, size_t ld_in,
                                                                        uint8_t* out, size_t ld_out, uint32_t rows,
@@ -359,6 +359,8 @@ struct A2aArgs {
   int nseg, rows;
 };
 
+// Even with a by-value channel, keep both multi-buffer argument lists under 4 KiB.
+static_assert(sizeof(DevChannel) + std::max(sizeof(AgArgs), sizeof(A2aArgs)) + sizeof(uint32_t) <= 4096);
 constexpr int kA2aThreads = 256;
 
 __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel ch, A2aArgs a, uint32_t piece) {

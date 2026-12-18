@@ -46,7 +46,7 @@ namespace {
 
 // Flags per buffer set, one cache line each. A/B: first and second half of a neighbour's direct write
 // (A is the half this rank relays onward, so it is sent first).
-enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPost, kFlagsPerParity = 8 };
+enum FlagIdx { kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1, kPost, kSent, kFlagsPerParity };
 
 // Byte offsets inside the region; identical on every rank, so remote address = peer base + offset.
 struct Layout {
@@ -143,11 +143,18 @@ struct Link {
   PeerInfo me{}, peer{};
   int gid_index = -1;  // this device's index of the link's RoCE v2 GID (find_gid)
   uint32_t max_inline = 0;
-  int unsignaled = 0;
 };
 
-enum WrKind : uint64_t { kWrDirect = 0, kWrRelayToPrev = 1, kWrRelayToNext = 2, kWrStat = 3 };
-inline uint64_t wr_id(WrKind k, uint64_t seq) { return (uint64_t(k) << 56) | seq; }
+enum WrKind : uint64_t { kWrDirect = 0, kWrRelayToPrev = 1, kWrRelayToNext = 2 };
+inline uint64_t wr_id(WrKind k, uint64_t seq) {
+  if (seq >= (1ull << 56)) die("comm: exhausted WR sequence numbers");
+  return (uint64_t(k) << 56) | seq;
+}
+
+// At most one direct chain per slot on this QP, plus at most two
+// two-WR relays. Even an error CQE per WR fits.
+constexpr int kSendWr = 2048, kCqEntries = 4096, kChainWr = 4;
+static_assert(kChainWr * kSlots + 2 * 2 <= kSendWr && kSendWr <= kCqEntries);
 
 // ---------------------------------------------------------------- TCP bootstrap
 
@@ -275,7 +282,7 @@ bool extended_queues(Link& l) {
   l.parent = ibv_alloc_parent_domain(l.ctx, &pa);
   if (!l.parent) return false;
   ibv_cq_init_attr_ex ca{};
-  ca.cqe = 4096;
+  ca.cqe = kCqEntries;
   ca.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
   ca.parent_domain = l.parent;
   auto* cq = ibv_create_cq_ex(l.ctx, &ca);
@@ -292,7 +299,7 @@ bool extended_queues(Link& l) {
     ibv_qp_init_attr_ex a{};
     a.send_cq = a.recv_cq = l.cq;
     a.qp_type = IBV_QPT_RC;
-    a.cap = {2048, 1, 1, 1, size};
+    a.cap = {kSendWr, 1, 1, 1, size};
     a.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
     a.pd = l.parent;
     a.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE;
@@ -311,12 +318,12 @@ void open_queues(Link& l, const char* devname) {
     if (extended_queues(l)) return;
     close_queues(l);
   }
-  l.cq = ibv_create_cq(l.ctx, 4096, nullptr, nullptr, 0);
+  l.cq = ibv_create_cq(l.ctx, kCqEntries, nullptr, nullptr, 0);
   if (!l.cq) die("%s: cq", devname);
   ibv_qp_init_attr a{};
   a.send_cq = a.recv_cq = l.cq;
   a.qp_type = IBV_QPT_RC;
-  a.cap = {2048, 1, 1, 1, 256};
+  a.cap = {kSendWr, 1, 1, 1, 256};
   l.qp = ibv_create_qp(l.pd, &a);
   if (!l.qp) die("%s: create_qp: %s", devname, strerror(errno));
   l.max_inline = a.cap.max_inline_data;
@@ -496,18 +503,17 @@ struct Ring::Impl {
   struct StatPend {
     uint64_t post_ns, sent_ns, first_arr, last_arr;
     uint32_t nbytes, op;
-    int chains, cqes, got;
+    int got;
   } sp[16]{};
   struct StatBucket {
     uint64_t n, bytes, all_ns, sent_ns, lag_ns, gap_ns, early_ns, piped, laggard;
     uint64_t gh[4], gs_ns;  // gaps under 25 us / 100 us / 1 ms / longer, and the sum of those under 1 ms
   } sb[2][33]{};
   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
-  void stat_sig(ibv_send_wr& w, uint64_t seq) {
-    if (!stats_s) return;
+  int pending[kSlots]{};  // direct chain tails awaiting CQEs, proxy thread only
+  static void signal_send(ibv_send_wr& w, uint64_t seq) {
     w.send_flags |= IBV_SEND_SIGNALED;
-    w.wr_id = wr_id(kWrStat, seq);
-    sp[seq % 16].chains++;
+    w.wr_id = wr_id(kWrDirect, seq);
   }
   void stat_step();
   void stat_print();
@@ -521,6 +527,7 @@ struct Ring::Impl {
   // Only the proxy advances sequences. Diagnostics derive the next ones
   // from atomic counts, so the hot polling loop keeps private cursors.
   uint64_t next_post = 1, next_relay_prev = 1, next_relay_next = 1;
+  RelayProgress relay_prev, relay_next;
   std::atomic<uint64_t> done_relay_prev{0}, done_relay_next{0};
   uint64_t held_prev = 0, held_next = 0;  // last relay counted as held back
   struct LiveStats {
@@ -634,6 +641,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     D.wait[p][kWaitOpp0] = I.flag(p, kOpp0);
     D.wait[p][kWaitOpp1] = I.flag(p, kOpp1);
     D.post[p] = I.flag(p, kPost);
+    D.sent[p] = net ? I.flag(p, kSent) : nullptr;
   }
   D.seq = I.d_seq;
   D.ready = I.d_seq + 1;
@@ -711,7 +719,7 @@ void Ring::Impl::bootstrap() {
     mine_prev[d] = to_prev[d].me;
   }
   // Keep the original hello size and fail closed with an old binary.
-  const int mode = (direct ? 1 : 0) | (host_bcast ? 2 : 0);
+  const int mode = (kSlots << 8) | (direct ? 1 : 0) | (host_bcast ? 2 : 0);
   int32_t hello[3] = {rank, (int32_t)L.cap, mode}, got_n[3], got_p[3];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
@@ -719,6 +727,8 @@ void Ring::Impl::bootstrap() {
   recv_all(sock_prev, got_p, sizeof got_p);
   if (got_n[0] != next || got_p[0] != prev) die("comm: ring order mismatch (%d, %d)", got_n[0], got_p[0]);
   if (got_n[1] != (int32_t)L.cap || got_p[1] != (int32_t)L.cap) die("comm: ranks disagree on cap");
+  if ((got_n[2] >> 8) != kSlots || (got_p[2] >> 8) != kSlots)
+    die("comm: ring slot count mismatch (local %d, next %d, prev %d; zero means legacy)", kSlots, got_n[2] >> 8, got_p[2] >> 8);
   if (got_n[2] != hello[2] || got_p[2] != hello[2]) die("comm: ranks disagree on DSGB10_RING_DIRECT or DSGB10_RING_BCAST");
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
@@ -826,19 +836,20 @@ std::string Ring::describe() const { return impl_->describe(); }
 std::string Ring::Impl::describe() {
   Impl& I = *this;
   const auto counts = st.snapshot();
-  char b[1024];
+  char b[512 + 320 * kSlots];
   int o = snprintf(b, sizeof b,
                    "rank %d proxy: next_post %lu relay(prev %lu next %lu) done(prev %lu next %lu) posted %lu "
                    "relays %lu/%lu waits %lu retries %lu\n",
                    I.rank, counts.posted + 1, counts.relayed[0] + 1, counts.relayed[1] + 1,
                    done_relay_prev.load(std::memory_order_relaxed), done_relay_next.load(std::memory_order_relaxed),
                    counts.posted, counts.relayed[0], counts.relayed[1], counts.relay_waits, counts.post_retries);
-  static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post"};
+  static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post", "sent"};
+  static_assert(sizeof(names) / sizeof(*names) == kFlagsPerParity);
   for (int p = 0; p < kSlots && o < (int)sizeof b; p++) {
     o += snprintf(b + o, sizeof b - o, "  slot %d:", p);
-    for (int k = 0; k <= kPost && o < (int)sizeof b; k++)
+    for (int k = 0; k < kFlagsPerParity && o < (int)sizeof b; k++)
       o += snprintf(b + o, sizeof b - o, " %s=%lu", names[k], (unsigned long)load_acquire(&I.flag(p, k)->seq));
-    o += snprintf(b + o, sizeof b - o, "\n");
+    if (o < (int)sizeof b) o += snprintf(b + o, sizeof b - o, "\n");
   }
   return b;
 }
@@ -855,11 +866,17 @@ int Ring::Impl::poll(Link& l) {
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
-    if (kind == kWrRelayToPrev) done_relay_prev.store(seq, std::memory_order_relaxed);
-    if (kind == kWrRelayToNext) done_relay_next.store(seq, std::memory_order_relaxed);
-    if (kind == kWrStat) {
-      StatPend& P = sp[seq % 16];
-      if (++P.cqes == P.chains) P.sent_ns = now_ns();
+    if (kind == kWrDirect) {
+      const int p = seq % kSlots;
+      if (--pending[p] == 0) {
+        if (stats_s) sp[seq % 16].sent_ns = now_ns();
+        __atomic_store_n(&flag(p, kSent)->seq, seq, __ATOMIC_RELEASE);
+      }
+    } else {
+      const bool prev_side = kind == kWrRelayToPrev;
+      auto& progress = prev_side ? relay_prev : relay_next;
+      progress.complete(seq);
+      (prev_side ? done_relay_prev : done_relay_next).store(progress.done, std::memory_order_relaxed);
     }
   }
   return n;
@@ -929,19 +946,13 @@ void Ring::Impl::leave(peers::Verdict v) {
   _exit(3);
 }
 
-// Posts a chain of work requests; signals its last one if the queue has gone 256 without a
-// completion (or the caller already asked for one).
+// Every chain signals the final inline flag, retiring at most four WRs. A QP
+// holds at most one direct chain per slot and two relays (4*kSlots + 2*2 WRs).
 bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
   assert(owner == std::this_thread::get_id());
   for (int i = 0; i + 1 < n; i++) wrs[i].next = &wrs[i + 1];
   wrs[n - 1].next = nullptr;
-  l.unsignaled += n;
-  if (wrs[n - 1].send_flags & IBV_SEND_SIGNALED) {
-    l.unsignaled = 0;
-  } else if (l.unsignaled >= 256) {
-    wrs[n - 1].send_flags |= IBV_SEND_SIGNALED;
-    l.unsignaled = 0;
-  }
+  assert(wrs[n - 1].send_flags & IBV_SEND_SIGNALED);
   const ibv_send_wr* first = wrs;
   uint64_t retry_start = 0, last_progress = 0, last_check = 0, attempts = 0;
   for (;;) {
@@ -1012,8 +1023,8 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
 
 namespace {
 struct Chain {
-  ibv_send_wr wr[4];
-  ibv_sge sg[4];
+  ibv_send_wr wr[kChainWr];
+  ibv_sge sg[kChainWr];
   Flag flag[2];  // inline sources: copied into the request at post time
   int n = 0;
   void write(const Link& l, const uint8_t* local, uint32_t len, uint64_t remote_off) {
@@ -1083,6 +1094,10 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   const int p = seq % kSlots;
   const uint8_t* mine = base + L.send[p];
   const bool split = n >= opt.split_domains_from;
+  // Count before posting anything: even a partial post can poll CQs on retry.
+  // One chain per destination and domain, including flag-only chains.
+  assert(!pending[p]);
+  pending[p] = (direct ? 3 : 2) * (split ? 2 : 1);
   struct Side {
     Link* l[2];
     size_t buf, fa, fb;
@@ -1105,7 +1120,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       if (op == kOpReduceScatter) c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
       else c.write(*sd.l[0], mine, n, sd.buf);
       c.set_flag_pair(*sd.l[0], seq, n, op, sd.fa);
-      stat_sig(c.wr[c.n - 1], seq);
+      signal_send(c.wr[c.n - 1], seq);
       post_chain(*sd.l[0], c.wr, c.n);
     } else if (!split) {
       Chain c;
@@ -1113,7 +1128,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       c.set_flag(*sd.l[0], 0, seq, n, op, sd.fa);
       c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off);
       c.set_flag(*sd.l[0], 1, seq, n, op, sd.fb);
-      stat_sig(c.wr[c.n - 1], seq);
+      signal_send(c.wr[c.n - 1], seq);
       post_chain(*sd.l[0], c.wr, c.n);
     } else {
       Chain ca, cb;
@@ -1132,8 +1147,8 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
         cb.write(*sd.l[1], mine + b.off, b.len, sd.buf + b.off);
         cb.set_flag(*sd.l[1], 0, seq, n, op, sd.fb);
       }
-      stat_sig(ca.wr[ca.n - 1], seq);
-      stat_sig(cb.wr[cb.n - 1], seq);
+      signal_send(ca.wr[ca.n - 1], seq);
+      signal_send(cb.wr[cb.n - 1], seq);
       post_chain(*sd.l[0], ca.wr, ca.n);
       post_chain(*sd.l[1], cb.wr, cb.n);
     }
@@ -1160,7 +1175,7 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
     Chain c;
     c.write(l, mine + off, len, L.opp[p] + off);
     c.set_flag_pair(l, seq, n, op, L.flag(p, kOpp0));
-    stat_sig(c.wr[c.n - 1], seq);
+    signal_send(c.wr[c.n - 1], seq);
     post_chain(l, c.wr, c.n);
   } else {
     const uint32_t h = split_at(len);
@@ -1169,8 +1184,8 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
     c0.set_flag(to_opp[0], 0, seq, n, op, L.flag(p, kOpp0));
     c1.write(to_opp[1], mine + off + h, len - h, L.opp[p] + off + h);
     c1.set_flag(to_opp[1], 0, seq, n, op, L.flag(p, kOpp1));
-    stat_sig(c0.wr[c0.n - 1], seq);
-    stat_sig(c1.wr[c1.n - 1], seq);
+    signal_send(c0.wr[c0.n - 1], seq);
+    signal_send(c1.wr[c1.n - 1], seq);
     post_chain(to_opp[0], c0.wr, c0.n);
     post_chain(to_opp[1], c1.wr, c1.n);
   }
@@ -1299,7 +1314,7 @@ void Ring::Impl::loopback_loop() {
 // One thread, busy-polling: the GPU's doorbell, the two neighbours' "part A arrived" flags, and the
 // completion queues. A relay of collective s may only be posted once the relay of s - 1 in the
 // other direction has completed. The neighbour that next overwrites the buffer relay s - 1 read
-// from (with s - 1 + kSlots) must first consume s, which needs relay s: so by then this rank's NIC
+// from (with s - 1 + kSlots) must first pass wait_all(s), which needs relay s: by then the NIC
 // is done with that buffer. The thread spins while there is traffic; after opt.idle_backoff_ms
 // without any, it polls every opt.idle_poll_us (checked every 1024 rounds, off the hot path).
 void Ring::Impl::proxy_loop() {
@@ -1316,7 +1331,7 @@ void Ring::Impl::proxy_loop() {
         if (next_post < tr.size()) tr[next_post].post = now_ns();
         if (stats_s) {
           StatPend& P = sp[next_post % 16];
-          P.post_ns = now_ns(), P.sent_ns = 0, P.chains = P.cqes = 0;
+          P.post_ns = now_ns(), P.sent_ns = 0;
           P.nbytes = load_relaxed(&f->nbytes), P.op = load_relaxed(&f->op);
         }
         post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));

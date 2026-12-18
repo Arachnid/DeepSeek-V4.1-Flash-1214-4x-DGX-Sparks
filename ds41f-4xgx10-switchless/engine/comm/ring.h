@@ -9,13 +9,15 @@
 // times the payload per link and direction).
 //
 // Buffers live in one host region (cuMemCreate on the host NUMA node: CPU- and GPU-mapped at the
-// same address, registered with every RDMA device). Collective s uses buffer set s % kSlots. A rank
-// may post s once it has consumed s - (kSlots - 1) and seen every rank's s - 1 arrive; plain
-// collectives (consume s - 1, then post s) always do, and the bulk all-reduce pipelines one deep
-// within that rule (docs/ring.md has the argument). A CPU proxy thread
-// turns GPU doorbells into RDMA writes and relays neighbours' data; GPUs only touch memory, so a
-// whole step, collectives included, can be one CUDA graph.
+// same address, registered with every RDMA device).
+// All ranks execute the same sequence (P = kDmrDepth). Before writing s a rank has waited for all arrivals
+// through s - P. Before posting s it has also finished reading through s - P. Thus every peer
+// posted s - P and finished reading through s - 2P. Plain and bulk collectives meet these
+// bounds too (bulk can pre-copy s after wait_all(s - 2)). See docs/ring.md for NIC lifetimes.
+// A CPU proxy thread turns GPU doorbells into RDMA writes and relays neighbours' data.
+// GPUs only touch memory, so a whole step, collectives included, can be one CUDA graph.
 #pragma once
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,7 +45,27 @@ enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
 
 // Buffer sets: collective s uses set s % kSlots.
-constexpr int kSlots = 3;
+constexpr int kDmrDepth = 3;
+constexpr int kSlots = 6;
+static_assert(kDmrDepth >= 2 && kSlots >= 2 * kDmrDepth);
+constexpr int kSendLag = kSlots - kDmrDepth;  // wait_all(s) also retires local sends of s - kSendLag
+
+// A relay of n + 2 needs the reverse relay of n + 1, which needs completion of n.
+// Hence at most two per direction can be outstanding. Adjacent relays on different
+// PCI domains can complete out of order. Only advance over a contiguous prefix.
+struct RelayProgress {
+  uint64_t done = 0;
+  bool second = false;
+  void complete(uint64_t s) {
+    if (s == done + 1) {
+      done += 1 + second;
+      second = false;
+    } else {
+      assert(s == done + 2 && !second);
+      second = true;
+    }
+  }
+};
 
 // What a kernel needs to take part in collectives. Plain data, passed by value.
 struct DevChannel {
@@ -52,6 +74,7 @@ struct DevChannel {
   uint8_t* src[kSlots][kRanks];        // [slot][rank]: that rank's contribution (own: send buffer)
   Flag* wait[kSlots][kNumWait];        // [slot][WaitFlag]: all equal seq ⇒ src[slot][*] complete
   Flag* post[kSlots];                  // [slot]: GPU → proxy doorbell
+  Flag* sent[kSlots];                  // [slot]: all local send chains completed (null in loopback)
   unsigned long long* seq;             // device memory: sequence number of the last finished collective
   unsigned long long* ready;           // device memory: last collective whose arrival block 0 has seen
   unsigned int* arrive;                // device memory: grid arrival counter for post_grid

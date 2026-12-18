@@ -2321,7 +2321,6 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
   constexpr int M_TILE = 128, N_TILE = 256, NS = kP2P, ST = 3;
   uint64_t s0_dmr = 0;
-  if constexpr (DMR) s0_dmr = comm::next_seq(ch);
   __shared__ bool sm_last_tile;
   __shared__ __align__(8) uint64_t tma_mbar[ST];
   extern __shared__ __align__(128) uint8_t dsm[];
@@ -2365,6 +2364,13 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     __syncthreads();
     const int tile_id = sm_tile_id;
     if (tile_id >= total_work) break;
+
+    // Only a CTA holding real work may sample ch.seq. Its band cannot be
+    // posted yet, so RS cannot advance the sequence during this load. A late
+    // CTA finding no work never races finish_grid on the other stream.
+    if constexpr (DMR) {
+      if (!s0_dmr) s0_dmr = comm::next_seq(ch);
+    }
 
     const int grp_span = nt * B;
     const int g_idx = (n_groups == 1) ? 0 : tile_id / grp_span;
@@ -2559,13 +2565,15 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      // Use the plain ring protocol even for the first wrap across the kernel boundary.
-      // Consuming s-1 implies every peer posted s-1, hence consumed at least s-3.
-      // Gate the send-buffer stores too (NIC source). Earlier tiles have already
-      // been assigned and the resident RS grid needs only those earlier bands.
-      if (g_idx > 0) {
+      // B=1. Wait after GEMM, before any epilogue store (including padding).
+      // rs_consumed counts completed bands. The prior kernel drained locally,
+      // so for g_idx < P it already covers s-P. Thereafter every peer posted
+      // s-P and consumed through s-2P. Earlier tiles are already assigned.
+      constexpr int P = comm::kDmrDepth;
+      static_assert(comm::kSlots >= 2 * P, "Direct-MR needs two full windows");
+      if (g_idx >= P) {
         if (tid == 0) {
-          while (ld_acq_gpu_u32(rs_consumed) < (uint32_t)g_idx) __nanosleep(32u);
+          while (ld_acq_gpu_u32(rs_consumed) < (uint32_t)(g_idx - (P - 1))) __nanosleep(32u);
         }
         __syncthreads();
       }
@@ -2730,7 +2738,12 @@ __global__ void __launch_bounds__(256) k_rs_finish_bf16_all(comm::DevChannel ch,
     __syncthreads();
     if (threadIdx.x == 0) {
       asm volatile("fence.acq_rel.gpu;" ::: "memory");
-      if (atomicAdd(rs_arr + bi, 1u) == gridDim.x - 1) st_rel_gpu_u32(rs_consumed, (uint32_t)(bi + 1));
+      if (atomicAdd(rs_arr + bi, 1u) == gridDim.x - 1) {
+        // Acquire every CTA's reads before releasing the band to W2. This CTA
+        // must also arrive at bi+1, so the count can never go backwards.
+        fence_acq_rel_gpu();
+        st_rel_gpu_u32(rs_consumed, (uint32_t)(bi + 1));
+      }
     }
   }
   comm::finish_grid(ch, s0 + (uint64_t)(n_bands - 1));
@@ -3177,9 +3190,8 @@ void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_sl
 }
 
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq) {
-  // Default off: safe prior-band reuse guard (1fd29492) serializes DMR below exact non-DMR RS throughput; opt in via =1.
   static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   static const int pf_up96 = std::getenv("DSGB10_PF_UP96") ? std::atoi(std::getenv("DSGB10_PF_UP96")) : 1;
   if (!pf_dmr || !pf_up96 || M < 2048 || moe_prefill_fuses(M)) return false;
   return (size_t)4 * rq * 256 * 4 <= ch.cap;
@@ -3188,9 +3200,8 @@ bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq) {
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
                        bool ab_remap, bool hq_perm) {
-  // Default off: safe prior-band reuse guard (1fd29492) serializes DMR below exact non-DMR RS throughput; opt in via =1.
   static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 0;
+      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   if (!pf_dmr || M < 2048 || moe_prefill_fuses(M)) return false;
   const size_t band_tx_bytes = (size_t)4 * rq * 256 * 4;
   if (band_tx_bytes > ch.cap) return false;

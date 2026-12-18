@@ -29,8 +29,10 @@
 // completion writes a core where cores are written); the 10 ms themselves; the bootstrap before the
 // sockets exist.
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -381,37 +383,198 @@ constexpr Rounds kRounds[] = {
     {3, true, 60, 8, 1900},   {4, false, 72, 11, 6500}, {4, true, 78, 11, 27000},
 };
 
-// Direct-MR: explore all producer/consumer interleavings over 20 bands. A
-// rank may delay its read indefinitely after all posts, even across a wrap.
-// Count a write as an immediate post (earliest possible remote overwrite).
-bool check_bands() {
-  using Steps = std::array<int, comm::kRanks>;  // even: produce next, odd: waiting/reading
-  std::vector<Steps> todo(1);
-  std::unordered_map<unsigned, bool> seen;
-  for (size_t i = 0; i < todo.size(); ++i) {
-    const Steps step = todo[i];
-    bool progress = false;
-    for (int r = 0; r < comm::kRanks; ++r) {
-      if (step[r] == 40) continue;
-      const int seq = step[r] / 2 + 1;
-      bool ready = true;
-      for (int peer : step) {
-        if (step[r] % 2) ready &= (peer + 1) / 2 >= seq;  // wait_all
-        else if (peer / 2 < seq - comm::kSlots) return false;  // still reading reused slot
+// Direct-MR. All dependencies are monotone, so check ALL interleavings via
+// transitive closure: A precedes B in every topological order iff A is an
+// ancestor of B. Otherwise schedule only B's ancestors, then B, delaying A.
+// No edge for elapsed time, equal GPU speeds, or remote arrival implying a
+// local CQE. A proxy can overwrite remotely the instant it starts a post.
+// Independent parts of a transfer can be collapsed: wait_all needs them ALL,
+// and sent needs ALL chain CQEs, each of which can be delayed arbitrarily.
+namespace bands {
+constexpr int ranks = comm::kRanks, first = 9, last = first + 19, end = last + 8;
+enum Event { Write, Post, Proxy, Sent, ToPrev, ToNext, DonePrev, DoneNext, Wait, Read, Count };
+constexpr int id(int s, Event e, int r) { return (s * Count + e) * ranks + r; }
+constexpr int events = (end + 1) * Count * ranks;
+enum Fault { None, NoCredit, NoRelayGuard };
+
+bool check(int depth, int slots, bool pipe_in, bool pipe_out, bool direct, Fault fault = None) {
+  std::vector<std::bitset<events>> before(events);
+  const int lag = slots - depth;
+  // Sequence, event, rank is a topological order, not a scheduling constraint.
+  // The check on every edge also rules out cyclic waits.
+  for (int s = 1; s <= end; ++s) {
+    for (int e = Write; e < Count; ++e) {
+      for (int r = 0; r < ranks; ++r) {
+        const int here = id(s, Event(e), r);
+        const int prev = (r + ranks - 1) % ranks, next = (r + 1) % ranks;
+        auto need = [&](int t, Event what, int peer) {
+          if (t < 1) return;
+          const int dep = id(t, what, peer);
+          if (dep >= here) std::abort();
+          before[here] |= before[dep];
+          before[here].set(dep);
+        };
+        const bool dmr = first <= s && s <= last;
+        const bool pipe = !dmr && (s < first ? pipe_in : pipe_out);
+        const int start = s < first ? 1 : dmr ? first : last + 1;
+        switch (e) {
+          case Write:
+            // Both streams drain the preceding kernel locally. DMR has no
+            // further wait on the first P bands, then needs g - (P - 1)
+            // completed bands. Bulk can copy two ahead of wait_all.
+            need(start - 1, Read, r);
+            if (dmr) {
+              const int g = s - first;
+              if (g >= depth) need(first - 1 + g - (depth - 1), Read, r);
+            } else if (pipe) {
+              need(s - 2, Wait, r);
+            } else {
+              need(s - 1, Read, r);
+            }
+            break;
+          case Post:
+            need(s, Write, r);
+            if (pipe) {
+              need(s - 1, Wait, r);
+              need(s - 2, Read, r);
+            }
+            break;
+          case Proxy:
+            need(s, Post, r);
+            need(s - 1, Proxy, r);  // doorbells can be published out of order
+            break;
+          case Sent: need(s, Proxy, r); break;
+          case ToPrev:
+          case ToNext:
+            if (direct) break;
+            need(s, Proxy, e == ToPrev ? next : prev);  // incoming A
+            need(s - 1, Event(e), r);
+            if (fault != NoRelayGuard) need(s - 1, e == ToPrev ? DoneNext : DonePrev, r);
+            break;
+          case DonePrev:
+          case DoneNext:
+            if (direct) break;
+            need(s, e == DonePrev ? ToPrev : ToNext, r);
+            need(s - 1, Event(e), r);  // contiguous CQE prefix, checked separately below
+            break;
+          case Wait:
+            need(s, Post, r);
+            need(s - 1, Wait, r);
+            need(s, Proxy, prev);
+            need(s, Proxy, next);
+            if (direct) {
+              need(s, Proxy, (r + 2) % ranks);
+            } else {
+              need(s, ToNext, prev);
+              need(s, ToPrev, next);
+            }
+            if (fault != NoCredit) need(s - lag, Sent, r);
+            break;
+          case Read:
+            need(s, Wait, r);
+            need(s - 1, Read, r);  // last CTA, not just the one polling flags
+            break;
+        }
       }
-      if (!ready) continue;
-      progress = true;
-      Steps next = step;
-      ++next[r];  // publish only after consuming the preceding band
-      unsigned key = 0;
-      for (int n : next) key = key * 41 + n;
-      if (seen.emplace(key, true).second) todo.push_back(next);
     }
-    if (!progress)
-      for (int n : step)
-        if (n != 40) return false;
   }
-  std::printf("Direct-MR: %zu states, 20 bands, delayed consumers safe, no deadlock\n", todo.size());
+  bool remote = true, local = true, nic = true, relay = true;
+  for (int s = slots + 1; s <= end; ++s) {
+    const int old = s - slots;
+    for (int r = 0; r < ranks; ++r) {
+      const auto& write = before[id(s, Write, r)];
+      const auto& send = before[id(s, Proxy, r)];
+      local &= write[id(old, Read, r)];
+      nic &= write[id(old, Sent, r)];
+      for (int peer = 0; peer < ranks; ++peer) {
+        if (peer == r) continue;
+        // Opposite data can only be relayed after this send starts.
+        remote &= send[id(old, Read, peer)];
+      }
+      if (!direct) {
+        // This write replaces the source of BOTH onward relays.
+        relay &= send[id(old, DoneNext, (r + 1) % ranks)];
+        relay &= send[id(old, DonePrev, (r + ranks - 1) % ranks)];
+      }
+    }
+  }
+  // Require a remote-read counterexample below the bound, independently
+  // of the local checks. Also kill mutants disabling either CQE guard.
+  const bool safe = slots >= 2 * depth;
+  return remote == safe && (!safe || (local && nic == (fault != NoCredit) && relay == (fault != NoRelayGuard)));
+}
+
+// Exhaust every posting and completion order of a proxy's two relay
+// directions, including overtaking at a change of PCI domain. Keep the
+// actual outstanding WRs independently of the production progress tracker.
+struct Relays {
+  int posted[2]{};
+  uint64_t completed[2]{};
+  comm::RelayProgress progress[2]{};
+};
+bool check_relays() {
+  std::vector<Relays> todo(1);
+  std::unordered_map<uint64_t, bool> seen;
+  bool overtook = false;
+  for (size_t i = 0; i < todo.size(); ++i) {
+    const Relays x = todo[i];
+    auto add = [&](Relays y) {
+      uint64_t key = 0;
+      for (int d : {0, 1}) {
+        const int n = __builtin_ctzll(~y.completed[d]);
+        const auto& p = y.progress[d];
+        if (y.posted[d] - n > 2 || p.done != (uint64_t)n || p.second != bool(y.completed[d] >> (n + 1)))
+          return false;
+        overtook |= p.second;
+        key = (key << 7) | (y.posted[d] * 3 + (y.posted[d] - n));
+        key = key * 2 + p.second;
+      }
+      if (seen.emplace(key, true).second) todo.push_back(y);
+      return true;
+    };
+    bool progress = false;
+    for (int d : {0, 1}) {
+      if (x.posted[d] < end && x.progress[1 - d].done >= (uint64_t)x.posted[d]) {
+        Relays y = x;
+        ++y.posted[d];
+        if (!add(y)) return false;
+        progress = true;
+      }
+      for (int j = 0; j < x.posted[d]; ++j) {
+        if ((x.completed[d] >> j) & 1) continue;
+        Relays y = x;
+        y.completed[d] |= 1ull << j;
+        y.progress[d].complete(j + 1);
+        if (!add(y)) return false;
+        progress = true;
+      }
+    }
+    if (!progress && (x.progress[0].done != end || x.progress[1].done != end)) return false;
+  }
+  std::printf("Relay CQEs: %zu states, at most two outstanding per direction, no deadlock\n", todo.size());
+  return overtook;
+}
+}  // namespace bands
+
+bool check_bands() {
+  using namespace bands;
+  static_assert(comm::kDmrDepth == 3 && comm::kSendLag == comm::kSlots - comm::kDmrDepth);
+  if (!check_relays()) return false;
+  int cases = 0;
+  for (int depth : {2, comm::kDmrDepth})
+    for (bool direct : {false, true})
+      for (bool in : {false, true})
+        for (bool out : {false, true}) {
+          for (int slots = depth; slots <= 8; ++slots) {
+            if (!check(depth, slots, in, out, direct))
+              return std::printf("FAIL P=%d slots=%d direct=%d bulk in/out=%d/%d\n", depth, slots, direct, in, out), false;
+            ++cases;
+          }
+          if (!check(depth, comm::kSlots, in, out, direct, NoCredit)) return false;
+          if (!direct && !check(depth, comm::kSlots, in, out, direct, NoRelayGuard)) return false;
+        }
+  std::printf("Direct-MR: %d cases, 20 bands, plain/bulk entry and exit, direct/relay, delayed reads and sends; "
+              "min slots P=2: 4, P=3: 6; DevChannel %zu bytes\n", cases, sizeof(comm::DevChannel));
   return true;
 }
 
