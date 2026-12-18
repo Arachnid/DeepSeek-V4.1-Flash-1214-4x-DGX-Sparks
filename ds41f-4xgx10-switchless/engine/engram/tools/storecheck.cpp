@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,6 +76,18 @@ int main(int argc, char** argv) {
   }
   Store store(cfg, map);
   const Split& sp = store.split();
+  // With no demands or keepalives yet, a read proves the worker submitted
+  // a hint. Clear immediately, including at QD=1, before checking demands.
+  const char* pf = std::getenv("DSGB10_ENGRAM_PREFETCH");
+  if (hints && (!pf || std::atoi(pf))) {
+    uint32_t cold[kLayers * kCols];
+    for (int i = 0; i < kLayers * kCols; ++i) cold[i] = sp.lo[i / kCols][cfg.rank] + i;
+    store.prefetch(cold);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!store.stats().reads)
+      if (std::chrono::steady_clock::now() >= until) die("storecheck: no speculative read submitted");
+    store.clear_cache();
+  }
 
   // a token stream with repeats: random tokens, and every so often a replay of an earlier span
   uint64_t x = 0x1234567ull;

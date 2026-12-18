@@ -35,6 +35,9 @@ constexpr uint64_t kShardMagic = 0x31344E4531565344ull;
 constexpr uint64_t kDiscard = uint64_t(1) << 63;  // user_data of reads whose data is not wanted:
 constexpr uint64_t kKeepAlive = kDiscard | 1;       //   keeping the SSD awake
 constexpr uint64_t kPad = kDiscard | 2;             //   rounding a batch up to read_batch
+constexpr uint64_t kCancel = kDiscard | 3;          //   cancelling a speculative read
+constexpr uint64_t kDrainNs = 5'000'000'000ull;
+constexpr uint64_t kHintNs = 30'000'000'000ull;
 
 inline uint64_t key_of(int layer, uint32_t row) { return (uint64_t(layer) << 32) | row; }
 inline uint64_t now_ns() {
@@ -105,6 +108,7 @@ struct Store::Impl {
     uint32_t miss = kNone;
     uint8_t parts_left = 0;
     bool speculative = false;
+    uint64_t hint_deadline = 0;
     uint16_t rec_off[2] = {0, 0};
     uint16_t need[2] = {0, 0};  // bytes the read must return (a window may run past the end of the file)
   };
@@ -138,6 +142,7 @@ struct Store::Impl {
   std::atomic<bool> hinted{false};
   uint32_t hint[kLayers * kCols];
   unsigned hint_reads = 0;
+  uint64_t next_hint_check = 0;
 
 
   // requests: a single-producer ring; the worker scans them in order and they complete in any order
@@ -190,6 +195,7 @@ struct Store::Impl {
     stop.store(true, std::memory_order_seq_cst);
     wake();
     worker.join();
+    ring.reset();  // all CQEs retired, release the registration before the mapping
     if (bounce) munmap(bounce, bounce_bytes);
     for (int fd : fds) close(fd);
   }
@@ -386,10 +392,12 @@ struct Store::Impl {
         s.speculative = true;
         s.rec_off[0] = delta;
         s.need[0] = delta + kRowBytes;
+        last_io = now_ns();
+        s.hint_deadline = last_io + kHintNs;
+        if (!hint_reads) next_hint_check = s.hint_deadline;
         ++hint_reads;
         ++n_inflight_reads;
         ++unseen;
-        last_io = now_ns();
         st_reads.fetch_add(1, std::memory_order_relaxed);
         st_bytes.fetch_add(bytes, std::memory_order_relaxed);
       }
@@ -565,12 +573,35 @@ struct Store::Impl {
     ring->submit();
     // Don't strand a demand slot behind a partial submission or sleep
     // waiting for a CQE for a read the kernel hasn't taken yet.
-    while (ring->pending()) {
-      ring->poll();
-      reap();
-      ring->submit();
+    if (ring->pending()) {
+      const uint64_t start = now_ns();
+      do {
+        // Even on stop, finish handing off accepted demands before draining.
+        const bool closing = stop.load() || clear_state.load() == 1;
+        if (now_ns() - start >= (closing ? kDrainNs : kHintNs))
+          die("engram: rank %d stalled submitting SQEs (draining=%d outstanding=%u hints=%u)",
+              cfg.rank, closing, unseen, hint_reads);
+        ring->poll();
+        reap();
+        ring->submit();
+      } while (ring->pending());
     }
     if (iowq_pending) iowq_set();
+  }
+
+  // Only when demand is idle. The cancel CQE never releases the slot:
+  // the original read must retire too, including on ENOENT or EALREADY.
+  void cancel_hints() {
+    for (int i = 0; i < qd; ++i) {
+      if (!slots[i].speculative) continue;
+      auto* q = ring->sqe();
+      if (!q) die("engram: no SQE for hint cancellation");
+      q->opcode = IORING_OP_ASYNC_CANCEL;
+      q->addr = uint64_t(i) << 1;
+      q->user_data = kCancel;
+      ++unseen;
+    }
+    submit_reads();
   }
 
   void run() {
@@ -596,6 +627,8 @@ struct Store::Impl {
     const uint64_t ka_ns = uint64_t(cfg.keepalive_ms < 0 ? 0 : cfg.keepalive_ms) * 1000000;
     uint64_t last = now_ns();
     last_io = last;
+    uint64_t drain_start = 0;
+    bool cancelled = false;
     for (;;) {
       bool did = scan();
       if (issue()) {
@@ -604,26 +637,47 @@ struct Store::Impl {
       }
       did |= reap();
       if (prefetch_on) issue_hints();
-      if (did) {
-        last = now_ns();
-        continue;
-      }
-      if (hint_reads) {
-        // Run completion work without sleeping on speculation, including
-        // during drain. In particular a depth-one miss releases its slot
-        // independently of any future demand submission.
+      const uint64_t t = now_ns();
+      const bool stopping = stop.load();
+      if (stopping || clear_state.load() == 1) {
+        if (!drain_start) drain_start = t;
+        const bool idle = q_head.load() == q_tail.load();
+        if (idle && !unseen) {
+          if (stopping) break;
+          hinted.store(false, std::memory_order_release);
+          cache.clear();
+          drain_start = 0;
+          cancelled = false;
+          clear_state.store(2, std::memory_order_release);
+          continue;
+        }
+        if (t - drain_start >= kDrainNs)
+          die("engram: rank %d %s timed out draining %u outstanding CQEs (%u hints)",
+              cfg.rank, stopping ? "stop" : "clear_cache", unseen, hint_reads);
+        if (idle && hint_reads && !cancelled) {
+          cancel_hints();
+          cancelled = true;
+        }
         ring->poll();
         continue;
       }
-      if (stop.load(std::memory_order_relaxed)) break;
-      if (clear_state.load(std::memory_order_acquire) == 1 && n_inflight_reads == 0 &&
-          q_head.load(std::memory_order_relaxed) == q_tail.load(std::memory_order_acquire)) {
-        hinted.store(false, std::memory_order_release);
-        cache.clear();
-        clear_state.store(2, std::memory_order_release);
+      if (hint_reads && t >= next_hint_check) {
+        // Unrelated demand progress must not mask a stuck (possibly promoted) read.
+        next_hint_check = t + kHintNs;
+        for (int i = 0; i < qd; ++i) {
+          if (!slots[i].speculative) continue;
+          if (t >= slots[i].hint_deadline) die("engram: rank %d stalled hint in slot %d", cfg.rank, i);
+          next_hint_check = std::min(next_hint_check, slots[i].hint_deadline);
+        }
+      }
+      if (did) {
+        last = t;
         continue;
       }
-      const uint64_t t = now_ns();
+      if (hint_reads) {
+        ring->poll();
+        continue;
+      }
       if (ka_ns && !ka_inflight && !n_inflight_reads && t - last_io >= ka_ns) {
         keepalive();
         submit_reads();
@@ -631,8 +685,8 @@ struct Store::Impl {
       }
       if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
       if (n_inflight_reads) {
-        ring->submit(1);  // block until a read completes
-        if (iowq_pending) iowq_set();
+        ring->wait_for_events(10);  // periodically recheck stop/clear even on stalled I/O
+        ring->poll();
         continue;
       }
       // idle: sleep until submit() wakes us or the next keep-alive read is due

@@ -2,6 +2,7 @@
 // One thread owns a ring. SQEs are used in ring order, so the SQ index array is the identity.
 #pragma once
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -136,7 +137,19 @@ class Uring {
     die("io_uring_enter: %s", strerror(errno));
   }
   // Enters the kernel to run completion work without blocking.
-  void poll() { syscall(__NR_io_uring_enter, fd_, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0); }
+  void poll() {
+    if (syscall(__NR_io_uring_enter, fd_, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
+        errno != EINTR && errno != EAGAIN && errno != EBUSY)
+      die("io_uring_enter(GETEVENTS): %s", strerror(errno));
+    // Retryable errors return to the worker's deadline and shutdown checks.
+  }
+  void wait_for_events(int ms) {
+    pollfd p{fd_, POLLIN, 0};
+    const int rc = ::poll(&p, 1, ms);
+    if (rc < 0 && errno != EINTR) die("io_uring wait: %s", strerror(errno));
+    if (rc > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
+      die("io_uring wait: revents=%x", p.revents);
+  }
 
   unsigned cq_ready() const { return __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE) - *cq_head_; }
   const io_uring_cqe& cqe(unsigned i) const { return cqes_[(*cq_head_ + i) & cq_mask_]; }
