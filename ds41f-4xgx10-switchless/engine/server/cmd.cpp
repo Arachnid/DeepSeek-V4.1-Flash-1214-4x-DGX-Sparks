@@ -1123,6 +1123,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       g_gt_prev_wait = gt_t_wait;
     }
     const int gt_prev_R = prev_R;
+    const uint64_t gt_prev_mid = prev_id;
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
     if (s.ema_eligible && s.launch_S >= 2) {
@@ -1296,15 +1297,17 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       const double late_ms = (gt_t_late - gt_t_wait) * 1e3;
       const double host_ms = (g_t_launch.back() - gt_t_wait) * 1e3;
       std::fprintf(stderr,
-                   "GAP_TRACE sid=%llu psid=%llu t=%.1f i=%d S=%d n=%d R=%d prevR=%d prevGpu=%.2f dt=%.2f late=%.2f host=%.2f emit=%d sing=%d\n",
-                   (unsigned long long)gt_cur_step, (unsigned long long)g_gt_prev_step, gt_t_wait * 1e3, i, s.launch_S,
-                   n, o.step_rows, gt_prev_R, prev_gpu_ms, gt_dt_ms, late_ms, host_ms, gt_emit_tot, gt_sing);
+                   "GAP_TRACE sid=%llu psid=%llu mid=%llu pmid=%llu t=%.1f i=%d S=%d n=%d R=%d prevR=%d prevGpu=%.2f dt=%.2f late=%.2f host=%.2f emit=%d sing=%d\n",
+                   (unsigned long long)gt_cur_step, (unsigned long long)g_gt_prev_step, (unsigned long long)s.id,
+                   (unsigned long long)gt_prev_mid, gt_t_wait * 1e3, i, s.launch_S, n, o.step_rows, gt_prev_R,
+                   prev_gpu_ms, gt_dt_ms, late_ms, host_ms, gt_emit_tot, gt_sing);
     }
     if (gt_on) g_gt_prev_step = gt_cur_step;
   }
   if (gt_on && stats.steps > 0) {
-    std::fprintf(stderr, "GAP_TRACE_END sid=%llu t=%.1f n=%d steps=%d lastR=%d lastGpu=%.2f\n",
-                 (unsigned long long)g_gt_prev_step, now_s() * 1e3, n, stats.steps, prev_R, m.gpu_ms(prev_id));
+    std::fprintf(stderr, "GAP_TRACE_END sid=%llu lastMid=%llu t=%.1f n=%d steps=%d lastR=%d lastGpu=%.2f\n",
+                 (unsigned long long)g_gt_prev_step, (unsigned long long)prev_id, now_s() * 1e3, n, stats.steps,
+                 prev_R, m.gpu_ms(prev_id));
   }
   m.use_slot(slot0);
   if (st) *st = stats;

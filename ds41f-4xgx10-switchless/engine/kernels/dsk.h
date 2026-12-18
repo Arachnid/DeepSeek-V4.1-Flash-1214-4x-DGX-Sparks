@@ -296,6 +296,8 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // row slots a pass up to 32 rows, 4 above), or 2 / 4; + 16: read the raw scales even when w carries their 1-bit code
 // (c1 / c3, c2; the same bits either way).
 size_t moe_rows_workspace_bytes();
+// Per-device attribute setup for compact MoE kernels (safe to call ahead of CUDA graph capture).
+void moe_init();
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq = 0, bool top3 = false);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the

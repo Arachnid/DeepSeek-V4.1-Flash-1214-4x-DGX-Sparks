@@ -57,6 +57,8 @@ struct ServeOptions {
   // --profile-from-req N: request N's first command opens nsys's capture range on every rank
   // (model::kFlagProfile; nsys --capture-range=cudaProfilerApi), until the server stops. 0: never.
   uint64_t profile_from_req = 0;
+  // --bgraph-check: diagnostics comparing batch drafts against solo drafts; disables draft suppression.
+  bool bgraph_check = false;
 };
 
 // Serves until SIGINT / SIGTERM, then stops the other ranks (kCmdStop). Rank 0 only.

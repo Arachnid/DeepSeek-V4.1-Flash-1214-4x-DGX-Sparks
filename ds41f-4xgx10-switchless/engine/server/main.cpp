@@ -855,6 +855,7 @@ int main(int argc, char** argv) {
     std::copy(a.spec_cost, a.spec_cost + 3, so.spec_cost);
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
+    so.bgraph_check = a.bgraph_check;
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");

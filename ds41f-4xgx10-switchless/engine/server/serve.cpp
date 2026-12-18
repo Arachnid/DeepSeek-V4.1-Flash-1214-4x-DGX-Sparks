@@ -1403,6 +1403,31 @@ class Server {
     return true;
   }
 
+  static int gap_trace_lvl() {
+    static const int v = getenv("DSGB10_GAP_TRACE") ? atoi(getenv("DSGB10_GAP_TRACE")) : 0;
+    return v;
+  }
+
+  // Frozen conservative lower bound (us) on an exact 10-layer prefill slice duration.
+  // Bins: [27,32), [32,48), [48,64), [64,96), [96,128) x lbeg in {0,10,20,30}.
+  // 0 = insufficient observations (never suppresses). Populated from P0 SLICE_TRACE.
+  static uint32_t ramp_slice_lower_us(int rows, int lbeg) {
+    if (rows < 27 || rows >= kReplay) return 0;
+    if (lbeg != 0 && lbeg != 10 && lbeg != 20 && lbeg != 30) return 0;
+    const int rbin = rows < 32 ? 0 : rows < 48 ? 1 : rows < 64 ? 2 : rows < 96 ? 3 : 4;
+    const int lbin = lbeg / 10;
+    // Populated from 9 C=16 ramp runs (3x trace_c16: prose, code, t1_think) as floor(min_us/500)*500 for n>=16.
+    // Verified 0/69 false suppressions in shadow replay (Arm A: 51/0, Arm B: 18/0).
+    static constexpr uint32_t kTable[5][4] = {
+        {22500, 21000, 20000, 22500},  // [27,32): n=57 per lbeg
+        {24500, 23000, 21500, 25000},  // [32,48): n=30 per lbeg
+        {32500, 31000, 32000, 33500},  // [48,64): n=45 per lbeg
+        {0, 0, 0, 0},                  // [64,96): n=0 (insufficient)
+        {0, 0, 0, 0},                  // [96,128): n=0 (insufficient)
+    };
+    return kTable[rbin][lbin];
+  }
+
   // Execute one layer slice of the currently owned interruptible prefill piece.
   // Returns true when the read itself is finished (sampled, or finished-on-cancel) and ready to settle().
   bool step_owner(Read& r, bool draining_stop) {
@@ -1445,6 +1470,8 @@ class Server {
                 ((first_slice && owner_.pc_fresh) ? kPfFresh : 0);
       c.next = (last_slice && !owner_.cancelled) ? owner_.next_rows : 0;
     }
+    const bool sl_trace = gap_trace_lvl() > 0;
+    const double t_sl0 = sl_trace ? now_s() : 0.0;
     uint64_t k = ~0ull;
     {
       WatchdogGuard wd_guard(wd_);
@@ -1467,6 +1494,20 @@ class Server {
           }
         }
       }
+    }
+    if (sl_trace) {
+      const double sl_ms = (now_s() - t_sl0) * 1e3;
+      int compat = 0;
+      const int cr_lim = active_chunk_rows(!rot_.empty());
+      for (const Read& qrd : reads_) {
+        if (qrd.serial == r.serial) continue;
+        if (!qrd.ced && !qrd.resume && !qrd.owns_images && !qrd.replay_pending && !Io::cancelled(qrd.f.rq) &&
+            qrd.n - qrd.pos <= cr_lim) ++compat;
+      }
+      std::fprintf(stderr,
+                   "SLICE_TRACE req=%llu ser=%llu slot=%d n=%d q=%d pos=%d rows=%d lbeg=%d lend=%d ced=%d rep=%d S=%zu sl_ms=%.2f compat=%d\n",
+                   (unsigned long long)f.rq.h.req_id, (unsigned long long)r.serial, s, n, r.q, owner_.pos,
+                   owner_.rows, lbeg, lend, (int)owner_.ced, (int)owner_.replay, rot_.size(), sl_ms, compat);
     }
     if (!last_slice) {
       owner_.next_layer = lend;
@@ -2106,9 +2147,9 @@ class Server {
       rr[k] = vc > 1 ? vc : 1;
       tot_rr += rr[k];
     }
+    static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
     if (drafts) {
       static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
-      static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
       int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
       if (alloc_v7 && n >= 2) {
         uint32_t cap_us = model::batch_max_step_us(n);
@@ -2165,6 +2206,65 @@ class Server {
       std::copy(o_.spec_cost, o_.spec_cost + 3, c.spec_cost);
       c.spec_gate = o_.spec_gate;
       std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
+    }
+    // Bet 1 (DSGB10_RAMP_SKIP_DRAFT): suppress unusable outgoing DSpark proposals on 1-step high-S ramp turns
+    // when the next exact prefill slice + first extra continuation row exceeds the decode deadline budget.
+    static const int ramp_mode = [] {
+      const char* v = getenv("DSGB10_RAMP_SKIP_DRAFT");
+      if (!v || !*v) return 2;
+      const int m = atoi(v);
+      return (m == 0 || m == 1 || m == 2) ? m : 0;
+    }();
+    static const bool ramp_shadow = getenv("DSGB10_RAMP_SHADOW") && atoi(getenv("DSGB10_RAMP_SHADOW")) != 0;
+    static const bool skip_zero = !getenv("DSGB10_DSPARK_SKIP_ZERO") || atoi(getenv("DSGB10_DSPARK_SKIP_ZERO")) != 0;
+    const CopyKnobs& kn = CopyKnobs::get();
+    if (drafts && (ramp_mode > 0 || ramp_shadow) && !o_.bgraph_check && skip_zero && planned_steps == 1 && n >= 10 &&
+        !turns && alloc_v7 && pf_deadline_on() && deadline_.pending && ws_.decode_due && pending_replay_serial_ == 0 &&
+        !(kn.on && kn.shared > 0)) {
+      char arm = 0;
+      int pf_rows = 0, pf_lbeg = -1;
+      if (owner_.active) {
+        if (!owner_.ced && !owner_.replay && !owner_.cancelled && !owner_.split_replay && owner_.pc_last &&
+            (owner_.next_layer == 10 || owner_.next_layer == 20 || owner_.next_layer == 30)) {
+          arm = 'A';
+          pf_rows = owner_.rows;
+          pf_lbeg = owner_.next_layer;
+        }
+      } else if ((ramp_mode == 2 || (ramp_shadow && ramp_mode == 0)) && (pf_slice_mask() & 1) && !reads_.empty() &&
+                 !pending_admission() && pf_due_first_on() && grace_until_ <= 0) {
+        const auto it = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
+        if (!it->ced && !it->resume && !it->owns_images && !it->replay_pending && !Io::cancelled(it->f.rq) &&
+            it->n - it->pos <= active_chunk_rows(true)) {
+          arm = 'B';
+          pf_rows = it->n - it->pos;
+          pf_lbeg = 0;
+        }
+      }
+      if (arm != 0 && pf_rows >= 27 && pf_rows < kReplay && pf_rows > o_.small_rows) {
+        int next_S = 0;
+        for (int k = 0; k < n; ++k) {
+          if (std::min(e[k].max_new, e[k].limit - e[k].pos0) > rr[k] && !Io::cancelled(fl[k].rq)) ++next_S;
+        }
+        next_S = std::max(0, next_S - 1);  // conservative reserve for 1 unexpected stop
+        if (next_S >= 10) {
+          const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
+          const uint32_t lower = ramp_slice_lower_us(pf_rows, pf_lbeg);
+          const uint32_t tail = model::batch_tail_us(next_S, model::ops::spec_body(next_S + 1) + 1);
+          const bool would_skip = lower > 0 && (uint64_t)lower + (uint64_t)tail > (uint64_t)budget_us + 1500u;
+          if (ramp_shadow) {
+            std::fprintf(stderr,
+                         "RAMP_SHADOW arm=%c mode=%d n=%d nextS=%d rows=%d lbeg=%d lower=%u tail=%u budget=%u skip=%d req0=%llu pos0=%d tot_rr=%d\n",
+                         arm, ramp_mode, n, next_S, pf_rows, pf_lbeg, lower, tail, budget_us, (int)would_skip,
+                         (unsigned long long)fl[0].rq.h.req_id, e[0].pos0, tot_rr);
+          } else if (would_skip) {
+            c.spec_drafts = 0;
+            if (gap_trace_lvl() > 0) {
+              std::fprintf(stderr, "RAMP_SKIP arm=%c n=%d nextS=%d rows=%d lbeg=%d lower=%u tail=%u budget=%u tot_rr=%d\n",
+                           arm, n, next_S, pf_rows, pf_lbeg, lower, tail, budget_us, tot_rr);
+            }
+          }
+        }
+      }
     }
     const double t_dec = now_s();
     issue(c);

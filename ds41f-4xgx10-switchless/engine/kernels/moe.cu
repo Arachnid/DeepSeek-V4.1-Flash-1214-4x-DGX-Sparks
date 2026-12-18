@@ -16,6 +16,7 @@
 #include "kernels/dsk.h"
 
 #include <algorithm>
+#include <mutex>
 #include <type_traits>
 
 namespace dsk {
@@ -2903,16 +2904,7 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
       if (down_geom().wide == 1) {
         constexpr int kGrid = (kT2 + 7 - 1) / 7;
         constexpr size_t kSmem = (size_t)kWRows32 * (kTopK + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
-        static bool attr_set[16] = {};
-        int dev = 0;
-        CUDA_CHECK(cudaGetDevice(&dev));
-        if (dev >= 0 && dev < 16 && !attr_set[dev]) {
-          CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<false, false, 8, 7, 1>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
-          CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, false, 8, 7, 1>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
-          attr_set[dev] = true;
-        }
+        moe_init();
         if (csd)
           launch_pdl(k_moe_down_rg_compact32<true, false, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
         else
@@ -2925,6 +2917,21 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
   } else {
     if (csd) launch_pdl(k_moe_down_rg<true, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
     else launch_pdl(k_moe_down_rg<false, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+  }
+}
+
+void moe_init() {
+  static std::once_flag attr_once[16];
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 16) {
+    std::call_once(attr_once[dev], [] {
+      constexpr size_t kSmem = (size_t)kWRows32 * (kTopK + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<false, false, 8, 7, 1>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, false, 8, 7, 1>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
+    });
   }
 }
 
