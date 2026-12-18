@@ -399,6 +399,7 @@ void run(const Opts& o) {
   }
   const size_t w13 = (size_t)576 * kD / 2, s13 = (size_t)576 * kD / 32, w2 = (size_t)kD * 576 / 2, s2 = (size_t)kD * 576 / 32;
   dsk::MoeWeights base{};
+  base.experts = kPool;
   base.w1 = dev_fill(kPool * w13, 1), base.w3 = dev_fill(kPool * w13, 3), base.w2 = dev_fill(kPool * w2, 5);
   // the bytes a call reads per routed expert in moe_up (w1, w3) and moe_down (w2): raw, and under the code
   // (its words, and the groups off the pair, read raw)
@@ -511,7 +512,7 @@ void run(const Opts& o) {
   // the pool slots after the previous layer's. Window w's logits are in lwin; a round copies its own to lsel.
   const std::vector<int16_t> routes = o.routes.empty() ? std::vector<int16_t>() : route_windows(o.routes, R, o.windows);
   const int nwin = o.routes.empty() ? 1 : (int)(routes.size() / ((size_t)kL * R * 6));
-  const size_t lsel_n = (size_t)kL * kMR * kExperts;
+  const size_t lsel_n = (size_t)kL * kMR * kPool;
   float* lsel = dev_zero<float>(lsel_n);
   float* lwin = dev_zero<float>(nwin * lsel_n);
   std::vector<int> wu(nwin, 0);  // experts a window touches over the 40 layers
@@ -520,10 +521,10 @@ void run(const Opts& o) {
     int slot = 0;
     for (int w = 0; w < nwin; ++w)
       for (int l = 0; l < kL; ++l) {
-        float* hw = &hl[w * lsel_n + (size_t)l * kMR * kExperts];
+        float* hw = &hl[w * lsel_n + (size_t)l * kMR * kPool];
         if (o.routes.empty()) {
           for (int m = 0; m < R; ++m)
-            for (int k = 0; k < 6; ++k) hw[(size_t)m * kExperts + (l * nu + (m * 6 + k) % nu) % kPool] = 5.f - 0.1f * k;
+            for (int k = 0; k < 6; ++k) hw[(size_t)m * kPool + (l * nu + (m * 6 + k) % nu) % kPool] = 5.f - 0.1f * k;
           wu[w] += nu;
           continue;
         }
@@ -534,7 +535,7 @@ void run(const Opts& o) {
             if (e < 0) continue;
             auto it = at.find(e);
             if (it == at.end()) it = at.emplace(e, slot++ % kPool).first;
-            hw[(size_t)m * kExperts + it->second] = 5.f - 0.1f * k;
+            hw[(size_t)m * kPool + it->second] = 5.f - 0.1f * k;
           }
         wu[w] += (int)at.size();
       }
@@ -773,15 +774,15 @@ void run(const Opts& o) {
       if (v.moe_up >= 0) mc.up = mc.up16 = v.moe_up;
       if (v.moe_down >= 0) mc.down = mc.down16 = v.moe_down;
       const dsk::MoeWeights& mw = o.scales >= 0 && !v.raw ? MWc[L % kCopies] : MW[L % kCopies];
-      const float* lg = lsel + (size_t)L * kMR * kExperts;
+      const float* lg = lsel + (size_t)L * kMR * kPool;
       if (R > kG && v.wide_moe) {
-        dsk::router_topk(lg, bias, R, kExperts, ridx, rwts, 1.5f, st);
-        dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, mw, pws, ymoe, st);
+        dsk::router_topk(lg, bias, R, kPool, ridx, rwts, 1.5f, st);
+        dsk::moe_prefill(yq, ys, R, ridx, rwts, kPool, mw, pws, ymoe, st);
       } else {
         for (int r0 = 0; r0 < R; r0 += kG) {
           const int m = std::min(kG, R - r0);
           mc.down = m == 1 ? 2 : 4;
-          dsk::moe_routed(yq + (size_t)r0 * kD, ys + (size_t)r0 * kD / 32, m, lg + (size_t)r0 * kExperts, bias, kExperts,
+          dsk::moe_routed(yq + (size_t)r0 * kD, ys + (size_t)r0 * kD / 32, m, lg + (size_t)r0 * kPool, bias, kPool,
                           1.5f, mw, ws, ymoe + (size_t)r0 * kD, mc, st);
         }
       }

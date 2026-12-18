@@ -262,7 +262,7 @@ struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
-  int experts = 512;  // bounds for decode with externally supplied picks (default: bitmap capacity)
+  int experts = 0;  // decode requires the allocated stack depth, independent of bitmap capacity
 };
 
 struct MoeCfg {

@@ -67,6 +67,19 @@ struct Params {
   const int32_t* pos = nullptr;
 };
 
+// A missing pick is represented by bad, never by an out-of-range union
+// entry. Reject corrupt device metadata before indexing workspace or weights.
+__device__ __forceinline__ int checked_union_count(const Params& a) {
+  const int n = __ldcg(&a.u->n);
+  if (unsigned(n) > unsigned(a.M * kTopK) || n > a.E) __trap();
+  return n;
+}
+__device__ __forceinline__ int checked_union_id(const Params& a, int i) {
+  const int id = __ldcg(&a.u->id[i]);
+  if (unsigned(id) >= unsigned(a.E)) __trap();
+  return id;
+}
+
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
 // Never index the masks with a missing pick. Carry bad rows through to the down kernel's
 // output as NaNs for the sampler's numerical check, even if the entire union is empty.
@@ -279,11 +292,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   __shared__ std::conditional_t<PreUnion, uint32_t, Union<kLowRows, FusedRouter>> U;
   __shared__ float red[WK][kMaxRows][64];
   auto u_n = [&]() -> int {
-    if constexpr (PreUnion) return __ldcg(&a.u->n);
+    if constexpr (PreUnion) return checked_union_count(a);
     else return U.n;
   };
   auto u_id = [&](int u) -> int {
-    if constexpr (PreUnion) return __ldcg(&a.u->id[u]);
+    if constexpr (PreUnion) return checked_union_id(a, u);
     else return U.id[u];
   };
   auto u_rows = [&](int u) -> uint32_t {
@@ -623,11 +636,11 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   __shared__ std::conditional_t<PreUnion, uint32_t, Union<RB, FusedRouter>> U;
   __shared__ float red[WK][RB][64];
   auto u_n = [&]() -> int {
-    if constexpr (PreUnion) return __ldcg(&a.u->n);
+    if constexpr (PreUnion) return checked_union_count(a);
     else return U.n;
   };
   auto u_id = [&](int u) -> int {
-    if constexpr (PreUnion) return __ldcg(&a.u->id[u]);
+    if constexpr (PreUnion) return checked_union_id(a, u);
     else return U.id[u];
   };
   auto u_rows = [&](int u) -> uint32_t {
@@ -1354,7 +1367,11 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   auto u_id = [&](int u) -> int { return U.id[u]; };
   auto u_rows = [&](int u) -> uint32_t { return U.rows[u]; };
   auto u_ord = [&](int u, int m) -> int {
-    if constexpr (PreUnion) return (int)((U.ord[u] >> (4 * m)) & 0xFu);
+    if constexpr (PreUnion) {
+      const int ord = (U.ord[u] >> (4 * m)) & 0xFu;
+      if (ord >= K) __trap();
+      return ord;
+    }
     else return (int)U.ordinal[u][m];
   };
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -1365,10 +1382,10 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_compact(Params a) {
   constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   if constexpr (PreUnion) {
-    const int un = __ldcg(&a.u->n);
+    const int un = checked_union_count(a);
     if (threadIdx.x == 0) U.n = un, U.bad = __ldcg(&a.u->bad);
     for (int i = threadIdx.x; i < un; i += blockDim.x) {
-      U.id[i] = __ldcg(&a.u->id[i]);
+      U.id[i] = checked_union_id(a, i);
       U.rows[i] = __ldcg(&a.u->rows[i]);
       U.ord[i] = (uint32_t)__ldcg(reinterpret_cast<const unsigned long long*>(&a.u->ord_pk[i]));
     }
@@ -1557,7 +1574,11 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
   auto u_id = [&](int u) -> int { return U.id[u]; };
   auto u_rows = [&](int u) -> uint32_t { return U.rows[u]; };
   auto u_ord = [&](int u, int m) -> int {
-    if constexpr (PreUnion) return (int)((U.ord[u] >> (4 * m)) & 0xFu);
+    if constexpr (PreUnion) {
+      const int ord = (U.ord[u] >> (4 * m)) & 0xFu;
+      if (ord >= K) __trap();
+      return ord;
+    }
     else return (int)U.ordinal[u][m];
   };
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -1568,10 +1589,10 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_r16_compact(Para
   constexpr int kOverlapCols = kOverlap ? (kLastCta * R - (kT2 - R)) * 16 : 0;
   const int tile0 = kOverlap ? min(int(blockIdx.x) * R, kT2 - R) : int(blockIdx.x) * R;
   if constexpr (PreUnion) {
-    const int un = __ldcg(&a.u->n);
+    const int un = checked_union_count(a);
     if (threadIdx.x == 0) U.n = un, U.bad = __ldcg(&a.u->bad);
     for (int i = threadIdx.x; i < un; i += blockDim.x) {
-      U.id[i] = __ldcg(&a.u->id[i]);
+      U.id[i] = checked_union_id(a, i);
       U.rows[i] = __ldcg(&a.u->rows[i]);
       U.ord[i] = __ldcg(reinterpret_cast<const unsigned long long*>(&a.u->ord_pk[i]));
     }
@@ -2983,7 +3004,8 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st, int* idx_out,
                 float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0, const float* bias_bos,
                 const int32_t* pos) {
-  if (M < 1 || M > kMaxRows || E < kTopK || E > 32 * kMaskWords) die("moe_routed: M=%d E=%d", M, E);
+  if (M < 1 || M > kMaxRows || E < kTopK || E > 32 * kMaskWords || E > w.experts)
+    die("moe_routed: M=%d E=%d allocated=%d", M, E, w.experts);
   if (!idx_out != !wts_out) die("moe_routed: idx_out and wts_out go together");
   uint8_t* hq = static_cast<uint8_t*>(ws);
   Params p{xq, xs, nullptr, nullptr, M, w, hq, hq + moe_hs_offset(M), y,

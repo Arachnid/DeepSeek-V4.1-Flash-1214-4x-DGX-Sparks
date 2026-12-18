@@ -239,6 +239,7 @@ static void test_moe() {
     return (const uint8_t*)t;
   };
   dsk::MoeWeights mw{};
+  mw.experts = E;
   tile4(w1, s1, E * I, D, mw.w1, mw.s1);
   tile4(w3, s3, E * I, D, mw.w3, mw.s3);
   tile4(w2, s2, E * D, I, mw.w2, mw.s2);
@@ -414,7 +415,6 @@ static void test_moe() {
   // No winning keys in row 0. Keep the sentinel visible and exclude it from both kinds of union.
   CUDA_CHECK(cudaMemset(dl, 0xff, E * sizeof(float)));
   auto* u = dev_alloc<dsk::RouteUnion>(1);
-  mw.experts = E;
   for (int m : {1, 8}) {
     dsk::router_topk_union(dl, db, m, E, di1, dw1, u, 1.5f, 0);
     dsk::MoeCfg cfg{};
@@ -1021,6 +1021,7 @@ static void test_prefill_moe() {
     wt = t, st = ts;
   };
   dsk::MoeWeights mw{};
+  mw.experts = E;
   tile4(w1, s1, E * I, D, mw.w1, mw.s1);
   tile4(w3, s3, E * I, D, mw.w3, mw.s3);
   tile4(w2, s2, E * D, I, mw.w2, mw.s2);
@@ -1577,6 +1578,7 @@ static void test_rows16_moe() {
     return (const uint8_t*)t;
   };
   dsk::MoeWeights ref{};
+  ref.experts = E0;
   tile4(w1, s1, E0 * I, D, ref.w1, ref.s1);
   tile4(w3, s3, E0 * I, D, ref.w3, ref.s3);
   tile4(w2, s2, E0 * D, I, ref.w2, ref.s2);
@@ -1586,6 +1588,7 @@ static void test_rows16_moe() {
   constexpr int kPoolE = 128;
   const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
   dsk::MoeWeights pool = ref;  // already in the tiled layouts: random bytes in any layout are random
+  pool.experts = kPoolE;
   pool.w1 = dev_fill16(kPoolE * w13, 1), pool.s1 = dev_fill16(kPoolE * s13, 2, 118, 8);
   pool.w3 = dev_fill16(kPoolE * w13, 3), pool.s3 = dev_fill16(kPoolE * s13, 4, 118, 8);
   pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = dev_fill16(kPoolE * s2b, 6, 118, 8);
@@ -1770,6 +1773,7 @@ static void test_moe_code() {
     return (const uint8_t*)t;
   };
   dsk::MoeWeights ref{};
+  ref.experts = E0;
   tile4(w1, s1, E0 * I, D, ref.w1, ref.s1);
   tile4(w3, s3, E0 * I, D, ref.w3, ref.s3);
   tile4(w2, s2, E0 * D, I, ref.w2, ref.s2);
@@ -1793,6 +1797,7 @@ static void test_moe_code() {
     return (const uint8_t*)d;
   };
   dsk::MoeWeights pool = ref;  // the shared expert's stays
+  pool.experts = kPoolE;
   pool.w1 = dev_fill16(kPoolE * w13, 1), pool.s1 = synth(s13);
   pool.w3 = dev_fill16(kPoolE * w13, 3), pool.s3 = synth(s13);
   pool.w2 = dev_fill16(kPoolE * w2b, 5), pool.s2 = synth(s2b);
@@ -2266,6 +2271,7 @@ static void test_rg() {
     constexpr int kPoolE = 128;
     const size_t w13 = (size_t)I * D / 2, s13 = (size_t)I * D / 32, w2b = (size_t)D * I / 2, s2b = (size_t)D * I / 32;
     dsk::MoeWeights pool{};
+    pool.experts = kPoolE;
     pool.sh_w1 = tile8(shw1, I, D), pool.sh_s1 = dev(shs1);
     pool.sh_w3 = tile8(shw3, I, D), pool.sh_s3 = dev(shs3);
     pool.sh_w2 = tile8(shw2, D, I), pool.sh_s2 = dev(shs2);

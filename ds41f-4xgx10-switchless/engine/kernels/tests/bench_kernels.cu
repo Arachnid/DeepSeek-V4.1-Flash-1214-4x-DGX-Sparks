@@ -281,6 +281,7 @@ static void bench_moe(bool sweep) {
   const size_t per_expert = 2 * (w13 + s13) + w2 + s2;
   const size_t sh_bytes = 2 * ((size_t)kI * kD + kI / 32 * (kD / 32)) + (size_t)kD * kI + kD / 32 * (kI / 32);
   dsk::MoeWeights base{};
+  base.experts = NE;
   base.w1 = dev_fill(NE * w13, 1), base.s1 = dev_fill(NE * s13, 2, 120, 8);
   base.w3 = dev_fill(NE * w13, 3), base.s3 = dev_fill(NE * s13, 4, 120, 8);
   base.w2 = dev_fill(NE * w2, 5), base.s2 = dev_fill(NE * s2, 6, 120, 8);
@@ -398,6 +399,7 @@ static void bench_step() {
   const double per_expert = 2.0 * (w13 + s13) + w2 + s2;
   const double sh_bytes = 2.0 * (576.0 * kD + 18 * 160) + (double)kD * 576 + 160 * 18;
   dsk::MoeWeights base{};
+  base.experts = NE;
   base.w1 = dev_fill(NE * w13, 1), base.s1 = dev_fill(NE * s13, 2, 120, 8);
   base.w3 = dev_fill(NE * w13, 3), base.s3 = dev_fill(NE * s13, 4, 120, 8);
   base.w2 = dev_fill(NE * w2, 5), base.s2 = dev_fill(NE * s2, 6, 120, 8);
@@ -430,7 +432,7 @@ static void bench_step() {
   CUDA_CHECK(cudaMalloc(&os, 8 * 2048 / 32));
   CUDA_CHECK(cudaMalloc(&lg, 8 * 384 * 4));
   float* lsel;
-  CUDA_CHECK(cudaMalloc(&lsel, (size_t)kL * 8 * 384 * 4));
+  CUDA_CHECK(cudaMalloc(&lsel, (size_t)kL * 8 * NE * 4));
   CUDA_CHECK(cudaMemset(lg, 0, 8 * 384 * 4));
   CUDA_CHECK(cudaMalloc(&bias, 384 * 4));
   CUDA_CHECK(cudaMemset(bias, 0, 384 * 4));
@@ -472,10 +474,10 @@ static void bench_step() {
         for (int k = 0; k < 6; ++k) h[l * 48 + m * 6 + k] = (l * nu + (m * 6 + k) % nu) % NE;
     CUDA_CHECK(cudaMemcpy(idx, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
     {  // logits that make the fused router pick the same experts
-      std::vector<float> hl((size_t)kL * 8 * 384, -10.f);
+      std::vector<float> hl((size_t)kL * 8 * NE, -10.f);
       for (int l = 0; l < kL; ++l)
         for (int m = 0; m < M; ++m)
-          for (int k = 0; k < 6; ++k) hl[((size_t)l * 8 + m) * 384 + h[l * 48 + m * 6 + k]] = 5.f - 0.1f * k;
+          for (int k = 0; k < 6; ++k) hl[((size_t)l * 8 + m) * NE + h[l * 48 + m * 6 + k]] = 5.f - 0.1f * k;
       CUDA_CHECK(cudaMemcpy(lsel, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice));
     }
     dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16};
@@ -514,7 +516,7 @@ static void bench_step() {
         }
         if (fuse & 8) {  // top-6 inside the MoE kernels (from logits standing in for this layer's gate)
           if (!(skip & 4))
-            dsk::moe_routed(xq, xs, M, lsel + (size_t)l * 8 * 384, bias, 384, 1.5f, MW[l % kCopies], ws, y, mc, st);
+            dsk::moe_routed(xq, xs, M, lsel + (size_t)l * 8 * NE, bias, NE, 1.5f, MW[l % kCopies], ws, y, mc, st);
         } else {
           if (!(skip & 2)) dsk::router_topk(lg, bias, M, 384, idx_dummy, wts + l * 48, 1.5f, st);
           if (!(skip & 4)) dsk::moe(xq, xs, M, idx + l * 48, wts + l * 48, MW[l % kCopies], ws, y, mc, st);
@@ -701,6 +703,7 @@ static void bench_prefill() {
   // Routed experts of one layer (384 x 4.7 MB per rank: never in L2) and the shared expert.
   const size_t w13 = (size_t)kI * kD / 2, s13 = (size_t)kI * kD / 32, w2b = (size_t)kD * kI / 2, s2b = (size_t)kD * kI / 32;
   dsk::MoeWeights mw{};
+  mw.experts = E;
   mw.w1 = dev_fill(E * w13, 1), mw.s1 = dev_fill(E * s13, 2, 120, 8);
   mw.w3 = dev_fill(E * w13, 3), mw.s3 = dev_fill(E * s13, 4, 120, 8);
   mw.w2 = dev_fill(E * w2b, 5), mw.s2 = dev_fill(E * s2b, 6, 120, 8);
@@ -942,6 +945,7 @@ static void bench_moe_real() {
   up_b[0].assign(E, 2.0 * (w13 + s13)), down_b[0].assign(E, (double)(w2b + s2b));
   up_b[1] = up_b[0], down_b[1] = down_b[0];
   dsk::MoeWeights mw{};
+  mw.experts = E;
   mw.w1 = dev_fill(E * w13, 1), mw.w3 = dev_fill(E * w13, 3), mw.w2 = dev_fill(E * w2b, 5);
   mw.sh_w1 = dev_fill((size_t)kI * kD, 7), mw.sh_s1 = dev_fill((size_t)kI / 32 * (kD / 32), 8, 118, 16);
   mw.sh_w3 = dev_fill((size_t)kI * kD, 9), mw.sh_s3 = dev_fill((size_t)kI / 32 * (kD / 32), 10, 118, 16);
@@ -1234,6 +1238,7 @@ static void bench_mscale() {
   const size_t sh_bytes = 2 * ((size_t)kI * kD + kI / 32 * (kD / 32)) + (size_t)kD * kI + kD / 32 * (kI / 32);
 
   dsk::MoeWeights base{};
+  base.experts = NE;
   base.w1 = dev_fill(NE * w13, 1), base.w3 = dev_fill(NE * w13, 3), base.w2 = dev_fill(NE * w2, 5);
   uint8_t *ds1, *ds3, *ds2;
   uint32_t *dc1, *dc3, *dc2;
@@ -1420,6 +1425,7 @@ static void bench_moe_wide() {
   const int E = 384, kD = 5120, kI = 576;
   const size_t w13 = (size_t)kI * kD / 2, s13 = (size_t)kI * kD / 32, w2 = (size_t)kD * kI / 2, s2 = (size_t)kD * kI / 32;
   dsk::MoeWeights mw{};
+  mw.experts = E;
   mw.w1 = dev_fill(E * w13, 1), mw.w3 = dev_fill(E * w13, 3), mw.w2 = dev_fill(E * w2, 5);
   mw.s1 = dev_fill(E * s13, 2, 118, 8), mw.s3 = dev_fill(E * s13, 4, 118, 8), mw.s2 = dev_fill(E * s2, 6, 118, 8);
   mw.sh_w1 = dev_fill((size_t)kI * kD, 10), mw.sh_s1 = dev_fill(kI / 32 * (kD / 32), 20, 118, 8);

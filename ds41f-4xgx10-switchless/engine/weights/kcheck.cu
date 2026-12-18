@@ -322,6 +322,7 @@ int main(int argc, char** argv) {
                        ptr("ffn.shared_experts.w1.weight"), ptr("ffn.shared_experts.w1.scale"),
                        ptr("ffn.shared_experts.w3.weight"), ptr("ffn.shared_experts.w3.scale"),
                        ptr("ffn.shared_experts.w2.weight"), ptr("ffn.shared_experts.w2.scale")};
+    mw.experts = int(T(P + "ffn.experts.w1.weight").shape[0]);
     auto* dx = dev_copy<__nv_bfloat16>(x.data.data(), x.data.size());
     auto *dq = dev_zero<uint8_t>(size_t(M8) * D), *dqs = dev_zero<uint8_t>(size_t(M8) * D / 32);
     dsk::act_quant(dx, M8, D, dq, dqs, 0);

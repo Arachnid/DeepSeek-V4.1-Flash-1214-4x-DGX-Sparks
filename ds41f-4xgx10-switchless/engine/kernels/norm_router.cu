@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
                      int kp, cudaStream_t st, const int* sess, const int* rows, const float* bias_bos,
                      const int32_t* pos) {
-  if (E > 512 || k0 < 1 || k0 >= kTopK || kp < kTopK || kp > 16) die("router_topk_oea: E=%d k0=%d kp=%d", E, k0, kp);
+  if (M < 1 || E < 1 || E > 512 || k0 < 1 || k0 >= kTopK || kp < kTopK || kp > 16) die("router_topk_oea: E=%d k0=%d kp=%d", E, k0, kp);
   launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp, sess,
              rows, bias_bos, pos);
 }
@@ -180,7 +180,7 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
 
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
                  cudaStream_t st, bool pdl, const float* bias_bos, const int32_t* pos) {
-  if (E > 512) die("router_topk: E=%d", E);
+  if (M < 1 || E < 1 || E > 512) die("router_topk: M=%d E=%d", M, E);
   if (pdl)
     launch_pdl(k_router_topk<true>, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale,
                bias_bos, pos);
@@ -191,7 +191,7 @@ void router_topk(const float* logits, const float* bias, int M, int E, int* idx,
 
 void router_topk_union(const float* logits, const float* bias, int M, int E, int* idx, float* wts, RouteUnion* u,
                        float route_scale, cudaStream_t st, bool pdl, const float* bias_bos, const int32_t* pos) {
-  if (E > 512 || M < 1 || M > kMaxRows) die("router_topk_union: M=%d E=%d", M, E);
+  if (E < 1 || E > 512 || M < 1 || M > kMaxRows) die("router_topk_union: M=%d E=%d", M, E);
   const int threads = 32 * M;
   if (pdl)
     launch_pdl(k_router_topk_union<true>, dim3(1), dim3(threads), 0, st, true, logits, bias, E, M, idx, wts, u, route_scale,
