@@ -111,13 +111,13 @@ void gemv_fp8(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, con
 // Several matrices with the same input and K in one launch (e.g. wq_a + wkv, w1 + w3).
 // Every N must be a multiple of the rows per CTA (8 * mt * wn).
 void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
-                    cudaStream_t st);
+                    cudaStream_t st, const uint8_t* skip_seg1 = nullptr);
 // With the RMSNorm in front fused in: every CTA normalises bf16 x [M][K] (K a multiple of 256) with
 // weight norm_w and quantises it into shared memory while its first weights load (no separate norm
 // or act_quant launch). Optionally CTA 0 also writes the normed bf16 (y_out) and its act_quant.
 void gemv_fp8_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const Fp8Seg* segs, int nseg,
                    int K, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* y_out = nullptr, uint8_t* q_out = nullptr,
-                   uint8_t* qs_out = nullptr);
+                   uint8_t* qs_out = nullptr, const uint8_t* skip_seg1 = nullptr);
 // The same on CUDA cores (fp32 FMAs), for comparison.
 void gemv_fp8_cc(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
                  __nv_bfloat16* y, cudaStream_t st);
@@ -173,10 +173,10 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 // for bit. M <= 16: that call. gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1).
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
-                   cudaStream_t st);
+                   cudaStream_t st, const uint8_t* skip_seg1 = nullptr);
 // Single-group MT=2 tiled FP8 GEMV for 9..16 rows (bitwise identical to k_gemv_fp8_r16, STACK:0).
 void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
-                      cudaStream_t st);
+                      cudaStream_t st, const uint8_t* skip_seg1 = nullptr);
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st);
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q = nullptr, uint8_t* qs = nullptr);
@@ -426,7 +426,8 @@ struct L2pfState {  // device memory: how far a layer's windows got (they run in
 // 4 its all-reduce. arrived, finished: the ring's counters (comm::DevChannel::ready and ::seq), which end the
 // prefetch once the window's collective has arrived; nullptr for the attention.
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s);
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s,
+                 const uint8_t* skip_ix = nullptr);
 // DSGB10_L2PF=SPEC or @FILE (unset: the kernel and launches above, unchanged). With it, every window
 // launches k_l2pf2, which takes its plan (targets) and budgets by row class from device memory, so a running engine
 // can be switched (a paired measurement in one engine start): l2pf_tune_poll() re-reads FILE when it changes.

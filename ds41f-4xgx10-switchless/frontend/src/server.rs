@@ -902,6 +902,8 @@ pub(crate) struct Gen {
     first_token: Option<Instant>,
     /// this request in the `context_tokens` gauge until DONE (or until it is dropped)
     context: Option<ContextShare>,
+    trace_frame: u64,
+    trace_last_vis: Option<Instant>,
 }
 
 impl Gen {
@@ -915,8 +917,15 @@ impl Gen {
             };
             match ev {
                 EngineEvent::Tokens(t) => {
+                    self.trace_frame += 1;
+                    let out_before = out.len();
+                    let in_tok_cnt = t.ids.len();
+                    let mut in_raw_bytes = 0usize;
+                    let mut in_dec_bytes = 0usize;
+                    let first_id = t.ids.first().copied().unwrap_or(0);
+                    let arr_now = Instant::now();
                     if !t.ids.is_empty() {
-                        self.first_token.get_or_insert_with(Instant::now);
+                        self.first_token.get_or_insert(arr_now);
                     }
                     if let Some(c) = &mut self.context {
                         c.grow(t.ids.len());
@@ -928,6 +937,7 @@ impl Gen {
                         }
                         self.kept = self.ids.len();
                         let tb = self.app.tok.token_bytes(id);
+                        in_raw_bytes += tb.len();
                         self.gen_bytes.extend_from_slice(tb);
                         self.gen_ends.push(self.gen_bytes.len());
                         if self.stop_ids.contains(&id) {
@@ -964,6 +974,7 @@ impl Gen {
                         }
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
+                        in_dec_bytes += text.len();
                         let marker = if self.app.think_end_id == Some(id) {
                             Some(ControlMarker::ThinkEnd)
                         } else if self.app.eos_id == Some(id) {
@@ -989,7 +1000,25 @@ impl Gen {
                             }
                         }
                     }
+                    let trace_zero = {
+                        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *ON.get_or_init(|| std::env::var("DSGB10_SSE_ZERO_TRACE").ok().as_deref() == Some("1"))
+                    };
+                    let emitted_deltas = out.len() - out_before;
+                    if trace_zero {
+                        let dt_ms = self.trace_last_vis.map(|p| arr_now.duration_since(p).as_secs_f64() * 1e3).unwrap_or(0.0);
+                        if emitted_deltas == 0 || dt_ms >= 95.0 {
+                            eprintln!(
+                                "SSE_ZERO_TRACE req={} frame={} n_tok={} id0={} raw_b={} dec_b={} deltas={} dt_vis_ms={:.2} kept={}",
+                                self.req_id, self.trace_frame, in_tok_cnt, first_id, in_raw_bytes, in_dec_bytes,
+                                emitted_deltas, dt_ms, self.kept
+                            );
+                        }
+                    }
                     if !out.is_empty() {
+                        if emitted_deltas > 0 {
+                            self.trace_last_vis = Some(arr_now);
+                        }
                         return None;
                     }
                 }
@@ -1306,6 +1335,8 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         received_at,
         t0: Instant::now(),
         first_token: None,
+        trace_frame: 0,
+        trace_last_vis: None,
     })
 }
 
@@ -1437,6 +1468,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         received_at,
         t0: Instant::now(),
         first_token: None,
+        trace_frame: 0,
+        trace_last_vis: None,
     })
 }
 

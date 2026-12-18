@@ -17,7 +17,8 @@ constexpr int kGemvRows = 8;  // rows per pass; more rows re-read the weights
 // else W1 into y1. round_bf16 rounds the result to bf16 (a bf16 F.linear), else it stays fp32.
 __global__ void __launch_bounds__(256) gemv_kernel(const uint16_t* x, int rows, int K, const uint16_t* W0,
                                                    const uint16_t* W1, int N0, int N, float* y0, float* y1,
-                                                   int round_bf16) {
+                                                   int round_bf16, const uint8_t* skip) {
+  if (skip && *skip) return;
   extern __shared__ uint16_t xs[];  // [kGemvRows][K]
   int r0 = blockIdx.y * kGemvRows, nr = min(kGemvRows, rows - r0);
   for (int i = threadIdx.x; i < nr * K / 8; i += blockDim.x)
@@ -142,7 +143,7 @@ void compressor_project_rows(const uint16_t* x, const CompressorWeights& w, int 
 }
 
 void gemv_bf16(const uint16_t* x, int rows, int K, const uint16_t* W0, const uint16_t* W1, int N0, int N, float* y0,
-               float* y1, bool round_bf16, cudaStream_t s) {
+               float* y1, bool round_bf16, cudaStream_t s, const uint8_t* skip) {
   static bool once = [] {
     CUDA_CHECK(cudaFuncSetAttribute(gemv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kGemvRows * kDim * (int)sizeof(uint16_t)));
@@ -152,7 +153,7 @@ void gemv_bf16(const uint16_t* x, int rows, int K, const uint16_t* W0, const uin
   if (K > kDim || K % 8) die("gemv_bf16: K=%d", K);
   dim3 grid((N + 7) / 8, (rows + kGemvRows - 1) / kGemvRows);
   size_t smem = (size_t)(rows < kGemvRows ? rows : kGemvRows) * K * sizeof(uint16_t);
-  gemv_kernel<<<grid, 256, smem, s>>>(x, rows, K, W0, W1, N0, N, y0, y1, round_bf16);
+  gemv_kernel<<<grid, 256, smem, s>>>(x, rows, K, W0, W1, N0, N, y0, y1, round_bf16, skip);
   CUDA_CHECK(cudaGetLastError());
 }
 

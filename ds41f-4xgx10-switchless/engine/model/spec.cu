@@ -112,7 +112,7 @@ __device__ __forceinline__ bool cert_row_ok(const ops::StepSamp& sp) {
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                           cudaGraphConditionalHandle h_body, cudaGraphConditionalHandle h_head,
                           cudaGraphConditionalHandle h_fb, int cert_bodies, uint32_t* cert_active,
-                          uint32_t* cert_fb_flag) {
+                          uint32_t* cert_fb_flag, uint8_t* skip_ix) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
@@ -127,6 +127,17 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
         d->tokens[r] = r < R ? ss->next_tok[r] : 0;
         d->pos[r] = ss->next_pos0 + min(r, R - 1);
       }
+    }
+    if (skip_ix) {
+      bool all_valid = true;
+      int max_pos = 0;
+      for (int r = 0; r < kMaxRows; ++r) {
+        const int p = d->pos[r];
+        if (p < 0) all_valid = false;
+        else if (p > max_pos) max_pos = p;
+      }
+      skip_ix[0] = (uint8_t)(all_valid && max_pos <= 511);
+      skip_ix[1] = (uint8_t)(all_valid && max_pos <= 1024);
     }
     *counter += 1;
     int cv = 0;
@@ -237,7 +248,8 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
                                 cudaGraphConditionalHandle h_head, cudaGraphConditionalHandle h_fb, IfHandles hif,
                                 cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, int xmask, int xbase,
-                                int cgm, int cert_b, int cert_base, uint32_t* cert_active, uint32_t* cert_fb_flag) {
+                                int cgm, int cert_b, int cert_base, uint32_t* cert_active, uint32_t* cert_fb_flag,
+                                uint8_t* skip_ix) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -246,6 +258,17 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
   if (threadIdx.x == 0) {
     if (d->spec == ops::kSpecVerify) ops::spec_batch_layout(*d, ss, row0);  // spec_batch.h
     else ops::spec_batch_row0(*d, row0);  // a given step: the host's layout, one row per entry on
+    if (skip_ix) {
+      bool all_valid = true;
+      int max_pos = 0;
+      for (int r = 0; r < kMaxRows; ++r) {
+        const int p = d->pos[r];
+        if (p < 0) all_valid = false;
+        else if (p > max_pos) max_pos = p;
+      }
+      skip_ix[0] = (uint8_t)(all_valid && max_pos <= 511);
+      skip_ix[1] = (uint8_t)(all_valid && max_pos <= 1024);
+    }
     for (int k = 0; k < ops::kMaxSess; ++k)
       for (int j = 0; j < dspark::kMaxAcc; ++j) stab[k * dspark::kMaxAcc + j] = d->sess_slot[k];
     const int S = ops::spec_batch_passes(*d, bent, pstab, ndb);
@@ -293,8 +316,12 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
 __global__ void k_accept_batch_init(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* bstart,
                                     int* ab_src, int* ab_pos, int* ab_slot, int* ab_csrc, int* ab_cpos, int* ab_cslot,
                                     int* ab_meta, cudaGraphConditionalHandle h_acc_sw,
-                                    cudaGraphConditionalHandle h_acc_wh) {
+                                    cudaGraphConditionalHandle h_acc_wh, uint32_t* ver_seq) {
   if (threadIdx.x != 0) return;
+  if (ver_seq) {
+    __threadfence_system();
+    st_release_sys_u32(ver_seq + (in->step % ops::kOutSlots) * 16, in->step + 1);
+  }
   int N = 0;
   for (int k = 0; k < ops::kMaxSess && k < in->nsess; ++k) {
     if (!in->sess_on[k]) continue;
@@ -681,6 +708,26 @@ std::vector<PfGroup> pf_groups(int a, int M, int rq, std::vector<int> snaps, int
       used[r] += n, p += n;
     }
     if (rg[1] > rg[0]) g.back().snap = rg[2];
+  }
+  per_rank = *std::max_element(used, used + kRanks);
+  return g;
+}
+struct PfPairGroup {
+  int seg, g0, pos, rows, owner, row;  // seg in {0,1}, g0 in packed [0, M0+M1), pos in [0, M_seg)
+};
+std::vector<PfPairGroup> pf_groups_pair(int M0, int M1, int rq, int& per_rank) {
+  std::vector<PfPairGroup> g;
+  int used[kRanks] = {};
+  const int offs[2] = {0, M0};
+  const int lens[2] = {M0, M1};
+  for (int seg = 0; seg < 2; ++seg) {
+    for (int p = 0; p < lens[seg];) {
+      const int gg = offs[seg] + p;
+      const int r = gg / rq;
+      const int n = std::min({dspark::kMaxAcc, lens[seg] - p, (r + 1) * rq - gg});
+      g.push_back({seg, gg, p, n, r, used[r]});
+      used[r] += n, p += n;
+    }
   }
   per_rank = *std::max_element(used, used + kRanks);
   return g;
@@ -1277,6 +1324,50 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   }
 }
 
+void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
+  if (L < kSpecLayer0) return;
+  Spec& sp = *spec;
+  const Prefill& p = *pf;
+  int C;
+  const auto gs = pf_groups_pair(M0, M1, p.rq, C);
+  if (C > sp.pf_rows || (int)gs.size() > sp.pf_groups) {
+    sync();
+    cudaFree(sp.pf_mh);
+    cudaFree(sp.pf_acc);
+    cudaFreeHost(sp.pf_acc_h);
+    sp.pf_rows = std::max(sp.pf_rows, C), sp.pf_groups = std::max(sp.pf_groups, (int)gs.size());
+    sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
+    sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
+    sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
+  }
+  for (const PfPairGroup& g : gs)
+    if (g.owner == rank)
+      dspark::main_hidden(U(p.x) + (size_t)(g.g0 - p.r0) * kHcDim, g.rows, L - kSpecLayer0,
+                          sp.pf_mh + ((size_t)rank * C + g.row) * dspark::kMainK, false, st);
+}
+
+void Model::Impl::spec_prefill_accept_pair(int u0, int M0, int u1, int M1) {
+  Spec& sp = *spec;
+  int C;
+  const auto gs = pf_groups_pair(M0, M1, pf->rq, C);
+  const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
+  comm::allgather_multi(ch, &seg, 1, st);
+  for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
+  CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
+  const int units[2] = {u0, u1};
+  int cur_u = -1;
+  for (size_t i = 0; i < gs.size(); ++i) {
+    const PfPairGroup& g = gs[i];
+    if (units[g.seg] != cur_u) {
+      cur_u = units[g.seg];
+      spec_use_slot(cur_u);
+    }
+    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                     sp.pf_acc + 2 * i + 1, st);
+  }
+  spec_use_slot(cur_unit);
+}
+
 // ---- the spec step -------------------------------------------------------------------------------------
 
 cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
@@ -1296,7 +1387,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   if (cert_bodies > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
   // the step's rows, and the body/head switches' values
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, h_head, h_fb, cert_bodies, cert.active, cert.fb_flag);
+  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, h_head, h_fb, cert_bodies, cert.active, cert.fb_flag,
+                               skip_ix_d);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1490,7 +1582,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, h_head, h_fb,
                                      hif, hpass, hchk, dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0, cert_b,
-                                     cert_base, cert.active, cert.fb_flag);
+                                     cert_base, cert.active, cert.fb_flag, skip_ix_d);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1622,7 +1714,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
     k_accept_batch_init<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.draft->batch_start(), sp.ab_src, sp.ab_pos,
                                           sp.ab_slot, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta, h_acc_sw,
-                                          h_acc_wh);
+                                          h_acc_wh, (ver_seq_h && verified_publish() > 0) ? &ver_seq_h[0].v : nullptr);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
     tail.assign(deps, deps + nd);

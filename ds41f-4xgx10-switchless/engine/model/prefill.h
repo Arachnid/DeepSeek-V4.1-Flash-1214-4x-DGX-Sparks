@@ -94,9 +94,13 @@ struct Prefill {
   bool sl_active = false;
   bool sl_ced = false;
   bool sl_replay = false;
+  bool sl_pair = false;
   int sl_slot = -1;
+  int sl_slot2 = -1;
   int sl_handle = -1;
+  int sl_handle2 = -1;
   int sl_a = 0, sl_M = 0;
+  int sl_M1 = 0, sl_M2 = 0;
   int sl_next_L = 0;
   int sl_set = -1;
   std::vector<std::pair<int, uint8_t*>> sl_snaps;

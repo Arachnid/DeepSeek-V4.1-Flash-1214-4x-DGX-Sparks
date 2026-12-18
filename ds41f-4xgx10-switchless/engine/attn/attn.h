@@ -75,7 +75,7 @@ void kv_write(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, co
 // y[r][n] = x[r] . W[n] for bf16 x [rows][K] and bf16 W [N][K] (rows n < N0 from W0 into y0 [rows][N0],
 // the rest from W1 into y1 [rows][N-N0]), fp32 out; round_bf16 rounds to bf16 values (a bf16 F.linear).
 void gemv_bf16(const uint16_t* x, int rows, int K, const uint16_t* W0, const uint16_t* W1, int N0, int N, float* y0,
-               float* y1, bool round_bf16, cudaStream_t s);
+               float* y1, bool round_bf16, cudaStream_t s, const uint8_t* skip = nullptr);
 
 // ---- compressor (kv-source layers 2, 8, 14: ratio 2; layer 20: ratio 1) ---------------------------
 struct CompressorWeights {

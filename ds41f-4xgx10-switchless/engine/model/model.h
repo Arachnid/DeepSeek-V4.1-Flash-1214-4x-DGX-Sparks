@@ -51,9 +51,15 @@ struct RankConfig {
   int32_t pf_toa = 0;
   int32_t wide_rows = 0;
   uint32_t channel_cap = 0;
+  int32_t pf_segment = 0;
+  int32_t verified_publish = 0;
 };
-static_assert(sizeof(RankConfig) == 44, "RankConfig must have no padding");
+static_assert(sizeof(RankConfig) == 52, "RankConfig must have no padding");
+static_assert(offsetof(RankConfig, pf_segment) == 44, "RankConfig::pf_segment offset");
+static_assert(offsetof(RankConfig, verified_publish) == 48, "RankConfig::verified_publish offset");
 RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows);
+int pf_segment();
+int verified_publish();
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
   int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
   const int mode = gsample_mode();
@@ -280,6 +286,8 @@ class Model {
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
+  bool try_verified(uint64_t n, const SampleOut** out) const;
+  bool final_ready(uint64_t n) const;
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
   void set_ctl(uint32_t v);
@@ -311,6 +319,10 @@ class Model {
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, int lbeg = 0, int lend = 0);
+  // Two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2): both segments start at pos 0,
+  // 9 <= M0, M1 <= 63, M0 + M1 <= 126, distinct slots/handles, no CED/replay/images/snapshots.
+  void prefill_pair(int slot0, int M0, int handle0, const Sampling* sp0, int slot1, int M1, int handle1,
+                    const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1);
   // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20
   // rows already kept by the encoder phase ending at P (p.ced_end == P). Zero extra VRAM.
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle = -1, const std::vector<int>& snaps = {},

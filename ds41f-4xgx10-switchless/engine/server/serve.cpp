@@ -1163,6 +1163,21 @@ class Server {
     }
     const bool has_decoders = !rot_.empty();
     if (owner_.active) {
+      if (owner_.pair) {
+        auto it1 = reads_.end(), it2 = reads_.end();
+        for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+          if (it->serial == owner_.serial) it1 = it;
+          else if (it->serial == owner_.serial2) it2 = it;
+        }
+        if (it1 == reads_.end() || it2 == reads_.end())
+          die("serve: pair owner serials=%llu,%llu missing from reads_",
+              (unsigned long long)owner_.serial, (unsigned long long)owner_.serial2);
+        if (step_owner_pair(*it1, *it2, false)) {
+          settle(it2);
+          settle(it1);
+        }
+        return;
+      }
       auto it = reads_.begin();
       for (; it != reads_.end(); ++it)
         if (it->serial == owner_.serial) break;
@@ -1182,6 +1197,34 @@ class Server {
       if (chunk(*it, has_decoders)) settle(it);
       return;
     }
+    if (has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
+        rot_.size() >= 1 && rot_.size() <= 14) {
+      const auto it1 = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
+      if (pair_eligible(*it1)) {
+        const auto it2 = pick_second_for_pair(it1);
+        if (it2 != reads_.end() && pair_schedule_ok(it1->n + it2->n, (int)rot_.size())) {
+          it1->picked = ++ws_.picks;
+          it2->picked = ++ws_.picks;
+          owner_ = SliceOwner{};
+          owner_.active = true;
+          owner_.pair = true;
+          owner_.serial = it1->serial;
+          owner_.serial2 = it2->serial;
+          owner_.rows = it1->n;
+          owner_.rows2 = it2->n;
+          owner_.next_layer = 0;
+          owner_.end_layer = model::kLayers;
+          owner_.pc_last = true;
+          owner_.pc_fresh = true;
+          it1->t_chunk = it2->t_chunk = now_s();
+          if (step_owner_pair(*it1, *it2, false)) {
+            settle(it2);
+            settle(it1);
+          }
+          return;
+        }
+      }
+    }
     const auto it = ws_.chunk_to(reads_.begin(), reads_.end(), active_chunk_rows(has_decoders));
     if (chunk(*it, has_decoders)) settle(it);
   }
@@ -1191,6 +1234,25 @@ class Server {
   void drain_owner_for_stop() {
     if (!owner_.active) return;
     owner_.cancelled = true;
+    if (owner_.pair) {
+      owner_.cancelled2 = true;
+      auto it1 = reads_.end(), it2 = reads_.end();
+      for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+        if (it->serial == owner_.serial) it1 = it;
+        else if (it->serial == owner_.serial2) it2 = it;
+      }
+      if (it1 == reads_.end() || it2 == reads_.end())
+        die("serve: stop drain missing pair owner serials=%llu,%llu",
+            (unsigned long long)owner_.serial, (unsigned long long)owner_.serial2);
+      while (owner_.active) {
+        if (step_owner_pair(*it1, *it2, true)) {
+          settle(it2);
+          settle(it1);
+          break;
+        }
+      }
+      return;
+    }
     auto it = reads_.begin();
     for (; it != reads_.end(); ++it)
       if (it->serial == owner_.serial) break;
@@ -1426,6 +1488,164 @@ class Server {
         {0, 0, 0, 0},                  // [96,128): n=0 (insufficient)
     };
     return kTable[rbin][lbin];
+  }
+
+  bool pair_eligible(const Read& r) const {
+    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > 63 || r.n <= o_.small_rows) return false;
+    if (r.n > active_chunk_rows(true)) return false;
+    if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
+    if (o_.snap_every > 0 && r.n >= o_.snap_every) return false;
+    return !Io::cancelled(r.f.rq);
+  }
+
+  std::list<Read>::iterator pick_second_for_pair(std::list<Read>::iterator it1) {
+    const uint64_t no = ws_.picks + 2;
+    const bool waited = (no % weave::kWaitedEvery) == 0;
+    auto best = reads_.end();
+    for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+      if (it == it1) continue;
+      if (best == reads_.end() || (waited ? it->picked < best->picked : (it->n - it->pos) < (best->n - best->pos)))
+        best = it;
+    }
+    if (best == reads_.end() || !pair_eligible(*best)) return reads_.end();
+    if (best->slot == it1->slot || best->f.rq.h.session_id == it1->f.rq.h.session_id) return reads_.end();
+    if (it1->n + best->n > 126) return reads_.end();
+    return best;
+  }
+
+  // Conservative upper bound (us) for a paired prefill slice of `layers` (5 or 10) at total M.
+  // Calibrated above observed PAIR_TRACE maxima (M=50..62: 10L <=33.9, 5L <=17.1, term <=21.6 ms;
+  // M=65: 10L <=33.5, term <=36.1 ms; M=106..115: 10L <=44.0, 5L <=22.2, term <=27.6 ms).
+  static uint32_t pair_slice_upper_us(int M, int layers, bool terminal) {
+    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : 3;
+    static constexpr uint32_t k10[4] = {26000, 35000, 42000, 46000};
+    const uint32_t base = (layers == 10) ? k10[mbin] : (k10[mbin] * 55u) / 100u;
+    return base + (terminal ? 5000u : 0u);
+  }
+
+  uint32_t pair_budget_us(int S_eff) const {
+    const int sc = std::clamp(S_eff, 1, (int)model::ops::kMaxSess);
+    const uint32_t tail = model::batch_tail_us(sc, model::ops::spec_body(sc) + 1);
+    uint32_t age_us = 0;
+    const double old = oldest_live_decode_enqueue_s();
+    if (old > 0.0) {
+      const double age = (now_s() - old) * 1e6;
+      if (age > 0.0) age_us = (uint32_t)std::min(age, 90000.0);
+    }
+    const uint32_t used = tail + age_us;
+    return used < 90000u ? (90000u - used) : 0u;
+  }
+
+  bool pair_schedule_ok(int M, int S) const {
+    int visits = 0;
+    for (int L = 0; L < model::kLayers;) {
+      const bool can10 = (L + 10 <= model::kLayers);
+      const bool term10 = (L + 10 == model::kLayers);
+      const uint32_t b10 = pair_budget_us(term10 ? S + 2 : S);
+      const bool term5 = (L + 5 == model::kLayers);
+      const uint32_t b5 = pair_budget_us(term5 ? S + 2 : S);
+      if (can10 && b10 >= pair_slice_upper_us(M, 10, term10)) L += 10;
+      else if (b5 >= pair_slice_upper_us(M, 5, term5)) L += 5;
+      else return false;
+      ++visits;
+    }
+    return visits < 8;
+  }
+
+  bool step_owner_pair(Read& r1, Read& r2, bool draining_stop) {
+    Flight &f1 = r1.f, &f2 = r2.f;
+    Session* S1 = find(f1.rq.h.session_id);
+    Session* S2 = find(f2.rq.h.session_id);
+    if (!S1 || S1->slot != r1.slot || (int)S1->hist.size() != 0 ||
+        !S2 || S2->slot != r2.slot || (int)S2->hist.size() != 0)
+      die("serve: pair owner session mismatch");
+    if (Io::cancelled(f1.rq)) owner_.cancelled = true;
+    if (Io::cancelled(f2.rq)) owner_.cancelled2 = true;
+    const double now = now_s();
+    r1.idle_s += now - r1.t_chunk;
+    r2.idle_s += now - r2.t_chunk;
+    const int M = owner_.rows + owner_.rows2;
+    const int lbeg = owner_.next_layer;
+    int lend = owner_.end_layer;
+    if (!draining_stop) {
+      const int S = (int)rot_.size();
+      const bool can10 = (lbeg + 10 <= owner_.end_layer);
+      const bool term10 = (lbeg + 10 == owner_.end_layer);
+      if (can10 && pair_budget_us(term10 ? S + 2 : S) >= pair_slice_upper_us(M, 10, term10)) lend = lbeg + 10;
+      else lend = std::min(lbeg + 5, owner_.end_layer);
+      if (!rot_.empty() && pf_deadline_on()) {
+        const double old = oldest_live_decode_enqueue_s();
+        if (old > 0.0) {
+          deadline_.pending = true;
+          deadline_.oldest_enqueue_s = old;
+        }
+      }
+    }
+    const bool first_slice = (lbeg == 0);
+    const bool last_slice = (lend == owner_.end_layer);
+    Cmd c{};
+    c.op = kCmdPrefillPair;
+    c.slot = r1.slot;
+    c.rows = owner_.rows;
+    c.handle = S1->h;
+    c.sp = f1.sp;
+    c.slot2 = r2.slot;
+    c.rows2 = owner_.rows2;
+    c.handle2 = S2->h;
+    c.sp2 = f2.sp;
+    c.pf_lbeg = lbeg;
+    c.pf_lend = lend;
+    c.flags = (last_slice && !owner_.cancelled ? kPfSample : 0) |
+              (last_slice && !owner_.cancelled2 ? kPfSample2 : 0) |
+              (first_slice ? kPfFresh : 0);
+    const bool sl_trace = gap_trace_lvl() > 0;
+    const double t_sl0 = sl_trace ? now_s() : 0.0;
+    uint64_t k0 = ~0ull, k1 = ~0ull;
+    {
+      WatchdogGuard wd_guard(wd_);
+      issue(c);
+      run_prefill_pair(m_, c, &k0, &k1);
+      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = 0;
+      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = 0;
+      m_.drain();
+      if (k0 != ~0ull && (r1.first.row[0].flags & model::ops::kSampNumerical)) {
+        std::fprintf(stderr, "ERROR: numerical corruption in paired terminal sample req=%llu\n", (unsigned long long)f1.rq.h.req_id);
+        owner_.cancelled = true;
+      }
+      if (k1 != ~0ull && (r2.first.row[0].flags & model::ops::kSampNumerical)) {
+        std::fprintf(stderr, "ERROR: numerical corruption in paired terminal sample req=%llu\n", (unsigned long long)f2.rq.h.req_id);
+        owner_.cancelled2 = true;
+      }
+    }
+    if (sl_trace) {
+      std::fprintf(stderr, "PAIR_TRACE ser=%llu,%llu M=%d+%d=%d lbeg=%d lend=%d S=%zu sl_ms=%.2f\n",
+                   (unsigned long long)r1.serial, (unsigned long long)r2.serial, owner_.rows, owner_.rows2, M,
+                   lbeg, lend, rot_.size(), (now_s() - t_sl0) * 1e3);
+    }
+    if (!last_slice) {
+      owner_.next_layer = lend;
+      if (!draining_stop) ws_.decode_due = true;
+      r1.t_chunk = r2.t_chunk = now_s();
+      return false;
+    }
+    const bool c1 = owner_.cancelled, c2 = owner_.cancelled2;
+    const auto &p1 = r1.prompt(), &p2 = r2.prompt();
+    ++r1.tu().chunks;
+    S1->w = std::max(S1->w, owner_.rows);
+    S1->hist.insert(S1->hist.end(), p1.begin(), p1.begin() + owner_.rows);
+    r1.pos = owner_.rows;
+    r1.replay_done = !c1;
+    r1.tu().pending = !c1;
+    ++r2.tu().chunks;
+    S2->w = std::max(S2->w, owner_.rows2);
+    S2->hist.insert(S2->hist.end(), p2.begin(), p2.begin() + owner_.rows2);
+    r2.pos = owner_.rows2;
+    r2.replay_done = !c2;
+    r2.tu().pending = false;
+    ws_.pf = {};
+    owner_ = SliceOwner{};
+    if (!draining_stop && !rot_.empty() && pf_deadline_on()) ws_.decode_due = true;
+    return true;
   }
 
   // Execute one layer slice of the currently owned interruptible prefill piece.
@@ -2224,7 +2444,7 @@ class Server {
       char arm = 0;
       int pf_rows = 0, pf_lbeg = -1;
       if (owner_.active) {
-        if (!owner_.ced && !owner_.replay && !owner_.cancelled && !owner_.split_replay && owner_.pc_last &&
+        if (!owner_.pair && !owner_.ced && !owner_.replay && !owner_.cancelled && !owner_.split_replay && owner_.pc_last &&
             (owner_.next_layer == 10 || owner_.next_layer == 20 || owner_.next_layer == 30)) {
           arm = 'A';
           pf_rows = owner_.rows;
@@ -2233,7 +2453,9 @@ class Server {
       } else if ((ramp_mode == 2 || (ramp_shadow && ramp_mode == 0)) && (pf_slice_mask() & 1) && !reads_.empty() &&
                  !pending_admission() && pf_due_first_on() && grace_until_ <= 0) {
         const auto it = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
-        if (!it->ced && !it->resume && !it->owns_images && !it->replay_pending && !Io::cancelled(it->f.rq) &&
+        const bool may_pair = model::pf_segment() == 2 && reads_.size() >= 2 && rot_.size() <= 14 &&
+                              pair_eligible(*it) && pick_second_for_pair(it) != reads_.end();
+        if (!may_pair && !it->ced && !it->resume && !it->owns_images && !it->replay_pending && !Io::cancelled(it->f.rq) &&
             it->n - it->pos <= active_chunk_rows(true)) {
           arm = 'B';
           pf_rows = it->n - it->pos;
@@ -2277,8 +2499,34 @@ class Server {
     // in flight until the run returns, so a request that arrives pauses the run for them as it does for a free slot.
     const bool early = end_early();
     const bool burst_on = tokens_burst_on();
+    struct EarlyEm {
+      bool active = false;
+      int row0 = 0;
+      int count = 0;
+      int rem = 0;
+    };
+    std::vector<EarlyEm> early_em(n);
+    const OnBatchEarly on_early = [&](uint64_t, int k, const model::SampleOut& o, int row0, int count) -> bool {
+      if (!burst_on || !drafts || cancel[k] || early_em[k].active) return false;
+      Flight& f = fl[k];
+      if (f.t_done > 0 || Io::cancelled(f.rq) || (f.rq.h.flags & fe::kFlagLogprobs)) return false;
+      if ((ctl & kCtlPause) != 0 || pending_admission()) return false;
+      if ((int)f.out.size() + count >= (int)f.rq.h.max_new_tokens) return false;
+      if (count < 1 || count > model::kMaxRows) return false;
+      int32_t tmp[model::kMaxRows];
+      for (int j = 0; j < count; ++j) {
+        const int32_t t = o.row[row0 + j].token;
+        if (stop_id(f, t)) return false;
+        tmp[j] = t;
+      }
+      tokens_burst(f.rq, tmp, count);
+      f.last_token_enqueue_s = now_s();
+      early_em[k] = {true, row0, count, count};
+      return true;
+    };
     std::vector<std::vector<int32_t>> bursts(n);
     auto flush_k = [&](int k) {
+      early_em[k].active = false;
       if (!bursts[k].empty()) {
         tokens_burst(fl[k].rq, bursts[k].data(), (int)bursts[k].size());
         fl[k].last_token_enqueue_s = now_s();
@@ -2296,6 +2544,26 @@ class Server {
       Flight& f = fl[k];
       samples[k].push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
+      const bool was_early = early_em[k].active && row >= early_em[k].row0 && row < early_em[k].row0 + early_em[k].count;
+      if (was_early) {
+        f.out.push_back(o.row[row].token);
+        if (--early_em[k].rem > 0) return;
+        early_em[k].active = false;
+        if (!cancel[k] && Io::cancelled(f.rq)) {
+          cancel[k] = 1;
+          m_.set_ctl(ctl |= 1u << e[k].slot);
+          if (early && f.t_done <= 0) end_now(k, f, fe::kCancelled);
+          return;
+        }
+        const bool grace_over = grace_until_ <= 0 || now_s() >= grace_until_;
+        if (!(ctl & kCtlPause) && grace_over && pending_admission() && (gone > 0 || admissible())) {
+          m_.set_ctl(ctl |= kCtlPause);
+        } else if (!(ctl & kCtlPause) && c.max_steps <= 0 && due()) {
+          m_.set_ctl(ctl |= kCtlPause);
+          woven = true;
+        }
+        return;
+      }
       if (cancel[k]) return;
       if (Io::cancelled(f.rq)) {  // its slot's bit: it ends after the step that reads it
         cancel[k] = 1;
@@ -2327,7 +2595,8 @@ class Server {
     std::vector<DecodeEnd> dend;
     SpecBatchStats st;
     if (drafts) {
-      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush());
+      dend = spec_batch_loop(m_, c, e, wd_, cb, &st, nullptr, 0, burst_on ? OnBatchFlush(flush_k) : OnBatchFlush(),
+                             burst_on ? on_early : OnBatchEarly());
       for (int k = 0; k < n; ++k) flush_k(k);
       for (int k = 0; k < n; ++k) end[k].sampled = dend[k].sampled, end[k].fed = dend[k].fed, end[k].why = dend[k].why;
     } else {
@@ -2417,8 +2686,11 @@ class Server {
   void sweep() {
     for (auto it = reads_.begin(); it != reads_.end();) {
       const auto cur = it++;
-      if (owner_.active && cur->serial == owner_.serial) {
-        if (Io::cancelled(cur->f.rq)) owner_.cancelled = true;
+      if (owner_.active && (cur->serial == owner_.serial || (owner_.pair && cur->serial == owner_.serial2))) {
+        if (Io::cancelled(cur->f.rq)) {
+          if (cur->serial == owner_.serial) owner_.cancelled = true;
+          else owner_.cancelled2 = true;
+        }
         continue;  // finish-on-cancel: hold read & live slot until started logical piece completes
       }
       if (Io::cancelled(cur->f.rq)) settle(cur);
@@ -2548,7 +2820,9 @@ class Server {
   DecodeDeadline deadline_{};
   struct SliceOwner {
     bool active = false;
+    bool pair = false;
     uint64_t serial = 0;
+    uint64_t serial2 = 0;
     bool replay = false;
     bool ced = false;
     bool split_replay = false;
@@ -2557,6 +2831,7 @@ class Server {
     bool pc_more = false;
     int pos = 0;
     int rows = 0;
+    int rows2 = 0;
     int next_rows = 0;
     int next_layer = 0;
     int end_layer = 0;
@@ -2564,6 +2839,7 @@ class Server {
     int32_t snaps[kMaxSnaps] = {};
     weave::Last pf_after{};
     bool cancelled = false;
+    bool cancelled2 = false;
   };
   SliceOwner owner_{};
   double last_decode_out_s_ = 0.0;

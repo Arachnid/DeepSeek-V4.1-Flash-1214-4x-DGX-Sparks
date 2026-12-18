@@ -113,7 +113,7 @@ struct Queue2 {  // every target's ranges, in the order the step reads them
 
 __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, int layer, int window, int R, int idx,
                                               const unsigned long long* arrived, const unsigned long long* finished,
-                                              L2pfState* state, const Tune* tune) {
+                                              L2pfState* state, const Tune* tune, const uint8_t* skip_ix) {
   __shared__ uint32_t s_end[kRanges * 2];
   __shared__ uint32_t s_par[4];  // first, budget, ns_chunk, where the layer's earlier windows ended
   __shared__ uint32_t s_lim;     // the chunks up to the window's last allowed target
@@ -128,13 +128,16 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
     const int from = window == 1 ? kL2pfWqa : window == 2 ? kL2pfWqb : window == 3 ? kL2pfWoa : kL2pfGate;
     const int upto = cu ? (int)tune->upto[cls][window - 1] : kL2pfTargets - 1;
     const int pfrom = cu ? (int)tune->pfrom[cls][window - 1] : 0;
+    const bool skip_idx = skip_ix && (*skip_ix != 0);
     uint32_t c = 0, first = 0, lim = 0, pfirst = 0;
     for (int i = 0; i < q.count; ++i) {
-      if (plan >> q.tgt[i] & 1) c += (q.n[i] + kChunk - 1) / kChunk;
+      const int tg = q.tgt[i] & 0x7fu;
+      const bool is_ix = (q.tgt[i] & 0x80u) != 0;
+      if ((plan >> tg & 1) && !(skip_idx && is_ix)) c += (q.n[i] + kChunk - 1) / kChunk;
       s_end[i] = c;
-      if (q.tgt[i] < from) first = c;
-      if (q.tgt[i] <= upto) lim = c;
-      if (q.tgt[i] < pfrom) pfirst = c;
+      if (tg < from) first = c;
+      if (tg <= upto) lim = c;
+      if (tg < pfrom) pfirst = c;
     }
     s_lim = lim;
     s_post[0] = pfirst;
@@ -467,7 +470,7 @@ bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cuda
 }
 
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s) {
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, const uint8_t* skip_ix) {
   if (!arrived != !finished) die("l2pf_window: arrived and finished go together");
   if (window < 1 || window > 4) die("l2pf_window: window %d", window);
   // DSGB10_L2PF: every target's ranges; the plan and budgets come from device memory. A fixed spec
@@ -481,9 +484,9 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
         if (q2.count == kRanges * 2) die("l2pf_window: more than %d ranges", kRanges * 2);
         q2.p[q2.count] = static_cast<const uint8_t*>(t[i].p[j]);
         q2.n[q2.count] = (uint32_t)n;
-        q2.tgt[q2.count++] = (uint8_t)i;
+        q2.tgt[q2.count++] = (uint8_t)i | ((i == kL2pfWqb && j >= 2) ? 0x80u : 0u);
       }
-    k_l2pf2<<<1, 32, 0, s>>>(q2, layer, window, R, t[kL2pfWqb].n[2] > 0, arrived, finished, state, g_tune_d);
+    k_l2pf2<<<1, 32, 0, s>>>(q2, layer, window, R, t[kL2pfWqb].n[2] > 0, arrived, finished, state, g_tune_d, skip_ix);
     CUDA_CHECK(cudaGetLastError());
     return;
   }

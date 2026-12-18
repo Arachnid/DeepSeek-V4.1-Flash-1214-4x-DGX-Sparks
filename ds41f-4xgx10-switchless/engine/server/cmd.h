@@ -80,10 +80,11 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
+  kCmdPrefillPair = 22,  // two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2)
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
 // chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
-enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfFresh = 4, kPfReplayOnly = 8 };
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfFresh = 4, kPfReplayOnly = 8, kPfSample2 = 32 };
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position
@@ -105,6 +106,8 @@ struct Cmd {
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
   int32_t pf_lbeg = 0, pf_lend = 0;  // kCmdPrefill: layer slice [pf_lbeg, pf_lend); (0, 0) = unsliced
+  int32_t slot2 = -1, rows2 = 0, handle2 = -1;  // kCmdPrefillPair: second segment
+  model::Sampling sp2{};
   int32_t handle = -1;     // the session whose window snapshots are taken
   int32_t snap_every = 0;  // kCmdDecode: a window snapshot at every multiple of this position (0: none)
   int32_t n_snaps = 0;     // kCmdPrefill: snapshots inside the chunk; kCmdRows: after the step
@@ -148,6 +151,7 @@ model::Ctl to_ctl(const Cmd& c);
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
 uint64_t run_prefill(model::Model& m, const Cmd& c);
+void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
 
@@ -280,9 +284,12 @@ struct SpecBatchStats {
 // ext: its copy state, kept by the caller.
 struct CopySrc;
 using OnBatchFlush = std::function<void(int k)>;
+// Transport-only early publication at ver_seq (before DSpark draft/accept): returns true if emitted.
+using OnBatchEarly = std::function<bool(uint64_t step, int k, const model::SampleOut& o, int row0, int count)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0, const OnBatchFlush& on_flush = nullptr);
+                                       int solo = 0, const OnBatchFlush& on_flush = nullptr,
+                                       const OnBatchEarly& on_early = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.

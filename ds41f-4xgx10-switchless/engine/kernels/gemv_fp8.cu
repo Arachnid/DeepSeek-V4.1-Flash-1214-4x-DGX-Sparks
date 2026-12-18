@@ -29,9 +29,10 @@ struct Segs {
 // RB: the rows it is built for, 8 (k_gemv_fp8) or 16 (k_gemv_fp8_r16: rows 8..15 in the MMAs' upper
 // half, lane group g has rows g and g + 8, the odd lanes give row g + 8's scales; the same weight loads
 // and MMAs, the activations of half a batch of steps at a time).
-template <int MT, bool TILED, bool NORM, int RB>
+template <int MT, bool TILED, bool NORM, int RB, bool kSkipSeg1 = false>
 __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, int M,
-                                              const Segs& segs, int K, int wn, int wk, NormIn nin) {
+                                              const Segs& segs, int K, int wn, int wk, NormIn nin,
+                                              const uint8_t* skip_seg1 = nullptr) {
   extern __shared__ float red[];  // [wk][RB][rows_cta] (>= 256 + RB); NORM: then q [M][K + 32], s [M][K/32]
   constexpr bool kHi = RB > kLowRows;
   const int rows_cta = wn * 8 * MT;
@@ -40,6 +41,12 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
   const int r_cta = blockIdx.x * rows_cta;
   int si = 0;
   while (si + 1 < segs.n && r_cta >= segs.row0[si + 1]) ++si;
+  if constexpr (kSkipSeg1) {
+    if (si == 1 && *skip_seg1) {
+      pdl_launch_dependents();
+      return;
+    }
+  }
   const uint8_t* __restrict__ W = segs.s[si].W;
   const uint8_t* __restrict__ S = segs.s[si].S;
   const int N = segs.s[si].N;
@@ -243,23 +250,25 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
   }
 }
 
-template <int MT, bool TILED, bool NORM>
+template <int MT, bool TILED, bool NORM, bool kSkipSeg1 = false>
 __global__ void __launch_bounds__(512) k_gemv_fp8(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
-                                                   int M, Segs segs, int K, int wn, int wk, NormIn nin) {
-  gemv_fp8_body<MT, TILED, NORM, kLowRows>(xq, xs, M, segs, K, wn, wk, nin);
+                                                   int M, Segs segs, int K, int wn, int wk, NormIn nin,
+                                                   const uint8_t* skip_seg1) {
+  gemv_fp8_body<MT, TILED, NORM, kLowRows, kSkipSeg1>(xq, xs, M, segs, K, wn, wk, nin, skip_seg1);
 }
 
 // 9..16 rows, one tile per warp. (512, 1): up to 128 registers.
-template <bool TILED, bool NORM>
+template <bool TILED, bool NORM, bool kSkipSeg1 = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_r16(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
-                                                          int M, Segs segs, int K, int wn, int wk, NormIn nin) {
-  gemv_fp8_body<1, TILED, NORM, kMaxRows>(xq, xs, M, segs, K, wn, wk, nin);
+                                                          int M, Segs segs, int K, int wn, int wk, NormIn nin,
+                                                          const uint8_t* skip_seg1) {
+  gemv_fp8_body<1, TILED, NORM, kMaxRows, kSkipSeg1>(xq, xs, M, segs, K, wn, wk, nin, skip_seg1);
 }
 
-template <int MT, bool TILED, bool NORM, int RB>
+template <int MT, bool TILED, bool NORM, int RB, bool kSkipSeg1 = false>
 constexpr auto gemv_fp8_kernel() {
-  if constexpr (RB == kLowRows) return k_gemv_fp8<MT, TILED, NORM>;
-  else return k_gemv_fp8_r16<TILED, NORM>;
+  if constexpr (RB == kLowRows) return k_gemv_fp8<MT, TILED, NORM, kSkipSeg1>;
+  else return k_gemv_fp8_r16<TILED, NORM, kSkipSeg1>;
 }
 
 // exact wide: the row-group GEMV for wide steps (17..64 rows). k_gemv_fp8_r16 (one tile per warp) for G groups of 16
@@ -267,9 +276,10 @@ constexpr auto gemv_fp8_kernel() {
 // run on it. A row keeps the 16-row kernel's arithmetic: its warp's k slice, the MMAs in step order, the fixed-order
 // sum over the slices, one bf16 rounding. So the outputs are those of G calls of at most 16 rows (and of 8-row calls),
 // bit for bit, for 1/G of the weight bytes.
-template <bool TILED, int G, int MT>
+template <bool TILED, int G, int MT, bool kSkipSeg1 = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
-                                                         int M, Segs segs, int K, int wn, int wk) {
+                                                         int M, Segs segs, int K, int wn, int wk,
+                                                         const uint8_t* skip_seg1) {
   constexpr int RB = kMaxRows, KUL = MT == 1 ? kU : 2;  // MT tiles of 8 weight rows per warp (the same bits for any MT)
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
@@ -278,6 +288,12 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   const int r_cta = blockIdx.x * rows_cta;
   int si = 0;
   while (si + 1 < segs.n && r_cta >= segs.row0[si + 1]) ++si;
+  if constexpr (kSkipSeg1) {
+    if (si == 1 && *skip_seg1) {
+      pdl_launch_dependents();
+      return;
+    }
+  }
   const uint8_t* __restrict__ W = segs.s[si].W;
   const uint8_t* __restrict__ S = segs.s[si].S;
   const int N = segs.s[si].N;
@@ -386,13 +402,18 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
 }
 
 template <bool TILED, int G, int MT>
-void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st) {
+void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st,
+                   const uint8_t* skip_seg1 = nullptr) {
   const int rows_cta = cfg.wn * 8 * MT;
   for (int i = 0; i < segs.n; ++i)
     if (segs.s[i].N % rows_cta) die("gemv_fp8 (groups): segment %d has N=%d, not a multiple of %d", i, segs.s[i].N, rows_cta);
   const size_t smem = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
-  launch_pdl(k_gemv_fp8_rg<TILED, G, MT>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
-             xq, xs, M, segs, K, cfg.wn, cfg.wk);
+  if (skip_seg1 && segs.n >= 2)
+    launch_pdl(k_gemv_fp8_rg<TILED, G, MT, true>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem,
+               st, cfg.pdl, xq, xs, M, segs, K, cfg.wn, cfg.wk, skip_seg1);
+  else
+    launch_pdl(k_gemv_fp8_rg<TILED, G, MT, false>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem,
+               st, cfg.pdl, xq, xs, M, segs, K, cfg.wn, cfg.wk, (const uint8_t*)nullptr);
 }
 
 // Persistent version: k_gemv_fp8's arithmetic for mt = wn = 1 (tiles of 8 weight rows, wk warps along
@@ -416,7 +437,8 @@ size_t fp8p_smem(int S, int wk, int M, int K, bool norm) {
 
 template <int S, bool NORM>
 __global__ void __launch_bounds__(512) k_gemv_fp8p(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
-                                                    int M, Segs segs, int K, int ntile, NormIn nin) {
+                                                    int M, Segs segs, int K, int ntile, NormIn nin,
+                                                    const uint8_t* skip_seg1) {
   // ring [wk][S][512] | the steps' scale words [wk][S] | red [2][wk][8][8] | NORM: q [M][K + 32], s [M][K/32]
   extern __shared__ __align__(16) uint8_t sm[];
   const int wk = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -427,8 +449,9 @@ __global__ void __launch_bounds__(512) k_gemv_fp8p(const uint8_t* __restrict__ x
   uint8_t* const sq = reinterpret_cast<uint8_t*>(red + 2 * wk * 64);
   uint8_t* const ss = sq + (size_t)M * ldq;
   const int p0 = (P * warp) / wk, p1 = (P * (warp + 1)) / wk;
-  const int t0 = (int)((long long)ntile * blockIdx.x / gridDim.x);
-  const int t1 = (int)((long long)ntile * (blockIdx.x + 1) / gridDim.x);
+  const int eff_ntile = (skip_seg1 && segs.n >= 2 && *skip_seg1) ? (segs.row0[1] / 8) : ntile;
+  const int t0 = (int)((long long)eff_ntile * blockIdx.x / gridDim.x);
+  const int t1 = (int)((long long)eff_ntile * (blockIdx.x + 1) / gridDim.x);
 
   // the issue cursor: tile it of segment is, step ip, ring slot si
   int it = t0, ip = p0, is = 0, si = 0;
@@ -582,22 +605,32 @@ __global__ void __launch_bounds__(256) k_gemv_fp8_cc(const uint8_t* __restrict__
 
 template <int MT, bool TILED, bool NORM, int RB = kLowRows>
 void launch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, const NormIn& nin,
-                cudaStream_t st) {
+                cudaStream_t st, const uint8_t* skip_seg1 = nullptr) {
   const int rows_cta = cfg.wn * 8 * MT;
   for (int i = 0; i < segs.n; ++i)
     if (segs.s[i].N % rows_cta) die("gemv_fp8: segment %d has N=%d, not a multiple of %d", i, segs.s[i].N, rows_cta);
   size_t smem = (size_t)std::max(cfg.wk * RB * rows_cta, 256 + RB) * sizeof(float);
   if (NORM) smem += (size_t)M * (K + 32) + (size_t)M * (K / 32);
   if (smem > 96 * 1024) die("gemv_fp8: M=%d K=%d wk=%d needs %zu bytes of shared memory", M, K, cfg.wk, smem);
-  static bool attr = false;
-  if (NORM && !attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(gemv_fp8_kernel<MT, TILED, NORM, RB>(), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    96 * 1024));
+  const bool use_skip = skip_seg1 != nullptr && segs.n >= 2;
+  static bool attr = false, attr_skip = false;
+  if (NORM && !use_skip && !attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(gemv_fp8_kernel<MT, TILED, NORM, RB, false>(),
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     attr = true;
   }
+  if (NORM && use_skip && !attr_skip) {
+    CUDA_CHECK(cudaFuncSetAttribute(gemv_fp8_kernel<MT, TILED, NORM, RB, true>(),
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    attr_skip = true;
+  }
   dim3 grid(segs.row0[segs.n] / rows_cta), block(32 * cfg.wn * cfg.wk);
-  launch_pdl(gemv_fp8_kernel<MT, TILED, NORM, RB>(), grid, block, smem, st, cfg.pdl, xq, xs, M, segs, K, cfg.wn, cfg.wk,
-             nin);
+  if (use_skip)
+    launch_pdl(gemv_fp8_kernel<MT, TILED, NORM, RB, true>(), grid, block, smem, st, cfg.pdl, xq, xs, M, segs, K, cfg.wn,
+               cfg.wk, nin, skip_seg1);
+  else
+    launch_pdl(gemv_fp8_kernel<MT, TILED, NORM, RB, false>(), grid, block, smem, st, cfg.pdl, xq, xs, M, segs, K,
+               cfg.wn, cfg.wk, nin, (const uint8_t*)nullptr);
 }
 
 int sm_count() {
@@ -612,7 +645,7 @@ int sm_count() {
 
 template <int S, bool NORM>
 void launch_fp8p(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, int wk, int ctas, size_t smem,
-                 bool pdl, const NormIn& nin, cudaStream_t st) {
+                 bool pdl, const NormIn& nin, cudaStream_t st, const uint8_t* skip_seg1 = nullptr) {
   static bool attr = false;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8p<S, NORM>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));
@@ -621,7 +654,7 @@ void launch_fp8p(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
     attr = true;
   }
   launch_pdl(k_gemv_fp8p<S, NORM>, dim3(ctas), dim3(32 * wk), smem, st, pdl, xq, xs, M, segs, K, segs.row0[segs.n] / 8,
-             nin);
+             nin, skip_seg1);
 }
 
 // The persistent kernel's grid and ring: as asked, or one CTA per SM (at most one per tile) and the
@@ -629,7 +662,7 @@ void launch_fp8p(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
 // shallowest ring does not fit: the caller runs k_gemv_fp8.
 template <bool NORM>
 bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, const NormIn& nin,
-                 cudaStream_t st) {
+                 cudaStream_t st, const uint8_t* skip_seg1 = nullptr) {
   const int ntile = segs.row0[segs.n] / 8, wk = cfg.wk;
   const int ctas = std::min(ntile, cfg.ctas > 0 ? cfg.ctas : sm_count());
   int S = cfg.ring;
@@ -643,10 +676,10 @@ bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
   if (smem > 99 * 1024) return false;
   if (wk > 16 || wk > K / 64) die("gemv_fp8: persistent kernel, wk=%d S=%d", wk, S);
   switch (S) {
-    case 16: launch_fp8p<16, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st); break;
-    case 12: launch_fp8p<12, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st); break;
-    case 8: launch_fp8p<8, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st); break;
-    case 4: launch_fp8p<4, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st); break;
+    case 16: launch_fp8p<16, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st, skip_seg1); break;
+    case 12: launch_fp8p<12, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st, skip_seg1); break;
+    case 8: launch_fp8p<8, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st, skip_seg1); break;
+    case 4: launch_fp8p<4, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st, skip_seg1); break;
     default: die("gemv_fp8: ring %d (4, 8, 12 or 16)", S);
   }
   return true;
@@ -654,7 +687,7 @@ bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
 
 template <bool NORM>
 void dispatch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
-                  const NormIn& nin, cudaStream_t st) {
+                  const NormIn& nin, cudaStream_t st, const uint8_t* skip_seg1 = nullptr) {
   if (M < 1 || M > kMaxRows || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16 || (NORM && K % 256))
     die("gemv_fp8: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
   Segs segs{};
@@ -666,23 +699,23 @@ void dispatch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
     aligned = aligned && reinterpret_cast<uintptr_t>(seg[i].S) % 4 == 0 && reinterpret_cast<uintptr_t>(seg[i].W) % 16 == 0;
   }
   if (M > kLowRows) {  // 9..16 rows: one tile per warp (the same bits as any mt; mt 2 and 4 would spill)
-    if (cfg.tiled) launch_fp8<1, true, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st);
-    else launch_fp8<1, false, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st);
+    if (cfg.tiled) launch_fp8<1, true, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1);
+    else launch_fp8<1, false, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1);
     return;
   }
   if (NORM && cfg.ring < 0 && cfg.tiled && M <= persist_rows()) cfg.ring = 0, cfg.mt = cfg.wn = 1;
   if (cfg.ring >= 0 && cfg.tiled && cfg.mt == 1 && cfg.wn == 1 && aligned) {
     for (int i = 0; i < nseg; ++i)
       if (seg[i].N % 8) die("gemv_fp8: segment %d has N=%d, not a multiple of 8", i, seg[i].N);
-    if (persist_fp8<NORM>(xq, xs, M, segs, K, cfg, nin, st)) return;
+    if (persist_fp8<NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1)) return;
   }
   switch (cfg.mt * 2 + cfg.tiled) {
-    case 2: launch_fp8<1, false, NORM>(xq, xs, M, segs, K, cfg, nin, st); break;
-    case 3: launch_fp8<1, true, NORM>(xq, xs, M, segs, K, cfg, nin, st); break;
-    case 4: launch_fp8<2, false, NORM>(xq, xs, M, segs, K, cfg, nin, st); break;
-    case 5: launch_fp8<2, true, NORM>(xq, xs, M, segs, K, cfg, nin, st); break;
-    case 8: launch_fp8<4, false, NORM>(xq, xs, M, segs, K, cfg, nin, st); break;
-    case 9: launch_fp8<4, true, NORM>(xq, xs, M, segs, K, cfg, nin, st); break;
+    case 2: launch_fp8<1, false, NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1); break;
+    case 3: launch_fp8<1, true, NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1); break;
+    case 4: launch_fp8<2, false, NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1); break;
+    case 5: launch_fp8<2, true, NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1); break;
+    case 8: launch_fp8<4, false, NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1); break;
+    case 9: launch_fp8<4, true, NORM>(xq, xs, M, segs, K, cfg, nin, st, skip_seg1); break;
     default: die("gemv_fp8: mt=%d", cfg.mt);
   }
 }
@@ -722,13 +755,13 @@ void tile_fp8(const uint8_t* src, uint8_t* dst, int N, int K, cudaStream_t st) {
 }
 
 void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
-                    cudaStream_t st) {
-  dispatch_fp8<false>(xq, xs, M, seg, nseg, K, cfg, NormIn{}, st);
+                    cudaStream_t st, const uint8_t* skip_seg1) {
+  dispatch_fp8<false>(xq, xs, M, seg, nseg, K, cfg, NormIn{}, st, skip_seg1);
 }
 
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
-                   cudaStream_t st) {
-  if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st);
+                   cudaStream_t st, const uint8_t* skip_seg1) {
+  if (M <= kMaxRows) return gemv_fp8_multi(xq, xs, M, seg, nseg, K, cfg, st, skip_seg1);
   if (M > 4 * kMaxRows || K % 64 || nseg < 1 || nseg > kMaxSegs || cfg.wn * cfg.wk > 16)
     die("gemv_fp8_rows: unsupported call M=%d K=%d nseg=%d", M, K, nseg);
   Segs segs{};
@@ -737,23 +770,23 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
   if (cfg.mt != 1 && cfg.mt != 2) die("gemv_fp8_rows: mt=%d (1 or 2)", cfg.mt);
   switch (((M + kMaxRows - 1) / kMaxRows * 2 + cfg.tiled) * 2 + (cfg.mt == 2)) {
-    case 8: launch_fp8_rg<false, 2, 1>(xq, xs, M, segs, K, cfg, st); break;
-    case 9: launch_fp8_rg<false, 2, 2>(xq, xs, M, segs, K, cfg, st); break;
-    case 10: launch_fp8_rg<true, 2, 1>(xq, xs, M, segs, K, cfg, st); break;
-    case 11: launch_fp8_rg<true, 2, 2>(xq, xs, M, segs, K, cfg, st); break;
-    case 12: launch_fp8_rg<false, 3, 1>(xq, xs, M, segs, K, cfg, st); break;
-    case 13: launch_fp8_rg<false, 3, 2>(xq, xs, M, segs, K, cfg, st); break;
-    case 14: launch_fp8_rg<true, 3, 1>(xq, xs, M, segs, K, cfg, st); break;
-    case 15: launch_fp8_rg<true, 3, 2>(xq, xs, M, segs, K, cfg, st); break;
-    case 16: launch_fp8_rg<false, 4, 1>(xq, xs, M, segs, K, cfg, st); break;
-    case 17: launch_fp8_rg<false, 4, 2>(xq, xs, M, segs, K, cfg, st); break;
-    case 18: launch_fp8_rg<true, 4, 1>(xq, xs, M, segs, K, cfg, st); break;
-    case 19: launch_fp8_rg<true, 4, 2>(xq, xs, M, segs, K, cfg, st); break;
+    case 8: launch_fp8_rg<false, 2, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 9: launch_fp8_rg<false, 2, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 10: launch_fp8_rg<true, 2, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 11: launch_fp8_rg<true, 2, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 12: launch_fp8_rg<false, 3, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 13: launch_fp8_rg<false, 3, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 14: launch_fp8_rg<true, 3, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 15: launch_fp8_rg<true, 3, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 16: launch_fp8_rg<false, 4, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 17: launch_fp8_rg<false, 4, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 18: launch_fp8_rg<true, 4, 1>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
+    case 19: launch_fp8_rg<true, 4, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1); break;
   }
 }
 
 void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
-                      cudaStream_t st) {
+                      cudaStream_t st, const uint8_t* skip_seg1) {
   if (!cfg.tiled || M <= kLowRows || M > kMaxRows || K <= 0 || K % 64 || nseg < 1 || nseg > kMaxSegs ||
       cfg.wn <= 0 || cfg.wk <= 0 || cfg.wn * cfg.wk > 16)
     die("gemv_fp8_r16_mt2: unsupported call tiled=%d M=%d K=%d nseg=%d wn=%d wk=%d", cfg.tiled, M, K, nseg, cfg.wn, cfg.wk);
@@ -761,12 +794,14 @@ void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg*
   segs.n = nseg;
   segs.row0[0] = 0;
   for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
-  launch_fp8_rg<true, 1, 2>(xq, xs, M, segs, K, cfg, st);
+  launch_fp8_rg<true, 1, 2>(xq, xs, M, segs, K, cfg, st, skip_seg1);
 }
 
 void gemv_fp8_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const Fp8Seg* seg, int nseg,
-                   int K, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* y_out, uint8_t* q_out, uint8_t* qs_out) {
-  dispatch_fp8<true>(nullptr, nullptr, M, seg, nseg, K, cfg, NormIn{x, norm_w, eps, y_out, q_out, qs_out}, st);
+                   int K, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* y_out, uint8_t* q_out, uint8_t* qs_out,
+                   const uint8_t* skip_seg1) {
+  dispatch_fp8<true>(nullptr, nullptr, M, seg, nseg, K, cfg, NormIn{x, norm_w, eps, y_out, q_out, qs_out}, st,
+                     skip_seg1);
 }
 
 void gemv_fp8(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,

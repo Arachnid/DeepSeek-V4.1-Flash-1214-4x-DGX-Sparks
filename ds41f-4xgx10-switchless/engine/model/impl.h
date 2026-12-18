@@ -245,6 +245,10 @@ struct Model::Impl {
   std::unique_ptr<detail::Prefill> pf;
   std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
+  uint8_t* skip_ix_d = nullptr;  // device [2]: [0] ratio-1 (pos<=511), [1] ratio-2 (pos<=1024)
+  struct alignas(64) VerSeq { uint32_t v; };
+  VerSeq* ver_seq_h = nullptr;   // pinned [ops::kOutSlots], stride 64B (16 u32s)
+  const uint8_t* skip_ix_ptr(int ratio) const { return skip_ix_d ? skip_ix_d + (ratio > 1 ? 1 : 0) : nullptr; }
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
   void spec_copy_save(int k, int R, cudaStream_t s);  // copy drafts: a wide spec body keeps kv source k's projections
   // stack4, the certified head (DSGB10_CERT=1; one-session spec steps whose rows are all greedy without top logprobs):
@@ -355,13 +359,18 @@ struct Model::Impl {
   void index_prep_p(int L, int M, bool wpf_ready = false);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
+  void prefill_engram_pair(int u0, int M0, int u1, int M1, int set);
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void ffn_p(int L, int M);
+  void attention_p_pair(int L, int u0, int M0, int u1, int M1);
+  void ffn_p(int L, int M, int bos2 = -1);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
-  void ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s = nullptr);
+  void ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s = nullptr,
+                 uint8_t* rk_override = nullptr, uint8_t* rs_override = nullptr, int lin_off = 0);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
                    int lbeg = 0, int lend = 0);
+  void prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1, const Sampling* sp1,
+                    int lbeg, int lend, uint64_t* out0, uint64_t* out1);
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,
                               int lbeg = 0, int lend = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
@@ -405,6 +414,8 @@ struct Model::Impl {
   // replay (of the chunk that samples) runs layers 37-39: its 128 rows, and a snapshot at its end.
   void spec_prefill_hidden(int L, int a, int M, const std::vector<int>& snaps);
   void spec_prefill_accept(int a, int M, int handle, const std::vector<int>& snaps, bool ced, bool sampled);
+  void spec_prefill_hidden_pair(int L, int M0, int M1);
+  void spec_prefill_accept_pair(int u0, int M0, int u1, int M1);
   cudaGraphExec_t spec_graph(int ctx);
   void spec_graphs();
   void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c);
