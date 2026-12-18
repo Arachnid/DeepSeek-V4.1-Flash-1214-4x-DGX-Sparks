@@ -96,9 +96,33 @@ class Uring {
     s->user_data = user_data;
   }
 
+  // Store only: a single issuer, no SQPOLL and no other queued SQEs.
+  // The kernel consumes the SQ synchronously inside enter. On a short
+  // submit retract only an unconsumed entry, never a pending demand read.
+  bool try_read_fixed(int file, void* buf, unsigned len, uint64_t off, uint64_t tag) {
+    const unsigned head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+    if (local_tail_ != head || published_ != head) return false;
+    auto* s = sqe();
+    if (!s) return false;
+    prep_read_fixed(s, file, buf, len, off, 0, tag);
+    s->flags |= IOSQE_ASYNC;
+    __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
+    const long n = syscall(__NR_io_uring_enter, fd_, 1, 0, 0, nullptr, 0);
+    if (n != 1 && __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE) == head) {
+      local_tail_ = head;
+      __atomic_store_n(sq_tail_, head, __ATOMIC_RELEASE);
+      return false;
+    }
+    published_ = local_tail_;
+    return true;
+  }
+
   // Publishes the queued SQEs and enters the kernel to submit them, optionally waiting for
   // `wait_nr` completions. Returns the number submitted.
-  int submit(unsigned wait_nr = 0) {
+  // With a synchronous SQ consumer the store can retain an unconsumed
+  // suffix across short submissions, including EAGAIN/EBUSY.
+  bool pending() const { return local_tail_ != published_; }
+  int submit(unsigned wait_nr = 0, bool track_short = false) {
     const unsigned n = local_tail_ - published_;
     if (n) {
       __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
@@ -107,8 +131,9 @@ class Uring {
     if (!n && !wait_nr) return 0;
     for (;;) {
       const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (track_short && r != long(n)) published_ = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
       if (r >= 0) return int(r);
-      if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
       die("io_uring_enter: %s", strerror(errno));
     }

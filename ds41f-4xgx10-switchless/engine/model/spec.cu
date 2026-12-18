@@ -1968,6 +1968,52 @@ void Model::Impl::spec_use_slot(int s) {
   if (spec && spec->draft) spec->draft->use_slot(s);
 }
 
+// The speculative loop holds the session until it drains. Only inspect
+// its just-retired step, on the launcher thread, before another launch.
+// The 64-bit step and the still-resident input bind the result to this
+// invocation even across wraps of the published 32-bit sequence.
+void Model::engram_prefetch(uint64_t step, int slot, int pos, int rows) {
+  static const bool enabled = !getenv("DSGB10_ENGRAM_PREFETCH") || atoi(getenv("DSGB10_ENGRAM_PREFETCH"));
+  auto& m = *d_;
+  if (!enabled || !m.store || !m.emap || m.late.on || m.last_n != step ||
+      step >= m.n_steps || m.n_steps - step != 2 || slot < 0 || slot >= m.nslots ||
+      m.cur_slot != slot || m.cur_unit != m.unit_of[slot]) return;
+  static_assert(ops::kOutSlots >= 2 && ops::kInSlots >= 2);
+  const auto& in = m.in_h[step % ops::kInSlots];
+  if (in.step != uint32_t(step) || in.sbatch || in.nsess != 1 || in.slot[0] != m.cur_unit ||
+      (in.spec != ops::kSpecVerify && in.spec != ops::kSpecGiven && in.spec != ops::kSpecHostVerify)) return;
+  const auto& o = m.out_h[step % ops::kOutSlots];
+  if (__atomic_load_n(&o.seq, __ATOMIC_ACQUIRE) != uint32_t(step) + 1 || o.ctl ||
+      pos < 0 || rows < 1 || rows > kMaxSessRows || pos > m.slot_ctx_[slot] - rows ||
+      o.pos0 != pos || o.step_rows != rows || o.rows < 1 || o.rows > rows ||
+      o.next_pos0 != pos + o.rows || o.next_rows < 1 || o.next_rows > ops::kSessTok) return;
+
+  // The first draft beyond the gated prefix would follow the verify
+  // rows if all accepted. Do not read the tail of a short dynamic pass.
+  static const int dyn = getenv("DSGB10_DRAFT_DYN") ? atoi(getenv("DSGB10_DRAFT_DYN")) : 0;
+  static const int lo = getenv("DSGB10_DRAFT_LO") ? atoi(getenv("DSGB10_DRAFT_LO")) : dspark::kDraftModel;
+  const int valid = dyn > 0 ? std::min(lo, dspark::draft_rows()) : dspark::draft_rows();
+  if (in.pos_end <= 0 || o.next_rows > valid || o.next_rows - 1 > in.max_drafts ||
+      o.next_pos0 >= std::min(in.pos_end, m.slot_ctx_[slot]) - o.next_rows) return;
+  const int end = o.next_pos0 + o.next_rows;
+  if (m.hist.size() != size_t(end) || o.next_tok[0] != o.row[o.rows - 1].token) return;
+  auto valid_token = [&](int32_t t) { return t >= 0 && t < kVocab && size_t(t) < m.emap->token_map.size(); };
+  for (int j = 0; j < o.rows; ++j)
+    if (o.row[j].flags || !valid_token(o.row[j].token) || o.row[j].token != m.hist[pos + j + 1]) return;
+  for (int j = 0; j < o.next_rows; ++j)
+    if (!valid_token(o.next_tok[j]) || o.next_tok[j] != m.hist[o.next_pos0 + j] ||
+        (j && o.next_tok[j] != o.drafts[j - 1])) return;
+  int32_t tokens[engram::kMaxNgram];
+  const int back = std::min(end, engram::kMaxNgram - 1);
+  std::copy_n(m.hist.data() + end - back, back, tokens);
+  tokens[back] = o.drafts[o.next_rows - 1];
+  for (int j = 0; j <= back; ++j)
+    if (!valid_token(tokens[j])) return;
+  uint32_t ids[engram::kLayers * engram::kCols];
+  engram::hash_positions(*m.emap, tokens, nullptr, back, 1, ids);
+  m.store->prefetch(ids);
+}
+
 void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c) {
   in.spec = mode;
   in.thresh = c.thresh;

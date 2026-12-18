@@ -1,7 +1,8 @@
 // Checks the row store end to end against plain pread: for many requests (1 .. 2048 positions,
 // both layers, repeated n-grams so the cache-hit and join paths run), every record the store
 // returns must equal the record read directly from the source.
-//   engram_storecheck <hashmap.bin> rank <r> <shard-l1> <shard-l14> [requests]   kit shards of rank r
+//   engram_storecheck <hashmap.bin> rank <r> <shard-l1> <shard-l14> [requests] [hint_qd]   kit shards of rank r
+// With hint_qd: small requests, read_batch=1, hit/miss hints, clear while pending, and shutdown (try 1 and 64).
 //   engram_storecheck <hashmap.bin> ckpt <r|-1> <checkpoint-dir> [requests]      the checkpoint (r = -1: every row)
 #include <fcntl.h>
 #include <unistd.h>
@@ -29,6 +30,14 @@ int main(int argc, char** argv) {
   cfg.queue_depth = 64;
   cfg.read_batch = 8;  // padding reads run alongside the real ones
   int n_req = 300;
+  const bool hints = mode == "rank" && argc > 7;
+  if (hints) {
+    cfg.queue_depth = std::atoi(argv[7]);
+    cfg.read_batch = 1;
+    cfg.keepalive_ms = 0;
+    cfg.spin_us = 0;
+    cfg.cache_bytes = 64 * kRowBytes;
+  }
   // reference reader: record of (layer, row) by pread
   std::vector<int> ref_fd(kLayers), ref_sfd(kLayers);
   std::vector<uint64_t> ref_base(kLayers), ref_sbase(kLayers), ref_lo(kLayers);
@@ -91,10 +100,21 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> ids;
   std::vector<uint8_t> out;
   for (int q = 0; q < n_req; q++) {
-    const int n = sizes[q % 8];
+    const int n = sizes[q % (hints ? 3 : 8)];
     if (pos + n > toks.size()) pos = rnd() % 1000;
     ids.resize(size_t(n) * kLayers * kCols);
     hash_positions(map, toks.data(), nullptr, int64_t(pos), n, ids.data());
+    if (hints) {
+      uint32_t hint[kLayers * kCols];
+      std::memcpy(hint, ids.data(), sizeof hint);
+      if (q % 3 == 1) {  // a different valid key for each row
+        for (int i = 0; i < kLayers * kCols; ++i) hint[i] ^= 1;
+      }
+      store.prefetch(hint);
+      std::memset(hint, 0xff, sizeof hint);
+      store.prefetch(hint);  // invalid rows or full mailbox
+      if (q % 5 == 0) store.clear_cache();
+    }
     for (int layer = 0; layer < kLayers; layer++) {
       CellMap cm;
       cm.build(sp, layer, ids.data(), n);
@@ -133,6 +153,7 @@ int main(int argc, char** argv) {
     }
     pos += size_t(n);
   }
+  if (hints && !ids.empty()) store.prefetch(ids.data());
   const StoreStats s = store.stats();
   std::printf("%s, rank %d: %d requests x 2 layers, %ld records checked: %s\n",
               mode == "rank" ? "kit shards" : "checkpoint", cfg.rank, n_req, checked, bad ? "MISMATCH" : "all equal");

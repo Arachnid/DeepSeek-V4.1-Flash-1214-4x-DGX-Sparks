@@ -142,6 +142,8 @@ class Store {
   Store& operator=(const Store&) = delete;
 
   void submit(const Request& r);  // non-blocking, from one control thread
+  // Best effort, one hashed position copied by value. No demand buffers or completion.
+  void prefetch(const uint32_t* ids);
   static void wait(const Request& r) {
     while (r.done->load(std::memory_order_acquire) != r.seq) {
     }

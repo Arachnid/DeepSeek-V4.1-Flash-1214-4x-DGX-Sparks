@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -103,6 +104,7 @@ struct Store::Impl {
   struct Slot {
     uint32_t miss = kNone;
     uint8_t parts_left = 0;
+    bool speculative = false;
     uint16_t rec_off[2] = {0, 0};
     uint16_t need[2] = {0, 0};  // bytes the read must return (a window may run past the end of the file)
   };
@@ -129,6 +131,14 @@ struct Store::Impl {
   std::vector<uint32_t> free_waiters;
 
   RowCache cache;
+
+  // One optional position, published by the same producer as demand.
+  // Only row IDs cross threads. No pointers into a session or output ring.
+  bool prefetch_on = false;
+  std::atomic<bool> hinted{false};
+  uint32_t hint[kLayers * kCols];
+  unsigned hint_reads = 0;
+
 
   // requests: a single-producer ring; the worker scans them in order and they complete in any order
   static constexpr uint32_t kQ = 256;
@@ -171,6 +181,8 @@ struct Store::Impl {
     waiters.resize(max_wait);
     for (size_t i = max_wait; i-- > 0;) free_waiters.push_back(uint32_t(i));
     cache.init(cfg.cache_bytes, cfg.prefault_cache);
+    const char* pf = std::getenv("DSGB10_ENGRAM_PREFETCH");
+    prefetch_on = (!pf || std::atoi(pf)) && !two_part && cfg.read_batch == 1 && cache.idx.slots();
     worker = std::thread([this] { run(); });
   }
 
@@ -242,6 +254,12 @@ struct Store::Impl {
     a.scanned = a.complete = false;
     q_tail.store(t + 1, std::memory_order_seq_cst);
     if (sleeping.load(std::memory_order_seq_cst)) wake();
+  }
+  void prefetch(const uint32_t* ids) {
+    if (!prefetch_on || !ids || hinted.load(std::memory_order_acquire) || clear_state.load()) return;
+    std::memcpy(hint, ids, sizeof hint);
+    hinted.store(true);
+    if (sleeping.load()) wake();
   }
   void wake() {
     futex_word.fetch_add(1, std::memory_order_seq_cst);
@@ -335,6 +353,50 @@ struct Store::Impl {
     q_head.store(h, std::memory_order_release);
   }
 
+  // Never put a hint on the demand FIFO. At QD=1 use only an idle
+  // slot. At higher depths reserve one slot for demand. Drop excess
+  // hints and discard the whole mailbox on clear/stop, even when full.
+  void issue_hints() {
+    if (!hinted.load(std::memory_order_acquire)) return;
+    if (!clear_state.load() && !stop.load()) {
+      if (pend_head != kNone || q_scan != q_tail.load() || free_slots.empty()) return;
+      for (int i = 0; i < kLayers * kCols; ++i) {
+        if (free_slots.size() <= unsigned(qd > 1) || free_misses.empty() ||
+            q_scan != q_tail.load() || clear_state.load() || stop.load()) break;
+        const int layer = i / kCols;
+        const auto& sr = src[layer];
+        const uint32_t row = hint[i];
+        if (row < sr.lo || row >= sr.hi) continue;
+        const uint64_t key = key_of(layer, row);
+        if (cache.find(key, false) ||
+            inflight.find(key, [this](uint32_t j) { return misses[j].key; }) != kNone) continue;
+        const uint32_t si = free_slots.back(), mi = free_misses.back();
+        const uint64_t off = sr.base + (row - sr.lo) * kRowBytes;
+        const unsigned delta = off & 511, bytes = (delta + kRowBytes + 511) & ~511u;
+        if (!ring->try_read_fixed(sr.file, bounce + size_t(si) * 2 * kWin, bytes,
+                                  off - delta, uint64_t(si) << 1)) break;
+        free_slots.pop_back();
+        free_misses.pop_back();
+        // scan() promotes by attaching a real waiter to this exact key.
+        misses[mi] = {key, kNone, kNone};
+        inflight.insert(key, mi);
+        Slot& s = slots[si];
+        s.miss = mi;
+        s.parts_left = 1;
+        s.speculative = true;
+        s.rec_off[0] = delta;
+        s.need[0] = delta + kRowBytes;
+        ++hint_reads;
+        ++n_inflight_reads;
+        ++unseen;
+        last_io = now_ns();
+        st_reads.fetch_add(1, std::memory_order_relaxed);
+        st_bytes.fetch_add(bytes, std::memory_order_relaxed);
+      }
+    }
+    hinted.store(false, std::memory_order_release);
+  }
+
   // Starts reads for pending misses while slots are free. Returns true if any were queued.
   bool issue() {
     bool did = false;
@@ -418,6 +480,24 @@ struct Store::Impl {
       const uint32_t si = uint32_t(c.user_data >> 1);
       const unsigned idx = unsigned(c.user_data & 1);
       Slot& s = slots[si];
+      if (s.speculative) {
+        --hint_reads;
+        s.speculative = false;
+        if (c.res < int(s.need[idx])) {
+          // Discard failed hints. If already promoted, retry as ordinary
+          // demand with the waiter list intact. Never cache a short read.
+          Miss& m = misses[s.miss];
+          if (m.waiters == kNone) {
+            release_miss(s.miss);
+          } else {
+            m.next = pend_head;
+            pend_head = s.miss;
+            if (pend_tail == kNone) pend_tail = s.miss;
+          }
+          release_slot(si);
+          continue;
+        }
+      }
       if (c.res < int(s.need[idx])) die("engram: read returned %d, needed %u", c.res, unsigned(s.need[idx]));
       if (--s.parts_left == 0) finish(si);
     }
@@ -453,13 +533,21 @@ struct Store::Impl {
       free_waiters.push_back(wi);
       wi = w.next;
     }
+    release_miss(s.miss);
+    release_slot(si);
+    retire();
+  }
+
+  void release_miss(uint32_t mi) {
+    Miss& m = misses[mi];
     inflight.erase(m.key, [this](uint32_t i) { return misses[i].key; });
     m.key = kNoKey;
-    free_misses.push_back(s.miss);
-    s.miss = kNone;
+    free_misses.push_back(mi);
+  }
+  void release_slot(uint32_t si) {
+    slots[si].miss = kNone;
     free_slots.push_back(si);
     n_inflight_reads--;
-    retire();
   }
 
   // StoreConfig::iowq_avoid: the io-wq mask, applied once, after this thread's first submit
@@ -471,6 +559,18 @@ struct Store::Impl {
     const int r = ring->iowq_affinity(iowq_mask);
     if (r == 0) std::fprintf(stderr, "engram: rank %d: worker on CPU %d, io-wq workers on CPUs %s\n", cfg.rank, cfg.cpu, iowq_list.c_str());
     else std::fprintf(stderr, "engram: rank %d: io-wq affinity not set (%s); its workers share CPU %d\n", cfg.rank, strerror(-r), cfg.cpu);
+  }
+
+  void submit_reads() {
+    ring->submit(0, prefetch_on);
+    // Don't strand a demand slot behind a partial submission or sleep
+    // waiting for a CQE for a read the kernel hasn't taken yet.
+    while (prefetch_on && ring->pending()) {
+      ring->poll();
+      reap();
+      ring->submit(0, true);
+    }
+    if (iowq_pending) iowq_set();
   }
 
   void run() {
@@ -499,18 +599,26 @@ struct Store::Impl {
     for (;;) {
       bool did = scan();
       if (issue()) {
-        ring->submit();
-        if (iowq_pending) iowq_set();
+        submit_reads();
         did = true;
       }
       did |= reap();
+      if (prefetch_on) issue_hints();
       if (did) {
         last = now_ns();
+        continue;
+      }
+      if (hint_reads) {
+        // Run completion work without sleeping on speculation, including
+        // during drain. In particular a depth-one miss releases its slot
+        // independently of any future demand submission.
+        ring->poll();
         continue;
       }
       if (stop.load(std::memory_order_relaxed)) break;
       if (clear_state.load(std::memory_order_acquire) == 1 && n_inflight_reads == 0 &&
           q_head.load(std::memory_order_relaxed) == q_tail.load(std::memory_order_acquire)) {
+        hinted.store(false, std::memory_order_release);
         cache.clear();
         clear_state.store(2, std::memory_order_release);
         continue;
@@ -518,8 +626,7 @@ struct Store::Impl {
       const uint64_t t = now_ns();
       if (ka_ns && !ka_inflight && !n_inflight_reads && t - last_io >= ka_ns) {
         keepalive();
-        ring->submit();
-        if (iowq_pending) iowq_set();
+        submit_reads();
         continue;
       }
       if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
@@ -539,7 +646,7 @@ struct Store::Impl {
       const uint32_t v = futex_word.load(std::memory_order_seq_cst);
       sleeping.store(true, std::memory_order_seq_cst);
       if (q_tail.load(std::memory_order_seq_cst) == q_scan && !stop.load(std::memory_order_seq_cst) &&
-          clear_state.load(std::memory_order_seq_cst) != 1)
+          clear_state.load(std::memory_order_seq_cst) != 1 && !hinted.load())
         syscall(SYS_futex, &futex_word, FUTEX_WAIT_PRIVATE, v, top, nullptr, 0);
       sleeping.store(false, std::memory_order_seq_cst);
       // `last` stays: a request that woke us counts as work on the next pass, a timeout does not
@@ -550,6 +657,7 @@ struct Store::Impl {
 Store::Store(const StoreConfig& cfg, const HashMap& map) : impl_(std::make_unique<Impl>(cfg, map)) {}
 Store::~Store() = default;
 void Store::submit(const Request& r) { impl_->submit(r); }
+void Store::prefetch(const uint32_t* ids) { impl_->prefetch(ids); }
 const Split& Store::split() const { return impl_->sp; }
 
 StoreStats Store::stats() const {

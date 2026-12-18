@@ -288,6 +288,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const char* v = getenv("DSGB10_PAUSE_DRAIN");
     return !v || std::atoi(v) != 0;
   }();
+  const int session_slot = m.slot();
+  int expected_pos = c.pos0, expected_rows = init_rows;
   int launched = 1, prev_rows = init_rows;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
@@ -457,6 +459,10 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
+    if (!pause_pending && !sw_wait)
+      m.engram_prefetch(first + i, session_slot, expected_pos, expected_rows);
+    expected_pos = o.next_pos0;
+    expected_rows = o.next_rows;
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
     if (c.ahead && !sw_wait && !pause_pending && (c.max_steps <= 0 || launched < c.max_steps) && launched == i + 2 &&
         o.next_pos0 + o.next_rows <= feed)
