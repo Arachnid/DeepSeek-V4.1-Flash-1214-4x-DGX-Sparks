@@ -1105,9 +1105,6 @@ __global__ void k_moe_scatter(MoePArgs a, bool fused) {
     if (fused) {
       const int ng = (a.M + kGroupRows - 1) / kGroupRows;
       for (int cb = 0; cb < kColBlocks; ++cb) atomicAdd(a.done + cb * ng + m / kGroupRows, 1);
-      // An entirely invalid group has no down CTA to run its combine.
-      if (a.y)
-        for (int c = i % kTopK; c < kDimP; c += kTopK) a.y[(size_t)m * kDimP + c] = NAN;
     }
     return;
   }
@@ -1326,6 +1323,19 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
     a.hq[(size_t)(base + r) * kInterP + q * 64 + 32 * jb + lane] = (uint8_t)quant_e4m3(v, ex);
     if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + q * 2 + jb] = (uint8_t)ex;
   }
+}
+
+// Before fused down, done counts only missing picks in these columns. An
+// entirely missing group has no down CTA to trigger its combine.
+__global__ void k_moe_missing_groups(MoePArgs a) {
+  pdl_launch_dependents();
+  pdl_wait();
+  const int grp = blockIdx.x, first = grp * kGroupRows;
+  const int rows = min(kGroupRows, a.M - first);
+  if (a.done[a.cb0 * gridDim.x + grp] != rows * kTopK) return;
+  for (int r = first; r < first + rows; ++r)
+    for (int c = a.cb0 * 128 + threadIdx.x; c < (a.cb0 + a.ncb) * 128; c += blockDim.x)
+      a.y[(size_t)r * kDimP + c] = NAN;
 }
 
 // The fused combine for one (column block, row group) whose picks are all done: per row, the outputs
@@ -3354,6 +3364,8 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
     return;
   }
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
+    if (fused && ncb > 0)
+      launch_pdl(k_moe_missing_groups, dim3(ndone / kColBlocks), dim3(256), 0, st, true, a);
     static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
     static const int pf_smg = std::getenv("DSGB10_PF_SMG") ? std::atoi(std::getenv("DSGB10_PF_SMG")) : 10;
     const int G = g_tune.dgrp >= 0 ? g_tune.dgrp
