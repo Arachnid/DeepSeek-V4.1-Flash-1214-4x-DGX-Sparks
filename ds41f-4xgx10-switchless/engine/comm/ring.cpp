@@ -250,10 +250,14 @@ int find_gid(ibv_context* ctx, int pref, const uint8_t* want, int tbl_len, ibv_g
 // Setup before starting the proxy, teardown after joining it. The MR stays on
 // the underlying PD shared with its parent domain.
 void close_queues(Link& l) {
-  if (l.qp) ibv_destroy_qp(l.qp);
-  if (l.cq) ibv_destroy_cq(l.cq);
-  if (l.parent) ibv_dealloc_pd(l.parent);
-  if (l.td) ibv_dealloc_td(l.td);
+  auto check = [&](int rc, const char* op) {
+    if (rc) die("comm: %s: %s failed: %s (rc=%d)", ibv_get_device_name(l.ctx->device), op,
+                strerror(rc > 0 ? rc : errno), rc);
+  };
+  if (l.qp) check(ibv_destroy_qp(l.qp), "ibv_destroy_qp");
+  if (l.cq) check(ibv_destroy_cq(l.cq), "ibv_destroy_cq");
+  if (l.parent) check(ibv_dealloc_pd(l.parent), "ibv_dealloc_pd(parent)");
+  if (l.td) check(ibv_dealloc_td(l.td), "ibv_dealloc_td");
   l.qp = nullptr;
   l.ex = nullptr;
   l.cq = nullptr;
