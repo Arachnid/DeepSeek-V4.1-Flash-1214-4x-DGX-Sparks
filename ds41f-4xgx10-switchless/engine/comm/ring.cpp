@@ -514,13 +514,19 @@ struct Ring::Impl {
   std::thread proxy;
   std::thread::id owner;
   std::atomic<bool> stop{false};
-  // Sampled at peer checks so even a failing main-thread read can report proxy progress.
-  std::atomic<uint64_t> sampled_posted{0}, sampled_retries{0};
-  // proxy state (proxy thread only, read racily by describe())
+  // Only the proxy advances sequences. Diagnostics derive the next ones
+  // from atomic counts, so the hot polling loop keeps private cursors.
   uint64_t next_post = 1, next_relay_prev = 1, next_relay_next = 1;
-  uint64_t done_relay_prev = 0, done_relay_next = 0;
+  std::atomic<uint64_t> done_relay_prev{0}, done_relay_next{0};
   uint64_t held_prev = 0, held_next = 0;  // last relay counted as held back
-  ProxyStats st{};
+  struct LiveStats {
+    std::atomic<uint64_t> posted{0}, relayed[2]{}, relay_waits{0}, post_retries{0}, post_calls{0}, post_ns{0};
+    ProxyStats snapshot() const {
+      constexpr auto order = std::memory_order_relaxed;
+      return {posted.load(order), {relayed[0].load(order), relayed[1].load(order)}, relay_waits.load(order),
+              post_retries.load(order), post_calls.load(order), post_ns.load(order)};
+    }
+  } st;
   std::vector<TraceRec> tr;
   uint64_t next_arrival = 1;
 
@@ -686,7 +692,7 @@ Ring::~Ring() {
 
 int Ring::rank() const { return impl_->rank; }
 const DevChannel& Ring::dev() const { return impl_->dev; }
-ProxyStats Ring::stats() const { return impl_->st; }
+ProxyStats Ring::stats() const { return impl_->st.snapshot(); }
 const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_->tr.data(); }
 
 // Rank r listens on its address towards r-1 and connects to r+1's address towards r: both on the
@@ -815,18 +821,19 @@ std::string Ring::describe() const { return impl_->describe(); }
 
 std::string Ring::Impl::describe() {
   Impl& I = *this;
+  const auto counts = st.snapshot();
   char b[1024];
   int o = snprintf(b, sizeof b,
                    "rank %d proxy: next_post %lu relay(prev %lu next %lu) done(prev %lu next %lu) posted %lu "
                    "relays %lu/%lu waits %lu retries %lu\n",
-                   I.rank, I.next_post, I.next_relay_prev, I.next_relay_next, I.done_relay_prev,
-                   I.done_relay_next, I.st.posted, I.st.relayed[0], I.st.relayed[1], I.st.relay_waits,
-                   I.st.post_retries);
+                   I.rank, counts.posted + 1, counts.relayed[0] + 1, counts.relayed[1] + 1,
+                   done_relay_prev.load(std::memory_order_relaxed), done_relay_next.load(std::memory_order_relaxed),
+                   counts.posted, counts.relayed[0], counts.relayed[1], counts.relay_waits, counts.post_retries);
   static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post"};
   for (int p = 0; p < kSlots && o < (int)sizeof b; p++) {
     o += snprintf(b + o, sizeof b - o, "  slot %d:", p);
     for (int k = 0; k <= kPost && o < (int)sizeof b; k++)
-      o += snprintf(b + o, sizeof b - o, " %s=%lu", names[k], (unsigned long)I.flag(p, k)->seq);
+      o += snprintf(b + o, sizeof b - o, " %s=%lu", names[k], (unsigned long)load_acquire(&I.flag(p, k)->seq));
     o += snprintf(b + o, sizeof b - o, "\n");
   }
   return b;
@@ -844,8 +851,8 @@ int Ring::Impl::poll(Link& l) {
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
-    if (kind == kWrRelayToPrev) done_relay_prev = seq;
-    if (kind == kWrRelayToNext) done_relay_next = seq;
+    if (kind == kWrRelayToPrev) done_relay_prev.store(seq, std::memory_order_relaxed);
+    if (kind == kWrRelayToNext) done_relay_next.store(seq, std::memory_order_relaxed);
     if (kind == kWrStat) {
       StatPend& P = sp[seq % 16];
       if (++P.cqes == P.chains) P.sent_ns = now_ns();
@@ -866,8 +873,6 @@ int Ring::Impl::poll(Link& l) {
 // step watchdog is what is left), and a box that loses power or a cable sends nothing, which an idle ring
 // never notices (no watchdog is armed outside a step).
 void Ring::Impl::check_peers() {
-  sampled_posted.store(st.posted, std::memory_order_relaxed);
-  sampled_retries.store(st.post_retries, std::memory_order_relaxed);
   const short ask = (short)((peers::kWatch & peers::kClosed ? POLLRDHUP : 0) | (peers::kWatch & peers::kData ? POLLIN : 0));
   pollfd pf[2] = {{sock_next, ask, 0}, {sock_prev, ask, 0}};
   if (::poll(pf, 2, 0) <= 0) return;
@@ -906,13 +911,13 @@ void Ring::Impl::leave(peers::Verdict v) {
       pthread_sigmask(SIG_UNBLOCK, &alarm_mask, nullptr) || setitimer(ITIMER_REAL, &timer, nullptr))
     _exit(3);
 
-  // describe() reads live proxy-only state. Use only immutable ranks and atomic samples here.
+  // Use immutable ranks and lock-free counters even on the fatal path.
   char buf[256];
   const int n = std::snprintf(buf, sizeof buf,
                               "rank %d proxy sample: posted %lu retries %lu\n"
                               "comm: rank %d: rank %d closed its socket (it or a rank beyond it left the ring); leaving the ring\n",
-                              rank, sampled_posted.load(std::memory_order_relaxed),
-                              sampled_retries.load(std::memory_order_relaxed), rank, v.gone == peers::kPrev ? prev : next);
+                              rank, st.posted.load(std::memory_order_relaxed),
+                              st.post_retries.load(std::memory_order_relaxed), rank, v.gone == peers::kPrev ? prev : next);
   if (n > 0 && n < (int)sizeof buf) {
     const ssize_t written = write(STDERR_FILENO, buf, n);
     (void)written;
@@ -954,19 +959,19 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
       // region we can post that same chain via the legacy API on this QP.
       if (e) {
         if (e != ENOMEM) l.ex = nullptr;
-        st.post_retries++;
+        st.post_retries.fetch_add(1, std::memory_order_relaxed);
         poll(l);
         e = ibv_post_send(l.qp, wrs, &bad);
-        st.post_calls++;
+        st.post_calls.fetch_add(1, std::memory_order_relaxed);
       }
     } else {
       e = ibv_post_send(l.qp, wrs, &bad);
     }
-    st.post_calls++;
-    if (stats_s) st.post_ns += now_ns() - start;
+    st.post_calls.fetch_add(1, std::memory_order_relaxed);
+    if (stats_s) st.post_ns.fetch_add(now_ns() - start, std::memory_order_relaxed);
     if (!e) return true;
     if (e != ENOMEM || !bad) die("comm: post_send: %s", strerror(e));
-    st.post_retries++;
+    st.post_retries.fetch_add(1, std::memory_order_relaxed);
     poll(l);
     wrs = bad;  // resume from the first request that was not taken
   }
@@ -1101,7 +1106,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
     }
   }
   if (direct) post_opp(seq, n, op);
-  st.posted++;
+  st.posted.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Direct mode: this rank's contribution (reduce-scatter: the opposite rank's quarter) straight into the
@@ -1154,7 +1159,7 @@ void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_
     c.wr[c.n - 1].send_flags |= IBV_SEND_SIGNALED;
     c.wr[c.n - 1].wr_id = wr_id(kWrRelayToPrev, seq);
     post_chain(l, c.wr, c.n);
-    st.relayed[0]++;
+    st.relayed[0].fetch_add(1, std::memory_order_relaxed);
   } else {
     Link& l = to_next[d];
     c.write(l, base + L.from_prev[p] + r.off, r.len, L.opp[p] + r.off);
@@ -1162,7 +1167,7 @@ void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_
     c.wr[c.n - 1].send_flags |= IBV_SEND_SIGNALED;
     c.wr[c.n - 1].wr_id = wr_id(kWrRelayToNext, seq);
     post_chain(l, c.wr, c.n);
-    st.relayed[1]++;
+    st.relayed[1].fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -1252,7 +1257,7 @@ void Ring::Impl::loopback_loop() {
     if (load_acquire(&f->seq) == next_post) {
       const int p = next_post % kSlots;
       for (int k : {kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1}) __atomic_store_n(&flag(p, k)->seq, next_post, __ATOMIC_RELEASE);
-      st.posted++;
+      st.posted.fetch_add(1, std::memory_order_relaxed);
       next_post++;
     }
   }
@@ -1289,7 +1294,7 @@ void Ring::Impl::proxy_loop() {
     if (!direct) {
       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);
       if (load_acquire(&f->seq) == next_relay_prev) {
-        if (done_relay_next + 1 >= next_relay_prev) {
+        if (done_relay_next.load(std::memory_order_relaxed) + 1 >= next_relay_prev) {
           io_fence();
           post_relay(true, next_relay_prev, load_relaxed(&f->nbytes), load_relaxed(&f->op));
           if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
@@ -1297,14 +1302,14 @@ void Ring::Impl::proxy_loop() {
           worked = true;
         } else if (held_prev != next_relay_prev) {
           held_prev = next_relay_prev;
-          st.relay_waits++;
+          st.relay_waits.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
     if (!direct) {
       Flag* f = flag(next_relay_next % kSlots, kFromPrevA);
       if (load_acquire(&f->seq) == next_relay_next) {
-        if (done_relay_prev + 1 >= next_relay_next) {
+        if (done_relay_prev.load(std::memory_order_relaxed) + 1 >= next_relay_next) {
           io_fence();
           post_relay(false, next_relay_next, load_relaxed(&f->nbytes), load_relaxed(&f->op));
           if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
@@ -1312,7 +1317,7 @@ void Ring::Impl::proxy_loop() {
           worked = true;
         } else if (held_next != next_relay_next) {
           held_next = next_relay_next;
-          st.relay_waits++;
+          st.relay_waits.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
