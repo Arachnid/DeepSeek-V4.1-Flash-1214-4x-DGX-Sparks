@@ -2,6 +2,21 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.6 (2026-12-18)
+
+- **Lossless multi-concurrency decode speed, TTFT reduction, & `C=16` streaming smoothness (`0a1a656`..`e6f8d01`, 5 unattended rounds):**
+  - **Decode kernels & collectives:** Added `gemv_fp8_r16_mt2` and expanded `DSGB10_TARGET_MT2` from `3` to `227` (`wq_b`/`wo_b` `9..16` and exact wide `wq_b` `17..32`), appended `c3` wide collective post-arrival L2 prefetch (`p4=16, q4=gate`) in `scripts/common.sh`, added SM-balanced `T=7` compact MoE down kernels (`DSGB10_DOWN_GEOM=1,1,1`, `grid=46`, `STACK:0`, eliminating pre-existing `STACK:24/32` spill on `k_moe_down_compact<16,4,true,6>`), and added 40-CTA warp-striped fused FFN RS+AG+HC collective (`DSGB10_AR_FUSE_RS=2` default, `STACK:0`, with `3/10/11` kept opt-in).
+  - **Short-context decode attention & indexer elision (`DSGB10_ATTN_ELIDE=127`):** Added compile-time `<kRowBound, kShort>` `index_dense_kernel` + `empty_target_split` in `sparse_attn.cu`, plus upstream `ix_wqb`/`ix_wproj` elision and `Queue2` L2PF filtering (`STACK:0`).
+  - **Two-session segmented cold exact prefill (`DSGB10_PF_SEGMENT=2`):** Coalesces pairs of queued cold short prompts into one exact prefill slice with per-segment Engram hashing, KV/compressor/sparse attention/ring writeback, second BOS routing bias at `g=M0`, sequential terminal head sampling, packed DSpark `accept`, deadline-gated 10L/5L slicing, and full cancellation/shutdown drain protection.
+  - **Ramp-up efficiency & deadline-gated verified publish:** Suppressed unusable outgoing DSpark proposals during 1-step high-`S` ramp turns (`DSGB10_RAMP_SKIP_DRAFT=2`), added transport-only early token publication after target verification completes ahead of trailing work (`DSGB10_VERIFIED_PUBLISH=2`, `T=97 ms`, with mid-flight cancellation reconciliation), and added a 52-byte 4-rank `RankConfig` startup handshake in `main.cpp` to reject mismatched cross-rank runtime flags.
+  - **Hygiene & diagnostics:** Guarded prefill deadline slack arithmetic against unsigned underflow/truncation, added opt-in rank-0 `DSGB10_GAP_TRACE` (`SLICE_TRACE`/`GAP_TRACE`) and `DSGB10_SSE_ZERO_TRACE` (both default off).
+  - **Measured decode (`v1.5.2` → `v1.6`, full production `bench_v11.py --suites ALL`, aggregate tok/s):**
+    - **`T=1.0` thinking prose:** `C=1` `83.5 → 84.6` (`+1.3%`), `C=4` `152.8 → 160.8` (`+5.2%`), `C=8` `190.5 → 205.9` (`+8.1%`), `C=16` `229.1 → 243.9` (`+6.5%`).
+    - **Code:** `C=1` `101.3 → 102.3` (`+1.0%`), `C=4` (`p95`) `178.6 → 187.8` (`+5.1%`), `C=4` (`T=1.0`) `179.1 → 188.0` (`+5.0%`), `C=8` (`p95`) `202.5 → 219.5` (`+8.4%`), `C=16` (`p95`) `236.0 → 255.7` (`+8.3%`).
+    - **Prose & mixed:** `C=1` (`T=1.0`) `83.4 → 85.9` (`+2.9%`), `C=8` (`p95`) `184.4 → 197.9` (`+7.3%`), `C=16` (`p95`) `223.8 → 246.3` (`+10.1%`), mixed `C=4 + 16K` `94.9 → 97.7` (`+2.9%`); 64K cold prefill intact (`14,339 → 14,213` raw tok/s, `-0.9%`).
+  - **Measured TTFT & smoothness (`0` `>100 ms` gaps through `C=8`, staggered `C=4`, and mixed `C=4 + 16K`):** Combined `C=16` `>100 ms` gaps dropped **`667 → 95` (`-85.8%`)** — prose `161 → 9` (`-94.4%`, `p99 98.0 ms`), code `163 → 26` (`-84.0%`, `p99 99.3 ms`, `max 102.3 ms`), `T=1.0` thinking `343 → 60` (`-82.5%`, `max 108.0 ms`). `C=16` max TTFT fell to **`3,895 ms`** prose (`-1,275 ms` vs `5,170 ms` in `v1.5.2`), **`3,899 ms`** code (`-1,073 ms` vs `v14`), **`4,384 ms`** `T=1.0` thinking (`-943 ms` vs `v14`); `C=8` `T=1.0` thinking max TTFT `2,367 → 1,507 ms`; mixed 16K cold prefill TTFT `9,374 → 8,958 ms`.
+  - **Validation:** `122/122` full-suite exact hashes (`378/378` in final 3× counterbalanced A/B), `8/8` `concurrent == solo`, `validate.py`, `toolcheck.py`, `anthropiccheck.py`, `needle.py` (195K CORRECT), `logprobs.py`, and `smoothness.py` (Steady `C=4` `p95=36.5 / p99=51.2 / max=61.2 ms`; Mixed `C=4 + 20K + 3×3.5K` `p95=85.7 / p99=88.1 / max=91.6 ms`, `0 >100`) all PASS.
+
 ## v1.5.2 (2026-12-17)
 
 - **Prevent `0.00 GiB` session store on tight 4× GB10 clusters:**
