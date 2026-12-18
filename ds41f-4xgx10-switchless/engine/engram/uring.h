@@ -119,24 +119,21 @@ class Uring {
 
   // Publishes the queued SQEs and enters the kernel to submit them, optionally waiting for
   // `wait_nr` completions. Returns the number submitted.
-  // With a synchronous SQ consumer the store can retain an unconsumed
-  // suffix across short submissions, including EAGAIN/EBUSY.
+  // No SQPOLL: on a short submit the kernel head identifies the exact
+  // unconsumed suffix, even when enter returns a retryable error.
   bool pending() const { return local_tail_ != published_; }
-  int submit(unsigned wait_nr = 0, bool track_short = false) {
+  int submit(unsigned wait_nr = 0) {
     const unsigned n = local_tail_ - published_;
     if (n) {
       __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
       published_ = local_tail_;
     }
     if (!n && !wait_nr) return 0;
-    for (;;) {
-      const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
-      if (r < 0 && errno == EINTR) continue;
-      if (track_short && r != long(n)) published_ = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
-      if (r >= 0) return int(r);
-      if (errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
-      die("io_uring_enter: %s", strerror(errno));
-    }
+    const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
+    if (r != long(n)) published_ = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+    if (r >= 0) return int(r);
+    if (errno == EINTR || errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
+    die("io_uring_enter: %s", strerror(errno));
   }
   // Enters the kernel to run completion work without blocking.
   void poll() { syscall(__NR_io_uring_enter, fd_, 0, 0, IORING_ENTER_GETEVENTS, nullptr, 0); }

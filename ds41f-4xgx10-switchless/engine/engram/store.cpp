@@ -562,13 +562,13 @@ struct Store::Impl {
   }
 
   void submit_reads() {
-    ring->submit(0, prefetch_on);
+    ring->submit();
     // Don't strand a demand slot behind a partial submission or sleep
     // waiting for a CQE for a read the kernel hasn't taken yet.
-    while (prefetch_on && ring->pending()) {
+    while (ring->pending()) {
       ring->poll();
       reap();
-      ring->submit(0, true);
+      ring->submit();
     }
     if (iowq_pending) iowq_set();
   }
