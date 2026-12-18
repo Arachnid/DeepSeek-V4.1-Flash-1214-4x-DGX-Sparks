@@ -15,6 +15,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cassert>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -131,6 +133,9 @@ struct PeerInfo {
 struct Link {
   ibv_context* ctx = nullptr;
   ibv_pd* pd = nullptr;
+  ibv_td* td = nullptr;
+  ibv_pd* parent = nullptr;
+  ibv_qp_ex* ex = nullptr;
   ibv_cq* cq = nullptr;
   ibv_qp* qp = nullptr;
   ibv_mr* mr = nullptr;
@@ -242,6 +247,78 @@ int find_gid(ibv_context* ctx, int pref, const uint8_t* want, int tbl_len, ibv_g
   return -1;
 }
 
+// Setup before starting the proxy, teardown after joining it. The MR stays on
+// the underlying PD shared with its parent domain.
+void close_queues(Link& l) {
+  if (l.qp) ibv_destroy_qp(l.qp);
+  if (l.cq) ibv_destroy_cq(l.cq);
+  if (l.parent) ibv_dealloc_pd(l.parent);
+  if (l.td) ibv_dealloc_td(l.td);
+  l.qp = nullptr;
+  l.ex = nullptr;
+  l.cq = nullptr;
+  l.parent = nullptr;
+  l.td = nullptr;
+}
+
+bool extended_queues(Link& l) {
+  ibv_td_init_attr ta{};
+  l.td = ibv_alloc_td(l.ctx, &ta);
+  if (!l.td) return false;
+  ibv_parent_domain_init_attr pa{};
+  pa.pd = l.pd;
+  pa.td = l.td;
+  l.parent = ibv_alloc_parent_domain(l.ctx, &pa);
+  if (!l.parent) return false;
+  ibv_cq_init_attr_ex ca{};
+  ca.cqe = 4096;
+  ca.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
+  ca.parent_domain = l.parent;
+  auto* cq = ibv_create_cq_ex(l.ctx, &ca);
+  if (!cq) return false;
+  l.cq = ibv_cq_ex_to_cq(cq);
+
+  const char* env = std::getenv("DSGB10_RING_INLINE");
+  const long requested = env ? std::strtol(env, nullptr, 10) : 924;
+  const unsigned limit = requested > 0 ? std::clamp(requested, long(sizeof(Flag) + 16), 65536L) : 256;
+  // A provider can reject a size outright, or round it. Even the stack-backed
+  // paired flags must fit. Don't recycle in/out capabilities on a retry.
+  for (unsigned size : {limit, 912u, 768u, 512u, 256u}) {
+    if (size > limit) continue;
+    ibv_qp_init_attr_ex a{};
+    a.send_cq = a.recv_cq = l.cq;
+    a.qp_type = IBV_QPT_RC;
+    a.cap = {2048, 1, 1, 1, size};
+    a.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
+    a.pd = l.parent;
+    a.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE;
+    l.qp = ibv_create_qp_ex(l.ctx, &a);
+    if (!l.qp) continue;
+    l.ex = ibv_qp_to_qp_ex(l.qp);
+    l.max_inline = std::min(limit, a.cap.max_inline_data);
+    return l.ex && l.max_inline >= sizeof(Flag) + 16;
+  }
+  return false;
+}
+
+void open_queues(Link& l, const char* devname) {
+  const char* ext = std::getenv("DSGB10_RING_EXT_VERBS");
+  if (!ext || std::atoi(ext)) {
+    if (extended_queues(l)) return;
+    close_queues(l);
+  }
+  l.cq = ibv_create_cq(l.ctx, 4096, nullptr, nullptr, 0);
+  if (!l.cq) die("%s: cq", devname);
+  ibv_qp_init_attr a{};
+  a.send_cq = a.recv_cq = l.cq;
+  a.qp_type = IBV_QPT_RC;
+  a.cap = {2048, 1, 1, 1, 256};
+  l.qp = ibv_create_qp(l.pd, &a);
+  if (!l.qp) die("%s: create_qp: %s", devname, strerror(errno));
+  l.max_inline = a.cap.max_inline_data;
+  if (l.max_inline < sizeof(Flag) + 16) die("%s: inline flags unsupported", devname);
+}
+
 // The link's device must carry the fleet's address for it (`key`=`ip`) as a RoCE v2 GID, at the fleet's
 // GID index or, if that entry is something else, at another (find_gid, with a note): a check that the
 // fleet file describes this box, before anything waits on a neighbour.
@@ -254,21 +331,9 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
   ibv_free_device_list(list);
   if (!L.ctx) die("RDMA device %s not found", devname);
   L.pd = ibv_alloc_pd(L.ctx);
-  L.cq = ibv_create_cq(L.ctx, 4096, nullptr, nullptr, 0);
-  if (!L.pd || !L.cq) die("%s: pd/cq", devname);
-  ibv_qp_init_attr qia{};
-  qia.send_cq = L.cq;
-  qia.recv_cq = L.cq;
-  qia.qp_type = IBV_QPT_RC;
-  qia.sq_sig_all = 0;
-  qia.cap.max_send_wr = 2048;
-  qia.cap.max_recv_wr = 1;
-  qia.cap.max_send_sge = 1;
-  qia.cap.max_recv_sge = 1;
-  qia.cap.max_inline_data = 256;
-  L.qp = ibv_create_qp(L.pd, &qia);
-  if (!L.qp) die("%s: create_qp: %s", devname, strerror(errno));
-  L.max_inline = qia.cap.max_inline_data;
+  if (!L.pd) die("%s: pd", devname);
+  open_queues(L, devname);
+  std::fprintf(stderr, "comm: %s: %s inline limit %u bytes\n", devname, L.ex ? "extended" : "legacy", L.max_inline);
   ibv_qp_attr at{};
   at.qp_state = IBV_QPS_INIT;
   at.pkey_index = 0;
@@ -339,9 +404,8 @@ void connect_link(Link& L, const char* devname) {
 }
 
 void close_link(Link& L) {
-  if (L.qp) ibv_destroy_qp(L.qp);
+  close_queues(L);
   if (L.mr) ibv_dereg_mr(L.mr);
-  if (L.cq) ibv_destroy_cq(L.cq);
   if (L.pd) ibv_dealloc_pd(L.pd);
   if (L.ctx) ibv_close_device(L.ctx);
   L = Link{};
@@ -447,6 +511,7 @@ struct Ring::Impl {
   unsigned long long* d_seq = nullptr;
   unsigned int* d_counters = nullptr;
   std::thread proxy;
+  std::thread::id owner;
   std::atomic<bool> stop{false};
   // Sampled at peer checks so even a failing main-thread read can report proxy progress.
   std::atomic<uint64_t> sampled_posted{0}, sampled_retries{0};
@@ -743,6 +808,7 @@ std::string Ring::Impl::describe() {
 // ---------------------------------------------------------------- proxy
 
 int Ring::Impl::poll(Link& l) {
+  assert(owner == std::this_thread::get_id());
   ibv_wc wc[16];
   int n = ibv_poll_cq(l.cq, 16, wc);
   if (n < 0) die("comm: poll_cq failed");
@@ -830,6 +896,7 @@ void Ring::Impl::leave(peers::Verdict v) {
 // Posts a chain of work requests; signals its last one if the queue has gone 256 without a
 // completion (or the caller already asked for one).
 bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
+  assert(owner == std::this_thread::get_id());
   for (int i = 0; i + 1 < n; i++) wrs[i].next = &wrs[i + 1];
   wrs[n - 1].next = nullptr;
   l.unsignaled += n;
@@ -839,22 +906,39 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
     wrs[n - 1].send_flags |= IBV_SEND_SIGNALED;
     l.unsignaled = 0;
   }
-  ibv_send_wr* bad = nullptr;
   for (;;) {
+    ibv_send_wr* bad = nullptr;
+    const uint64_t start = stats_s ? now_ns() : 0;
     int e;
-    if (stats_s) {
-      timespec t0, t1;
-      clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
-      e = ibv_post_send(l.qp, wrs, &bad);
-      clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
-      st.post_calls++;
-      st.post_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + (t1.tv_nsec - t0.tv_nsec);
+    if (auto* ex = l.ex) {
+      ibv_wr_start(ex);
+      for (auto* w = wrs; w; w = w->next) {
+        const auto& sg = *w->sg_list;
+        ex->wr_id = w->wr_id;
+        ex->wr_flags = w->send_flags;
+        ibv_wr_rdma_write(ex, w->wr.rdma.rkey, w->wr.rdma.remote_addr);
+        if (w->send_flags & IBV_SEND_INLINE)
+          ibv_wr_set_inline_data(ex, reinterpret_cast<void*>(sg.addr), sg.length);
+        else
+          ibv_wr_set_sge(ex, sg.lkey, sg.addr, sg.length);
+      }
+      e = ibv_wr_complete(ex);
+      // A failed complete aborts the whole batch. Outside the critical
+      // region we can post that same chain via the legacy API on this QP.
+      if (e) {
+        if (e != ENOMEM) l.ex = nullptr;
+        st.post_retries++;
+        poll(l);
+        e = ibv_post_send(l.qp, wrs, &bad);
+        st.post_calls++;
+      }
     } else {
       e = ibv_post_send(l.qp, wrs, &bad);
-      st.post_calls++;
     }
+    st.post_calls++;
+    if (stats_s) st.post_ns += now_ns() - start;
     if (!e) return true;
-    if (e != ENOMEM) die("comm: post_send: %s", strerror(e));
+    if (e != ENOMEM || !bad) die("comm: post_send: %s", strerror(e));
     st.post_retries++;
     poll(l);
     wrs = bad;  // resume from the first request that was not taken
@@ -1154,6 +1238,7 @@ void Ring::Impl::loopback_loop() {
 // is done with that buffer. The thread spins while there is traffic; after opt.idle_backoff_ms
 // without any, it polls every opt.idle_poll_us (checked every 1024 rounds, off the hot path).
 void Ring::Impl::proxy_loop() {
+  owner = std::this_thread::get_id();
   const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
   uint64_t last_work = now_ns(), last_peers = last_work;
   unsigned rounds = 0;
