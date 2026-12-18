@@ -1840,10 +1840,10 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
     if (unsigned(id) >= unsigned(a.E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
-    U.id[r] = id;
-    atomicAdd(&U.off[r + 1], 1);
-    if (m < 32) atomicOr(&U.rlo[r], 1u << m);
-    else atomicOr(&U.rhi[r], 1u << (m - 32));
+    const unsigned bit = 1u << (m & 31);
+    const unsigned prev = atomicOr(m < 32 ? &U.rlo[r] : &U.rhi[r], bit);
+    if (prev & bit) atomicOr(&U.bad, 1ull << m);
+    else atomicAdd(&U.off[r + 1], 1);
   }
   __syncthreads();
   if (tid == 0)
@@ -1856,6 +1856,13 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const int below = m < 32 ? __popc(U.rlo[r] & ((1u << m) - 1)) : __popc(U.rlo[r]) + __popc(U.rhi[r] & ((1u << (m - 32)) - 1));
+    // Pack exactly one pick per membership bit, even for malformed rows.
+    if ((U.bad >> m) & 1) {
+      bool duplicate = false;
+      for (int j = m * kTopK; j < i; ++j) duplicate |= __ldcg(a.idx + j) == id;
+      if (duplicate) continue;
+    }
+    if (below == 0) U.id[r] = id;
     U.pk[U.off[r] + below] = (uint16_t)i;
   }
   __syncthreads();
@@ -2348,9 +2355,9 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
     if (unsigned(id) >= unsigned(a.E)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
-    U.id[r] = id;
-    atomicAdd(&U.off[r + 1], 1);
-    atomicOr(&U.rlo[r], 1u << m);
+    const unsigned bit = 1u << m;
+    if (atomicOr(&U.rlo[r], bit) & bit) atomicOr(&U.bad, bit);
+    else atomicAdd(&U.off[r + 1], 1);
   }
   __syncthreads();
   if (tid == 0)
@@ -2363,6 +2370,13 @@ __device__ void build_union_w32(UnionW32& U, const Params& a, int M) {
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const int below = __popc(U.rlo[r] & ((1u << m) - 1));
+    // Pack exactly one pick per membership bit, even for malformed rows.
+    if ((U.bad >> m) & 1) {
+      bool duplicate = false;
+      for (int j = m * kTopK; j < i; ++j) duplicate |= __ldcg(a.idx + j) == id;
+      if (duplicate) continue;
+    }
+    if (below == 0) U.id[r] = id;
     U.pk[U.off[r] + below] = (uint16_t)i;
   }
   __syncthreads();

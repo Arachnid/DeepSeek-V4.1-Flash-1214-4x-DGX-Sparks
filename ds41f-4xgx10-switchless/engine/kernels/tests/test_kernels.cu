@@ -2359,6 +2359,14 @@ static void test_rg() {
                rname[routing], m, tw, twc, tg, t2, t4, tc);
       }
     }
+    // Duplicate expert within one row, on both sides of the 32-row mask boundary.
+    for (int m : {32, 64}) {
+      const int i = (m - 1) * 6;
+      CUDA_CHECK(cudaMemcpy(didx + i + 1, didx + i, sizeof(int), cudaMemcpyDeviceToDevice));
+      dsk::moe_rows(dq, dqs, m, didx, dwts, pool, wsr, y2, 0);
+      const auto row = host(y2 + (size_t)(m - 1) * D, D);
+      rg_verdict("moe duplicate pick", m, std::count_if(row.begin(), row.end(), [](float v) { return !std::isnan(v); }));
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
   }
 }
