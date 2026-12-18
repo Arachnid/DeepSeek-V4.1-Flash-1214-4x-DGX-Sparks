@@ -1129,6 +1129,23 @@ static void test_prefill_moe() {
       ok &= !memcmp(got.data() + 65 * D, ref.data() + 65 * D, (size_t)(M - 65) * D * 4);
       g_fail += !ok;
       printf("  invalid prefill picks down=%d: %s\n", down, ok ? "ok" : "FAIL");
+      for (bool split : {false, true}) {
+        CUDA_CHECK(cudaMemset(dy2, 0, (size_t)M * D * 4));
+        dsk::MoePCfg cfg;
+        if (split) {
+          cfg.phases = 1 | 2 | 4;
+          dsk::moe_prefill(a.q, a.s, M, didx, dwts, E, mw, ws, nullptr, 0, cfg);
+          cfg.phases = 8 | 16;
+        }
+        cfg.col0 = 128, cfg.cols = 128;
+        dsk::moe_prefill(a.q, a.s, M, didx, dwts, E, mw, ws, dy2, 0, cfg);
+        const auto part = host(dy2, (size_t)M * D);
+        bool bounded = true;
+        for (int i = 0; i < M * D; ++i)
+          bounded &= i % D < 128 || i % D >= 256 ? part[i] == 0.f : i < 65 * D ? std::isnan(part[i]) : part[i] == got[i];
+        g_fail += !bounded;
+        printf("  invalid prefill column range down=%d split=%d: %s\n", down, split, bounded ? "ok" : "FAIL");
+      }
     }
     dsk::prefill_tuning({});
   }
