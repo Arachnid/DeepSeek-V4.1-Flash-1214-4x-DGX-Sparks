@@ -121,6 +121,13 @@ bool wide_ar2() {
 
 // DSGB10_AR_BULK=F[,A] (needs DSGB10_WIDE_AR): rows from which the FFN (F) and the attention (A)
 // all-reduce run as the bulk chain; unset: kDecodeRows + 1 for both (wide steps only, as before).
+// DSGB10_AR_FUSE_RS=mask: opt-in fused single-chunk FP32 RS -> BF16 AG -> hc_post/hc_pre (default 0, off).
+// Must match identically across all 4 ranks. Bit 1: narrow R=9..16; bit 2: wide R=17..28;
+// bit 4: reserved (narrow early_res removed due to STACK:8 spill); bit 8: wide early_res.
+int ar_fuse_rs() {
+  static const int m = getenv("DSGB10_AR_FUSE_RS") ? atoi(getenv("DSGB10_AR_FUSE_RS")) : 0;
+  return m;
+}
 int ar_bulk_min(int attn) {
   static int m[3] = {0, kDecodeRows + 1, kDecodeRows + 1};
   if (!m[0]) {
@@ -216,6 +223,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     l2s = dalloc<dsk::L2pfState>(1);
     dsk::l2pf_tune_env(rank);  // DSGB10_L2PF
   }
+  dsk::moe_init();
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
   for (auto& e : ev_join) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   c8k.tiled = c8.tiled = true;
@@ -1125,7 +1133,14 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   l2pf(1, L + 1, R);
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
-  if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
+  const int fuse_rs = ar_fuse_rs();
+  const bool rs_elig = fuse_rs != 0 && wide_ar2() && R >= 9 && R <= 28 &&
+                       (size_t)R * kDim * 4 <= (size_t)(ch.cap & ~127u) &&
+                       ((R <= kDecodeRows && (fuse_rs & 1)) || (R > kDecodeRows && (fuse_rs & 2)));
+  if (rs_elig) {
+    const bool er = R <= kDecodeRows ? (fuse_rs & 4) != 0 : (fuse_rs & 8) != 0;
+    ops::allreduce_hc_rs(ch, ymoe, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, er, st);
+  } else if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
     if (wide_ar2()) {
       comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
     } else {
