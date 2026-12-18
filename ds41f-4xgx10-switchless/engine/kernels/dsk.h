@@ -174,6 +174,9 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1).
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
+// Single-group MT=2 tiled FP8 GEMV for 9..16 rows (bitwise identical to k_gemv_fp8_r16, STACK:0).
+void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
+                      cudaStream_t st);
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st);
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q = nullptr, uint8_t* qs = nullptr);

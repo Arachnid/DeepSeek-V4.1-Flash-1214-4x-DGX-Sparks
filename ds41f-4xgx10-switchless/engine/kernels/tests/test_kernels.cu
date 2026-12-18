@@ -2112,6 +2112,15 @@ static void test_rg() {
           snprintf(what, sizeof what, "%s mt=%d", sh.name, mt);
           rg_verdict(what, m, d);
         }
+      for (int m = dsk::kLowRows + 1; m <= dsk::kMaxRows; ++m) {
+        size_t d = 0;
+        for (int i = 0; i < nseg; ++i) CUDA_CHECK(cudaMemset(seg[i].y, 0xFF, (size_t)64 * seg[i].N * 2));
+        dsk::gemv_fp8_r16_mt2(dq, dqs, m, seg, nseg, K, cfg, 0);
+        for (int i = 0; i < nseg; ++i) d += diffd(seg[i].y, ref[i].y, (size_t)m * seg[i].N);
+        char what[64];
+        snprintf(what, sizeof what, "%s r16_mt2", sh.name);
+        rg_verdict(what, m, d);
+      }
       for (int m : {17, 32, 64}) {
         const double tw = time_ms([&] { dsk::gemm_fp8_p(dq, dqs, m, seg, nseg, K, 0); });
         const double tg = time_ms([&] {
