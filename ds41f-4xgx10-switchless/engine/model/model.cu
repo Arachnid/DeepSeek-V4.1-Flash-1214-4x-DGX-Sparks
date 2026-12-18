@@ -1221,6 +1221,7 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
   in.nsess = 1;
   in.step = (uint32_t)n;
   in.sbatch = 0;
+  in.spec = ops::kSpecOff;
   return in;
 }
 
@@ -1295,6 +1296,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   in.nsess = b.nsess;
   in.step = (uint32_t)n;
   in.sbatch = 0;
+  in.spec = ops::kSpecOff;
   if (store) {
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;
