@@ -1970,12 +1970,13 @@ class Server {
       const double dl_ref = deadline_.oldest_enqueue_s > 0.0 ? deadline_.oldest_enqueue_s : last_decode_out_s_;
       if (dl_ref > 0.0) {
         const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
-        const double slack_ms = 1e-3 * (double)(pf_target_us() - pf_guard_us()) - elapsed_ms;
+        const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
+        const double slack_ms = 1e-3 * (double)budget_us - elapsed_ms;
         if (slack_ms <= 0.0) {
           rr = 1;
         } else {
           const uint32_t slack_us = (uint32_t)(slack_ms * 1000.0);
-          rr = std::min(rr, model::batch_resume_row_cap(1, rr, slack_us));
+          rr = slack_us == 0 ? 1 : std::min(rr, model::batch_resume_row_cap(1, rr, slack_us));
         }
       }
     }
@@ -2116,13 +2117,19 @@ class Server {
                                      : (owner_.active ? last_decode_out_s_ : 0.0);
         if ((owner_.active || use_dl) && dl_ref > 0.0) {
           const double elapsed_ms = 1e3 * std::max(0.0, now_s() - dl_ref);
-          const double slack_ms = 1e-3 * (double)(pf_target_us() - pf_guard_us()) - elapsed_ms;
+          const uint32_t budget_us = pf_target_us() > pf_guard_us() ? pf_target_us() - pf_guard_us() : 0u;
+          const double slack_ms = 1e-3 * (double)budget_us - elapsed_ms;
           if (slack_ms <= 0.0) {
             rows_cap = n;  // explicit mandatory R = S (0 would disable batch_resume_row_cap)
             cap_us = 0;
           } else {
             const uint32_t slack_us = (uint32_t)(slack_ms * 1000.0);
-            cap_us = cap_us > 0 ? std::min(cap_us, slack_us) : slack_us;
+            if (slack_us == 0) {
+              rows_cap = n;
+              cap_us = 0;
+            } else {
+              cap_us = cap_us > 0 ? std::min(cap_us, slack_us) : slack_us;
+            }
           }
         }
         if (cap_us > 0) rows_cap = model::batch_resume_row_cap(n, rows_cap, cap_us);
