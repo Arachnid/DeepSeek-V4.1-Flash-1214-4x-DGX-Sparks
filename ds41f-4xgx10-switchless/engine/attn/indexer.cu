@@ -719,6 +719,9 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   extern __shared__ __align__(16) uint8_t dsm[];
   __shared__ int slen[kRows], sslot[kRows];  // each row's own scan length, and its slot
   __shared__ int ticket;
+  // Only the last min(G, R) CTAs wait for all histogram tickets. A later PDL trigger
+  // would need to cover both the short scan and the non-selecting CTAs that exit early.
+  // Keep the current schedule until graph replay under competing streams is tested.
   pdl_trigger();
   pdl_wait();
   const ScoreArgs& s = a.sc;
