@@ -19,6 +19,7 @@
 // a kernel that waits must not have more blocks than can be resident at once (the last producer
 // block must run).
 #pragma once
+#include <bit>
 #include <cuda_bf16.h>
 #include <type_traits>
 
@@ -42,8 +43,14 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu(const unsigned long long* p) 
 __device__ __forceinline__ void st_release_gpu(unsigned long long* p, uint64_t v) {
   asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
-__device__ __forceinline__ void st_relaxed_sys_u32(uint32_t* p, uint32_t v) {
-  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+
+// Only the metadata shares a store. The proxy acquires seq before reading either field.
+__device__ __forceinline__ void publish(Flag* f, uint64_t s, uint32_t nbytes, Op op) {
+  static_assert(std::endian::native == std::endian::little);
+  static_assert(alignof(Flag) >= 8 && offsetof(Flag, nbytes) == 8 && offsetof(Flag, op) == 12);
+  const uint64_t meta = nbytes | (uint64_t(op) << 32);
+  asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(&f->nbytes), "l"(meta) : "memory");
+  st_release_sys(&f->seq, s);
 }
 
 // Sequence number of the collective about to run. Every block of the kernel reads the same value.
@@ -80,12 +87,7 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
         asm volatile("fence.acq_rel.sys;" ::: "memory");
       }
     }
-    if (last) {
-      Flag* f = ch.post[slot(s)];
-      st_relaxed_sys_u32(&f->nbytes, nbytes);
-      st_relaxed_sys_u32(&f->op, op);
-      st_release_sys(&f->seq, s);
-    }
+    if (last) publish(ch.post[slot(s)], s, nbytes, op);
   }
 }
 

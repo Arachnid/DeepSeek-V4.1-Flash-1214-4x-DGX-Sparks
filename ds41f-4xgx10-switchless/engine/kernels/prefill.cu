@@ -2689,10 +2689,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         }
         if (tid == 0) {
           asm volatile("fence.acq_rel.sys;" ::: "memory");
-          comm::Flag* f = ch.post[comm::slot(s_dmr)];
-          comm::st_relaxed_sys_u32(&f->nbytes, (uint32_t)((size_t)4 * rq * N_TILE * 4));
-          comm::st_relaxed_sys_u32(&f->op, comm::kOpReduceScatter);
-          comm::st_release_sys(&f->seq, s_dmr);
+          comm::publish(ch.post[comm::slot(s_dmr)], s_dmr, (uint32_t)((size_t)4 * rq * N_TILE * 4), comm::kOpReduceScatter);
         }
       }
     }
