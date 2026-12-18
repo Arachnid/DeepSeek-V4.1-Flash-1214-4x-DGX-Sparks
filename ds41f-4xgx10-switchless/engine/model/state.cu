@@ -429,6 +429,11 @@ void Model::Impl::state_spill(int h) {
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
   Store::Sess& ss = it->second;
+  if (ss.pages.empty() && ss.snaps.empty() && !ss.end) {
+    state_free(h);
+    s.evicted.push_back(h);
+    return;
+  }
   const bool sp = spec != nullptr;
   const double t0 = wall_s();
   std::vector<size_t> dp;
@@ -518,6 +523,7 @@ void Model::Impl::state_unspill(int h) {
     if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
   if (!ss.end) ss.end_pos = -1;
   for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
+    if (i->first > ss.saved) continue;  // disk_release still returns the skipped blocks
     uint8_t* b = store_alloc(h, snap_bytes(sp));
     if (!b) break;
     read(b, snap_bytes(sp), i->second);
