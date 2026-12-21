@@ -680,8 +680,6 @@ static void rs_join(Prefill& p, cudaStream_t st) {
 // ---- attention ---------------------------------------------------------------------------------------
 
 static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
-  // The split boundary/router (including WO deferral) is TP4-only. TP8 runs
-  // Direct-MR after the ordinary full-chunk gather, with no half remapping.
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
   static const int dmr_on = [] {
     const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");
@@ -690,7 +688,8 @@ static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
     if (mc && std::atoi(mc) == 1) return 0;
     return std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   }();
-  return kRanks == 4 && on && dmr_on && M == kRanks * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)kRanks * Q * 256 * 4 <= ch_cap;
+  return on && dmr_on && M == kRanks * Q && M >= 8192 && (Q % 2) == 0 && !dsk::moe_prefill_fuses(M) &&
+         (size_t)kRanks * Q * 256 * 4 <= ch_cap;
 }
 
 static bool ab_wob3_on(bool p_toa, int L, int M, int Q, size_t ch_cap, int cap, bool has_wp) {
@@ -1142,6 +1141,12 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
       if (w.gate_bias_non_bos && p.a_cur + r0 + off == 0 && Qh > 0)
         dsk::router_topk(p.gl + (size_t)off * kExperts, w.gate_bias, 1, kExperts, ridx_h + (size_t)rank * Qh * kTopK,
                          rwts_h + (size_t)rank * Qh * kTopK, kRouteScale, st);
+      if (w.gate_bias_non_bos && bos2 >= r0 + off && bos2 < r0 + off + Qh) {
+        const int j = bos2 - (r0 + off);
+        dsk::router_topk(p.gl + (size_t)(off + j) * kExperts, w.gate_bias, 1, kExperts,
+                         ridx_h + (size_t)(rank * Qh + j) * kTopK, rwts_h + (size_t)(rank * Qh + j) * kTopK,
+                         kRouteScale, st);
+      }
       if (!img_span.empty() && gb_vl)
         img_runs(p.a_cur + r0 + off, Qh, [&](size_t, int i0, int i1) {
           dsk::router_topk(p.gl + (size_t)(off + i0) * kExperts, gb_vl, i1 - i0, kExperts,
@@ -1246,6 +1251,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
     return;
   }
   // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st.
+  if (prof) pev_rec(5, st);
   cs_after(p, st, 0);
   const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
                                {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
@@ -1269,6 +1275,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
       });
   }
   rs_join(p, st);
+  if (prof) pev_rec(6, st);
   static const bool pf_sh_ov =
       std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
   if (pf_sh_ov) {
@@ -1352,9 +1359,9 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
     CUDA_CHECK(cudaEventSynchronize(g_pev[9]));
     auto dt = [&](int a, int b) { float ms = 0; cudaEventElapsedTime(&ms, g_pev[a], g_pev[b]); return ms; };
     std::fprintf(stderr,
-                 "pf_prof L10 M=%d: qkv+ag+idx=%.2f wqb=%.2f attn64=%.2f woa+wob+sum4=%.2f abnd=%.2f "
+                 "pf_prof L%02d M=%d: qkv+ag+idx=%.2f wqb=%.2f attn64=%.2f woa+wob+sum4=%.2f abnd=%.2f "
                  "ffn_ag=%.2f sh+bkt+up=%.2f down+rs=%.2f fbnd=%.2f TOTAL=%.2f ms\n",
-                 M, dt(0, 1), dt(1, 2), dt(2, 3), dt(3, 4), dt(4, 5), dt(5, 6), dt(6, 7), dt(7, 8), dt(8, 9), dt(0, 9));
+                 L, M, dt(0, 1), dt(1, 2), dt(2, 3), dt(3, 4), dt(4, 5), dt(5, 6), dt(6, 7), dt(7, 8), dt(8, 9), dt(0, 9));
   }
 }
 
