@@ -1,4 +1,6 @@
-// A rank's dealings with its neighbours' sockets (comm/peers.h), model checked: the functions ring.cpp calls,
+// TP=8 checks the direct mesh separately with the production host schedules,
+// socket watch, flag mapping, byte ranges and eight-rank Direct-MR model.
+// TP=4: A rank's dealings with its neighbours' sockets (comm/peers.h), model checked: the functions ring.cpp calls,
 // run breadth-first through every state that rings of 4, 3 and 2 ranks reach (ring.cpp has 4: kRanks),
 // against an environment that does its worst. Each rank is a main thread (peers::kUp, the ring in use, the
 // stop broadcast of the engine or none as in ring_test, peers::kDown, the process's end) and a proxy thread
@@ -42,6 +44,7 @@
 
 namespace peers = comm::peers;
 
+#if DSGB10_RANKS == 4
 constexpr int kMaxRanks = 4;
 constexpr int kNever = 100;  // rounds: more than any run takes
 
@@ -383,6 +386,135 @@ constexpr Rounds kRounds[] = {
     {3, true, 60, 8, 1900},   {4, false, 72, 11, 6500}, {4, true, 78, 11, 27000},
 };
 
+#else
+namespace {
+using namespace comm;
+
+bool check_mesh_hello() {
+  const mesh::Hello me{0, 4096, 1, 1};
+  for (unsigned p = 1; p < kRanks; ++p) {
+    if (!me.agrees({p, 4096, 1, 1}) || me.agrees({p, 8192, 1, 1}) ||
+        me.agrees({p, 4096, 0, 1}) || me.agrees({p, 4096, 2, 1}) ||
+        me.agrees({p, 4096, 1, 0}) || me.agrees({p, 4096, 1, 1, kSlots - 1}) ||
+        me.agrees({p, 4096, 1, 1, kSlots, 4})) return false;
+  }
+  return true;
+}
+
+// Check each receiver independently. Every sender has two distinct flags,
+// and the rail ranges exactly tile the requested bytes at their original offsets.
+bool check_mesh_layout() {
+  static_assert(kRanks == 8 && kDomains == 2 && kNumWait == 14);
+  for (int dst = 0; dst < kRanks; ++dst) {
+    std::bitset<kNumWait> flags;
+    for (int src = 0; src < kRanks; ++src) {
+      if (src == dst) continue;
+      for (int rail = 0; rail < kDomains; ++rail) {
+        const int i = mesh::wait_index(dst, src, rail);
+        if (i < 0 || i >= kNumWait || flags[i]) return false;
+        flags.set(i);
+      }
+    }
+    if (!flags.all()) return false;
+    for (Op op : {kOpAllExchange, kOpReduceScatter}) {
+      for (uint32_t size : {0u, 1u, 8u, 16u, 63u, 64u, 128u, 4095u, 4096u, 4097u, 1u << 20, UINT32_MAX / kRanks}) {
+        const uint32_t n = op == kOpAllExchange ? size : kRanks * size;
+        const uint32_t off = op == kOpAllExchange ? 0 : dst * size;
+        const auto a = mesh::segment(op, n, dst, 0), b = mesh::segment(op, n, dst, 1);
+        if (a.off != off || b.off != off + a.len || b.off + b.len != off + size ||
+            a.len != size / 2 || b.len != size - a.len) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// All combinations of data and/or closure on the seven sockets. Every
+// survivor detects a closed peer in one look, regardless of pending data.
+bool check_mesh_death() {
+  for (int rank = 0; rank < kRanks; ++rank) {
+    for (unsigned mask = 0; mask < 1u << (2 * (kRanks - 1)); ++mask) {
+      unsigned seen[kRanks]{}, bits = mask;
+      int gone = peers::kNone;
+      for (int p = 0; p < kRanks; ++p) {
+        if (p == rank) continue;
+        seen[p] = bits & 3;
+        bits >>= 2;
+        if ((seen[p] & peers::kClosed) && gone == peers::kNone) gone = p;
+      }
+      if (peers::check_mesh(rank, seen) != gone) return false;
+    }
+  }
+  return true;
+}
+
+// Run the real start/stop barriers, three broadcast chunks and the fallback
+// allgather without any socket buffering. Enabled pairs are disjoint, so
+// their order cannot affect progress. Propagate knowledge only send -> recv
+// to also check barrier safety when writes return before their peer reads.
+bool check_mesh_control() {
+  enum Event { Send, Receive, Connect, Start, Use, Stop, Join, Close };
+  struct Action {
+    Event event;
+    int peer = -1, tag = -1;
+  };
+  std::vector<Action> program[kRanks];
+  for (int r = 0; r < kRanks; ++r) {
+    auto& q = program[r];
+    int tag = 0;
+    auto send = [&](int p) { q.push_back({Send, p, tag}); };
+    auto recv = [&](int p) { q.push_back({Receive, p, tag}); };
+    auto step = [&](peers::Step s) {
+      switch (s) {
+        case peers::Step::kBarrier: peers::mesh_barrier(r, kRanks, send, recv); ++tag; break;
+        case peers::Step::kStartProxy: q.push_back({Start}); break;
+        case peers::Step::kStopProxy: q.push_back({Stop}); break;
+        case peers::Step::kJoinProxy: q.push_back({Join}); break;
+        case peers::Step::kClose: q.push_back({Close}); break;
+      }
+    };
+    q.push_back({Connect});
+    for (auto s : peers::kUp) step(s);
+    q.push_back({Use});
+    for (int chunk = 0; chunk < 3; ++chunk, ++tag) peers::mesh_broadcast(r, kRanks, 0, send, recv);
+    for (int root = 0; root < kRanks; ++root, ++tag) peers::mesh_broadcast(r, kRanks, root, send, recv);
+    for (auto s : peers::kDown) step(s);
+  }
+  size_t pc[kRanks]{};
+  std::bitset<kRanks> known[kRanks][Close + 1];
+  int closed = 0, transfers = 0;
+  while (closed < kRanks) {
+    bool progress = false;
+    for (int r = 0; r < kRanks; ++r) {
+      if (pc[r] == program[r].size()) continue;
+      const Action a = program[r][pc[r]];
+      if (a.event == Receive) continue;
+      if (a.event == Send) {
+        const int p = a.peer;
+        if (p < 0 || p >= kRanks || p == r || pc[p] == program[p].size()) return false;
+        const Action b = program[p][pc[p]];
+        if (b.event != Receive || b.peer != r) continue;
+        if (b.tag != a.tag) return false;
+        for (int i = Connect; i <= Join; ++i) known[p][i] |= known[r][i];
+        ++pc[p];
+        ++transfers;
+      } else {
+        if (a.event == Join) {
+          if (!known[r][Stop][r]) return false;
+        } else if (a.event != Connect && !known[r][a.event - 1].all()) return false;
+        known[r][a.event].set(r);
+        if (a.event == Close) ++closed;
+      }
+      ++pc[r];
+      progress = true;
+    }
+    if (!progress) return false;
+  }
+  return transfers == (4 * 2 + 3 + kRanks) * (kRanks - 1);
+}
+}  // namespace
+#endif
+
 // Direct-MR. All dependencies are monotone, so check ALL interleavings via
 // transitive closure: A precedes B in every topological order iff A is an
 // ancestor of B. Otherwise schedule only B's ancestors, then B, delaying A.
@@ -460,11 +592,12 @@ bool check(int depth, int slots, bool pipe_in, bool pipe_out, bool direct, Fault
           case Wait:
             need(s, Post, r);
             need(s - 1, Wait, r);
-            need(s, Proxy, prev);
-            need(s, Proxy, next);
             if (direct) {
-              need(s, Proxy, (r + 2) % ranks);
+              for (int p = 0; p < ranks; ++p)
+                if (p != r) need(s, Proxy, p);
             } else {
+              need(s, Proxy, prev);
+              need(s, Proxy, next);
               need(s, ToNext, prev);
               need(s, ToPrev, next);
             }
@@ -559,12 +692,13 @@ bool check_relays() {
 bool check_bands() {
   using namespace bands;
   static_assert(comm::kDmrDepth == 3 && comm::kSendLag == comm::kSlots - comm::kDmrDepth);
-  if (!check_relays()) return false;
+  if (ranks == 4 && !check_relays()) return false;
   int cases = 0;
   for (int depth : {2, comm::kDmrDepth})
     for (bool direct : {false, true})
       for (bool in : {false, true})
         for (bool out : {false, true}) {
+          if (ranks == 8 && !direct) continue;
           for (int slots = depth; slots <= 8; ++slots) {
             if (!check(depth, slots, in, out, direct))
               return std::printf("FAIL P=%d slots=%d direct=%d bulk in/out=%d/%d\n", depth, slots, direct, in, out), false;
@@ -573,13 +707,31 @@ bool check_bands() {
           if (!check(depth, comm::kSlots, in, out, direct, NoCredit)) return false;
           if (!direct && !check(depth, comm::kSlots, in, out, direct, NoRelayGuard)) return false;
         }
-  std::printf("Direct-MR: %d cases, 20 bands, plain/bulk entry and exit, direct/relay, delayed reads and sends; "
-              "min slots P=2: 4, P=3: 6; DevChannel %zu bytes\n", cases, sizeof(comm::DevChannel));
+  std::printf("Direct-MR: %d cases, 20 bands, plain/bulk entry and exit, %s, delayed reads and sends; "
+              "min slots P=2: 4, P=3: 6; DevChannel %zu bytes\n",
+              cases, ranks == 4 ? "direct/relay" : "direct mesh", sizeof(comm::DevChannel));
   return true;
 }
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef DSGB10_TEST_FLEET
+  // The standalone mutation test builds just this file, without fleet.cpp.
+  // With CMake, also allow checking a fleet file without opening a device.
+  if (argc == 2) {
+    const auto& f = comm::fleet(argv[1]);
+    for (int r = 0; r < comm::kRanks; ++r)
+      std::printf("rank %d: %s %s\n", r, f.rank[r].next_ip[0].c_str(), f.rank[r].next_ip[1].c_str());
+    return 0;
+  }
+#endif
   if (!check_bands()) return 1;
+#if DSGB10_RANKS == 8
+  if (!check_mesh_hello()) return std::puts("FAIL: mesh hello agreement"), 1;
+  if (!check_mesh_layout()) return std::puts("FAIL: mesh flag or segment mapping"), 1;
+  if (!check_mesh_death()) return std::puts("FAIL: mesh socket watch"), 1;
+  if (!check_mesh_control()) return std::puts("FAIL: mesh barrier, broadcast or shutdown"), 1;
+  std::puts("peers_model: 8 ranks, hello, 14 flags, dual-rail ranges, 131072 socket states, barriers, broadcast and allgather OK");
+#else
   size_t total = 0;
   for (const Rounds& want : kRounds) {
     Search s;
@@ -594,5 +746,6 @@ int main() {
       return std::printf("the rounds a run needs have changed: the bounds are no longer the least\n"), 1;
   }
   std::printf("peers_model: %zu states, 5 invariants hold; every clean stop ends and every ring with a dead rank goes down\n", total);
+#endif
   return 0;
 }

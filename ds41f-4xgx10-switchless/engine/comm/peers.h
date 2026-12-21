@@ -1,4 +1,4 @@
-// What a rank does about its two neighbours' bootstrap sockets once the ring is up (ring.cpp: check_peers,
+// What a rank does about its peers' bootstrap sockets once the ring is up (ring.cpp: check_peers,
 // put, get, proxy_loop, Ring's start and stop), apart from the sockets themselves, so that
 // tests/peers_model.cpp runs these same functions through every state of a small ring. Plain values only:
 // no clock, no I/O, no header.
@@ -38,6 +38,38 @@ inline Verdict lost(Side s) { return {s, true}; }
 
 // The proxy thread's loop goes on (and with it the looks) until the main thread tells it to stop.
 inline bool proxy_runs(bool told_to_stop) { return !told_to_stop; }
+
+// The mesh indexes sockets by absolute rank. Never treat unread control
+// traffic as a death. The self entry has no socket.
+template <int N>
+inline int check_mesh(int self, const unsigned (&events)[N]) {
+  for (int p = 0; p < N; ++p)
+    if (p != self && (events[p] & kWatch)) return p;
+  return kNone;
+}
+
+// The root collects one arrival per peer before releasing any. These
+// schedules also drive the CPU model with synchronous (unbuffered) I/O.
+template <class Send, class Receive>
+void mesh_barrier(int rank, int ranks, Send send, Receive receive) {
+  if (rank == 0) {
+    for (int p = 1; p < ranks; ++p) receive(p);
+    for (int p = 1; p < ranks; ++p) send(p);
+  } else {
+    send(0);
+    receive(0);
+  }
+}
+
+template <class Send, class Receive>
+void mesh_broadcast(int rank, int ranks, int root, Send send, Receive receive) {
+  if (rank == root) {
+    for (int p = 0; p < ranks; ++p)
+      if (p != rank) send(p);
+  } else {
+    receive(root);
+  }
+}
 
 // A ring's start and its stop, as the main thread of every rank goes through them. A barrier is passed by
 // one rank only once every rank has come to it.

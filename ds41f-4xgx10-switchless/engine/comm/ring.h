@@ -1,12 +1,7 @@
-// Collectives for the four-box ring (DESIGN.md decision 2, docs/ring.md): host side.
-//
-// Every collective is an all-exchange: each rank's contribution reaches every other rank, the two
-// neighbours directly and the opposite rank through a neighbour's CPU proxy (half of it through
-// each neighbour). Consumers then reduce in fixed rank order 0,1,2,3 (all-reduce) or read the four
-// contributions in place (all-gather), so every rank computes bit-identical results. A
-// reduce-scatter post sends each rank only its own quarter of the contribution, the same way; large
-// all-reduces are a reduce-scatter and an all-gather of the reduced quarters (0.875 instead of 1.5
-// times the payload per link and direction).
+// Host side of the four-rank ring (docs/ring.md) and the eight-rank switched mesh.
+// On the ring, neighbours relay halves to the opposite rank unless direct mode is enabled.
+// On the mesh, each peer is one hop away on both rails. All-exchange delivers all contributions,
+// reduce-scatter only the destination's slice. Consumers always fold in ascending source order.
 //
 // Buffers live in one host region (cuMemCreate on the host NUMA node: CPU- and GPU-mapped at the
 // same address, registered with every RDMA device).
@@ -36,19 +31,55 @@ struct alignas(64) Flag {
 };
 
 // What a post sends. kOpAllExchange: the whole contribution to every rank. kOpReduceScatter: the
-// contribution is four quarters, quarter k for rank k; rank k receives quarter k of every other
+// contribution has kRanks equal slices. Rank k receives slice k of every other
 // rank's contribution, at the same offset as in the sender's buffer.
 enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 
+#if DSGB10_RANKS == 4
 // The flags a rank waits on before reading a collective's contributions: both halves of each
 // neighbour's direct write (they may travel on different PCI domains) and the two relayed halves.
 enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
+#else
+constexpr int kNumWait = (kRanks - 1) * kDomains;
+#endif
 
 // Buffer sets: collective s uses set s % kSlots.
 constexpr int kDmrDepth = 3;
 constexpr int kSlots = 6;
 static_assert(kDmrDepth >= 2 && kSlots >= 2 * kDmrDepth);
 constexpr int kSendLag = kSlots - kDmrDepth;  // wait_all(s) also retires local sends of s - kSendLag
+
+#if DSGB10_RANKS == 8
+namespace mesh {
+// Same 12-byte prefix as the ring. On GB10 (little-endian) the high
+// byte of the old slot field now carries the rank count.
+struct Hello {
+  uint32_t rank, cap;
+  uint8_t direct, bcast, slots = kSlots, ranks = kRanks;
+
+  bool agrees(const Hello& peer) const {
+    return cap == peer.cap && direct == peer.direct && bcast == peer.bcast &&
+           slots == peer.slots && ranks == peer.ranks;
+  }
+};
+static_assert(sizeof(Hello) == 12);
+
+// Wait flags are ordered by sender, skipping the receiver, then by rail.
+constexpr int wait_index(int receiver, int sender, int rail) {
+  return (sender - (sender > receiver)) * kDomains + rail;
+}
+
+struct Segment {
+  uint32_t off, len;
+};
+constexpr Segment segment(uint32_t op, uint32_t bytes, int peer, int rail) {
+  const uint32_t len = op == kOpReduceScatter ? bytes / kRanks : bytes;
+  const uint32_t off = op == kOpReduceScatter ? peer * len : 0;
+  const uint32_t half = len / 2;
+  return rail == 0 ? Segment{off, half} : Segment{off + half, len - half};
+}
+}  // namespace mesh
+#endif
 
 // A relay of n + 2 needs the reverse relay of n + 1, which needs completion of n.
 // Hence at most two per direction can be outstanding. Adjacent relays on different
@@ -72,7 +103,7 @@ struct DevChannel {
   int rank;
   uint32_t cap;                        // max bytes of one rank's contribution
   uint8_t* src[kSlots][kRanks];        // [slot][rank]: that rank's contribution (own: send buffer)
-  Flag* wait[kSlots][kNumWait];        // [slot][WaitFlag]: all equal seq ⇒ src[slot][*] complete
+  Flag* wait[kSlots][kNumWait];        // [slot][arrival]: all equal seq ⇒ src[slot][*] complete
   Flag* post[kSlots];                  // [slot]: GPU → proxy doorbell
   Flag* sent[kSlots];                  // [slot]: all local send chains completed (null in loopback)
   unsigned long long* seq;             // device memory: sequence number of the last finished collective
@@ -81,10 +112,12 @@ struct DevChannel {
   unsigned int* depart;                // device memory: grid departure counter for finish_grid
 };
 
+static_assert(sizeof(DevChannel) <= 2048, "leave room for other kernel arguments");
+
 struct Options {
   std::string fleet;                   // the fleet file (ring_config.h); "": fleet.conf beside the executable
   int rank = -1;                       // -1: from the hostname (the fleet's RANK<r>_HOSTNAME)
-  size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: 4 * kSlots * cap)
+  size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: kRanks * kSlots * cap)
   int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
   // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
@@ -109,6 +142,9 @@ struct Options {
   // slower (14.4 against 18.4 GB/s at 64 MiB): relays are store-and-forward, so a post's time follows
   // its larger relayed part over two hops, not the links' loads.
   int rs_slow_pct = 50;
+  // TP=8 always uses both rails directly, including for small posts. An explicit
+  // direct=0 is invalid. split_domains_from, relay_domain, rs_slow_pct and rs_bal
+  // apply only to TP=4, as do the direct-mode tuning options described below.
   // Direct mode, for fleets where every rank reaches every other in one hop (a switch): each rank also
   // connects to the opposite rank and writes its contribution there itself, so no proxy relays anything
   // and the opposite rank's data takes one hop instead of two. The buffers, the six flags, the device
@@ -160,7 +196,7 @@ class Ring {
   // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
   void barrier();
   bool try_bcast_host(void* data, size_t n);  // rank 0 -> all, false for legacy allgather or loopback
-  void allgather_host(const void* mine, void* all, size_t n);  // all = 4 × n bytes, rank order
+  void allgather_host(const void* mine, void* all, size_t n);  // all = kRanks × n bytes, rank order
 
  private:
   struct Impl;

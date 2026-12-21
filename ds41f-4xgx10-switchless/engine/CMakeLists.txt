@@ -8,6 +8,13 @@ endif()
 set(CMAKE_CUDA_ARCHITECTURES OFF)
 project(dsgb10 LANGUAGES CXX CUDA)
 
+set(DSGB10_RANKS "4" CACHE STRING "Tensor parallel rank count (4 or 8)")
+set_property(CACHE DSGB10_RANKS PROPERTY STRINGS 4 8)
+if(NOT "${DSGB10_RANKS}" MATCHES "^(4|8)$")
+  message(FATAL_ERROR "DSGB10_RANKS must be 4 or 8 (got '${DSGB10_RANKS}')")
+endif()
+add_compile_definitions(DSGB10_RANKS=${DSGB10_RANKS})
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 20)
