@@ -1,8 +1,9 @@
 // dsgb10 kernels: the weight-streaming GEMVs of one decode/verify step (M <= 16 activation rows) and
-// the prefill GEMMs (chunks of M rows, prefill.cu), on per-rank (TP=4) shapes. All tensors are device
+// the prefill GEMMs (chunks of M rows, prefill.cu), on per-rank shapes. All tensors are device
 // pointers in the checkpoint's own formats: e4m3 (uint8), packed e2m1 (uint8, low nibble first),
 // ue8m0 scales (uint8), bf16.
 #pragma once
+#include "model/config.h"
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -98,7 +99,7 @@ struct Fp8Seg {
   int N;
   int ld = 0;
 };
-constexpr int kMaxSegs = 4;
+constexpr int kMaxSegs = model::kRanks;
 
 // Re-lay an FP8 weight [N][K] for the GEMV: [N/8][K/64][8 rows][64 bytes] (a byte permutation;
 // scales are unchanged). src and dst must not overlap.
@@ -226,7 +227,7 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* 
                      const float* bias_bos = nullptr, const int32_t* pos = nullptr);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
 
-// ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank at TP=4: dim 5120, 576 intermediate
+// ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank: dim 5120, kInterTile intermediate
 
 // Re-lay an MXFP4 weight for the MoE kernels: w [N][K/2] (e2m1 pairs, low nibble first) and s
 // [N][K/32] -> wt [N/16][K/64][32 lanes][16 B], st [N/16][K/64][8][4 B]. Lane (g, t) of a 16-row
@@ -253,8 +254,8 @@ size_t scale_code_words(int E, int N, int KB);
 double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* base, cudaStream_t st);
 
 // Weights of one layer on this rank. Routed experts are stacked by expert id ([E][rows][...], so
-// expert e is at e times the per-expert size), each matrix tiled by tile_fp4: w1, w3 [576][5120]
-// and w2 [5120][576]. The shared expert is FP8, tiled by tile_fp8, with its [N/32][K/32] scales.
+// expert e is at e times the per-expert size), each matrix tiled by tile_fp4: w1, w3 [kInterTile][5120]
+// and w2 [5120][kInterTile]. The shared expert is FP8, tiled by tile_fp8, with its [N/32][K/32] scales.
 // c1, c3, c2: the 1-bit codes of s1, s3, s2 when made; the decode and prefill MoE kernels then read them
 // instead, for the same scale bytes (up takes c1 and c3 only together; k_moe_down_g, a prefill tuning, reads
 // the raw scales).
@@ -282,9 +283,9 @@ struct MoeCfg {
 
 size_t moe_workspace_bytes();
 // The workspace of a call of M rows, with RB = row_budget(M) (tests read moe_up's output from it): hq
-// [RB * kTopK + 1][RB][576] e4m3 (the union's slots, then the shared expert's), at moe_hs_offset(M) hs
-// [..][RB][18] ue8m0; moe_up's task counters at the end.
-constexpr size_t moe_hs_offset(int M) { return (size_t)(row_budget(M) * kTopK + 1) * row_budget(M) * 576; }
+// [RB * kTopK + 1][RB][kInterTile] e4m3 (the union's slots, then the shared expert's), at moe_hs_offset(M) hs
+// [..][RB][kInterTile/32] ue8m0; moe_up's task counters at the end.
+constexpr size_t moe_hs_offset(int M) { return (size_t)(row_budget(M) * kTopK + 1) * row_budget(M) * model::kInterTile; }
 
 // y [M][5120] fp32 = sum over each row's picks, in expert-id order, of bf16(expert(x) * weight),
 // plus the shared expert: this rank's partial, before the all-reduce. xq/xs = act_quant(x);
@@ -318,12 +319,12 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
 // cores, reading the same weight layouts as the decode kernels. Row-major activations and outputs.
 
 // FP8 x FP8 block-scaled GEMM: y = bf16(act_quant(x) W^T) per segment (several matrices sharing
-// the input, e.g. wq_a + wkv). Every N must be a multiple of 64, K of 64. Weights tiled by tile_fp8.
+// the input, e.g. wq_a + wkv). Every N must be a multiple of 32, K of 64. Weights tiled by tile_fp8.
 void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, cudaStream_t st);
-// out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
+// Rank-order fp32 sum of kRanks bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
-// FP8 x FP8 GEMM for the 4th wo_b partial with rank-order sum4(((part[0]+part[1])+part[2])+this) fused into epilogue.
+// FP8 x FP8 GEMM for the final wo_b partial with the same rank-order sum fused into the epilogue.
 void gemm_fp8_sum4_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg& seg, int K,
                      const __nv_bfloat16* part, size_t slot, cudaStream_t st);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant

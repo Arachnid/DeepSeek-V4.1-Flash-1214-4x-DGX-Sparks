@@ -1,4 +1,4 @@
-// Attention-side kernels for one rank at TP=4: RoPE, q/kv norms, the sliding-window and compressed
+// Attention-side kernels for one rank: RoPE, q/kv norms, the sliding-window and compressed
 // KV state, the compressor, the indexer (scores, top-k, layer 20's candidate pool), sparse attention
 // and mHC. The FP8 projections around them (wq_a, wq_b, wkv, the indexer's wq_b, wo_a, wo_b) belong
 // to engine/kernels; these kernels start from their bf16 outputs.
@@ -7,6 +7,7 @@
 // Rows are query tokens; every row carries its absolute position, so one call serves a decode step,
 // a multi-row verify step or a prefill chunk. Everything is asynchronous on the given stream.
 #pragma once
+#include "model/config.h"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -15,7 +16,7 @@ namespace attn {
 inline constexpr int kDim = 5120;      // model width
 inline constexpr int kHead = 512;      // latent / head dim (MQA: one latent shared by all heads)
 inline constexpr int kRope = 64;       // rotary dims, the last 64 of a head
-inline constexpr int kHeads = 16;      // query heads per rank (64 / TP4)
+inline constexpr int kHeads = model::kHeads;
 inline constexpr int kQLora = 1280;
 inline constexpr int kWindow = 128;
 inline constexpr int kRing = 256;      // window ring slots: window + room for verify rows
@@ -157,8 +158,8 @@ void index_merge(const int* cand_pos, const uint16_t* cand_key, int n, int rows,
 
 // ---- sparse attention ---------------------------------------------------------------------------
 struct AttnScratch {         // split-K partials, for splits > 1
-  float* o;                  // [rows][max_splits][16][512]
-  float* ml;                 // [rows][max_splits][16][2]
+  float* o;                  // [rows][max_splits][kHeads][512]
+  float* ml;                 // [rows][max_splits][kHeads][2]
   int max_splits;
 };
 // Per-row window bounds, inclusive positions of `win` (device arrays [rows]); nullptr = the default,
