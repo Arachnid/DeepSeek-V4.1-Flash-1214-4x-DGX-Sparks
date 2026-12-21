@@ -10,10 +10,12 @@
 : "${WORKER3:=spark4}"
 case "$TP_RANKS" in
   4)
+    : "${ENGRAM_RAM:=0}"
     : "${FLEET_FILE:=$HOME/fleet.conf}"
     : "${ENGINE_BUILD_DIR:=engine/build}"
     ;;
   8)
+    : "${ENGRAM_RAM:=1}"
     : "${WORKER4:=spark5}"
     : "${WORKER5:=spark6}"
     : "${WORKER6:=spark7}"

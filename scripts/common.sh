@@ -13,7 +13,7 @@ fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
 # then fill in defaults from scripts/config.sh.
 load_config() {
   local saved_vars=(
-    TP_RANKS ENGINE_BUILD_DIR WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
+    TP_RANKS ENGINE_BUILD_DIR ENGRAM_RAM WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
     FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
@@ -521,6 +521,7 @@ build_service_env() {
     margin_gib=$([[ "$VISION" == 1 ]] && echo 4 || echo 2)
   fi
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
+  [[ "$ENGRAM_RAM" != 1 ]] || eargs+=" --engram-ram"
   eargs+=" --setenv DSGB10_BUDGET=1"
   if [[ "$OEA" != off && -n "$OEA" ]]; then
     eargs+=" --setenv DSGB10_OEA=$OEA"
