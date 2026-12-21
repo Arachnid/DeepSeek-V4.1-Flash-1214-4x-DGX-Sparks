@@ -45,6 +45,12 @@ load_config() {
   if [[ ${TP_RANKS:-4} == 8 && -z ${exported[FLEET_FILE]:-} && ${FLEET_FILE:-} == "$HOME/fleet.conf" ]]; then
     unset FLEET_FILE
   fi
+  # Use config.sh's 16/16 defaults on TP=8 even when a shared local.sh
+  # shrinks the four-rank pool. Preserve each caller override independently.
+  if [[ ${TP_RANKS:-4} == 8 ]]; then
+    [[ -v exported[SLOTS] ]] || unset SLOTS
+    [[ -v exported[BIG_SLOTS] ]] || unset BIG_SLOTS
+  fi
   # shellcheck source=scripts/config.sh
   source "$ROOT_DIR/scripts/config.sh"
   SERVICE_ROOT="$HOME/dsgb10/service"
