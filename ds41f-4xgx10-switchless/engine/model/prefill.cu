@@ -670,6 +670,8 @@ static void rs_join(Prefill& p, cudaStream_t st) {
 // ---- attention ---------------------------------------------------------------------------------------
 
 static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
+  // The split boundary/router (including WO deferral) is TP4-only. TP8 runs
+  // Direct-MR after the ordinary full-chunk gather, with no half remapping.
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
   static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
   return kRanks == 4 && on && dmr_on && M == kRanks * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)kRanks * Q * 256 * 4 <= ch_cap;
@@ -1083,6 +1085,8 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
+  dsk::MoePCfg mc;
+  mc.dmr = dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
   if (ab_ffn_on(M, Q, ch.cap)) {
     const int Qh = Q / 2, Mh = kRanks * Qh;
     auto run_abnd_gate = [&](int h) {
@@ -1186,19 +1190,14 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
     // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)
     cs_after(p, st, 2);
     dsk::moe_shared_slice(p.yq, p.ys, M, Mh, Mh, kExperts, w.moe, p.moe_ws, p.cs);
-    static const bool pf_ldsm_a =
-        !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
-    const bool hq_perm = pf_ldsm_a && dsk::moe_down_p24a_dmr_can(ch, M, Q);
-    dsk::MoePCfg mc;
     mc.phases = 1 | 4;
     mc.side = nullptr;
-    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     rs_join(p, st);  // sh(B) finished long ago during up(M)!
     if (prof) pev_rec(8, st);
     // 4. ONE single FULL-M 1-launch Direct-MR W2 + RS with 4-op ab_remap!
     if (!dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], true,
-                                hq_perm))
+                                mc.hq_perm))
       die("ab_ffn: dmr(M) unexpectedly declined");
     if (prof) pev_rec(9, st);
     const bool next_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
@@ -1249,7 +1248,6 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   rs_join(p, st);
   static const bool pf_sh_ov =
       std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
-  dsk::MoePCfg mc;
   if (pf_sh_ov) {
     // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
     mc.phases = 2;
@@ -1267,29 +1265,24 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   // reduce-scatter by rows (fp32 sums in rank order, rounded to bf16) run as one kernel on the comm
   // stream under the next group's down; for chunks whose combine runs inside the down kernel
   // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
-  static const bool pf_ldsm_a =
-      !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
-  const bool hq_perm = pf_ldsm_a && dsk::moe_down_p24a_dmr_can(ch, M, Q);
   if (pf_sh_ov) {
     mc.phases = 1 | 4;
     mc.side = nullptr;
-    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     rs_join(p, st);
   } else {
     mc.phases = 1 | 2 | 4;
     mc.side = p.cs;
-    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     mc.side = nullptr;
   }
   if (prof) pev_rec(7, st);
-  const bool dmr =
-      dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, hq_perm);
+  const bool dmr = mc.dmr &&
+      dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, mc.hq_perm);
   float *p24_ymoe = nullptr, *p24_ysum = nullptr;
   // Standalone TP8 consumes ordinary HQ and emits full FP32 rows. Retain
   // the same ordered RS and final BF16 conversion as the fused path.
-  const bool p24a = !dmr && (kRanks == 4 || !hq_perm) &&
+  const bool p24a = !dmr && (kRanks == 4 || !mc.hq_perm) &&
                     dsk::moe_p24a_out_ptrs(p.moe_ws, M, kExperts, Q, &p24_ymoe, &p24_ysum);
   const bool fuses = !dmr && (dsk::moe_prefill_fuses(M) || p24a);
   float* const ymoe_use = p24a ? p24_ymoe : p.ymoe;

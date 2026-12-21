@@ -2340,6 +2340,20 @@ static bool get_l3_tmap(const void* ptr, int E, int T_per_e, int P_steps, uint32
 // hiding 100% of DRAM latency with ZERO weight-prefetch registers (REG:128, STACK:0).
 constexpr int kDownP24aSmem = 65536 + 128 * kKB2P + 16 * kP2P * 8 * 4 + 128 * 4 + 128 + 16;  // ~73.5 KiB <= 99 KiB
 
+constexpr int kBandCols = 256;
+__host__ __device__ constexpr size_t dmr_band_bytes(int rq) {
+  return (size_t)comm::kRanks * rq * kBandCols * sizeof(float);
+}
+// ch.cap is uint32_t. Check before narrowing either the row count or the post.
+constexpr bool dmr_fits(int M, int rq, uint32_t cap) {
+  return rq > 0 && (int64_t)comm::kRanks * rq >= M && dmr_band_bytes(rq) <= cap;
+}
+static_assert(dmr_band_bytes(12288 / comm::kRanks) == (12u << 20));
+static_assert(dmr_fits(16384, 16384 / comm::kRanks, 16u << 20));
+static_assert(!dmr_fits(12288, 12288 / comm::kRanks, (12u << 20) - 1));
+static_assert(!dmr_fits(12289, 12288 / comm::kRanks, 16u << 20));
+static_assert(!dmr_fits(12288, INT32_MAX, UINT32_MAX));
+
 template <bool H, bool CS, bool DMR = false, bool TMA = false, bool PERM_A = false>
 __global__ __maxnreg__(128) void k_moe_down_p24a(
     MoePArgs a, const int4* __restrict__ tiles128, const int* __restrict__ ntiles128,
@@ -2348,7 +2362,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const __grid_constant__ CUtensorMap tmW2,
     comm::DevChannel ch = {}, uint32_t* __restrict__ band_done = nullptr,
     const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
-  constexpr int M_TILE = 128, N_TILE = 256, NS = kP2P, ST = 3;
+  constexpr int M_TILE = 128, N_TILE = kBandCols, NS = kP2P, ST = 3;
   uint64_t s0_dmr = 0;
   __shared__ bool sm_last_tile;
   __shared__ __align__(8) uint64_t tma_mbar[ST];
@@ -2708,7 +2722,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
             int dst_tok = tok;
             if constexpr (DMR) {
               if (ab_remap) {
-                const int qh = rq >> 1, mh = qh << 2;
+                const int qh = rq >> 1, mh = comm::kRanks * qh;
                 const int half_id = tok >= mh;
                 const int t_in = tok - half_id * mh;
                 const int rr = t_in / qh;
@@ -2745,8 +2759,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
       }
       __syncthreads();
       if (sm_last_tile) {
-        if (4 * rq > a.M) {
-          const int pad_rows = 4 * rq - a.M;
+        if (comm::kRanks * rq > a.M) {
+          const int pad_rows = comm::kRanks * rq - a.M;
           for (int i = tid; i < pad_rows * (N_TILE / 4); i += 512) {
             const int r = i / (N_TILE / 4), c4 = i % (N_TILE / 4);
             reinterpret_cast<float4*>(sb_dmr + (size_t)(a.M + r) * N_TILE)[c4] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -2755,7 +2769,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         }
         if (tid == 0) {
           asm volatile("fence.acq_rel.sys;" ::: "memory");
-          comm::publish(ch.post[comm::slot(s_dmr)], s_dmr, (uint32_t)((size_t)4 * rq * N_TILE * 4), comm::kOpReduceScatter);
+          comm::publish(ch.post[comm::slot(s_dmr)], s_dmr, (uint32_t)dmr_band_bytes(rq), comm::kOpReduceScatter);
         }
       }
     }
@@ -2768,15 +2782,17 @@ __global__ void __launch_bounds__(256) k_rs_finish_bf16_all(comm::DevChannel ch,
                                                             uint32_t* __restrict__ rs_consumed) {
   const uint64_t s0 = comm::next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
-  const uint32_t pl = (uint32_t)((size_t)rq * 64);  // 256 cols / 4 floats per thread = 64
-  const size_t qoff = (size_t)ch.rank * (size_t)rq * 256 * 4;
+  constexpr int vecs = kBandCols / 4;  // float4 vectors per row
+  const uint32_t pl = (uint32_t)((size_t)rq * vecs);
+  const size_t qoff = (size_t)ch.rank * rq * kBandCols * sizeof(float);
   for (int bi = 0; bi < n_bands; ++bi) {
     const uint64_t s = s0 + (uint64_t)bi;
     comm::wait_all(ch, s);
-    const int col0 = bi * 256;
+    const int col0 = bi * kBandCols;
     for (uint32_t j = t0; j < pl; j += stride) {
-      const float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
-      const int r = (int)(j >> 6), col = col0 + (int)((j & 63u) << 2);
+      // sum4_f32 folds four columns from ranks 0..kRanks-1 in FP32, then we round once.
+      const float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * sizeof(float4));
+      const int r = (int)(j / vecs), col = col0 + (int)(j % vecs) * 4;
       *reinterpret_cast<uint2*>(out + (size_t)r * ld_out + col) =
           make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
     }
@@ -3249,28 +3265,29 @@ void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_sl
   gemm_fp8_p(b.shq, b.shs, M_slice, &sh2, 1, kInterP, st);
 }
 
-bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq) {
-  if constexpr (comm::kRanks == 8) return false;  // P24A/TMA and Direct-MR require the TP=4 geometry
+bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm) {
   static const int pf_dmr =
       std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
-  static const int pf_up96 = std::getenv("DSGB10_PF_UP96") ? std::atoi(std::getenv("DSGB10_PF_UP96")) : 1;
-  if (!pf_dmr || !pf_up96 || M < 2048 || moe_prefill_fuses(M)) return false;
-  return (size_t)4 * rq * 256 * 4 <= ch.cap;
+  const bool eligible = pf_dmr && M >= 2048 && !moe_prefill_fuses(M) && dmr_fits(M, rq, ch.cap);
+  if (hq_perm) {
+    static const bool ldsm = !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
+    static const bool up96 = !std::getenv("DSGB10_PF_UP96") || std::atoi(std::getenv("DSGB10_PF_UP96")) != 0;
+    *hq_perm = comm::kRanks == 4 && eligible && ldsm && up96;
+  }
+  return eligible;
 }
 
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
                        bool ab_remap, bool hq_perm) {
-  if constexpr (comm::kRanks == 8) return false;  // P24A/TMA and Direct-MR require the TP=4 geometry
-  static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
-  if (!pf_dmr || M < 2048 || moe_prefill_fuses(M)) return false;
-  const size_t band_tx_bytes = (size_t)4 * rq * 256 * 4;
-  if (band_tx_bytes > ch.cap) return false;
+  if (!moe_down_p24a_dmr_can(ch, M, rq) || !ws || E < kTopK || E > 1024 || !out ||
+      ld_out < kDimP || ld_out % 4 || (comm::kRanks == 8 && hq_perm) ||
+      (ab_remap && (rq % 2 || M != comm::kRanks * rq))) return false;
 
   const MoePWs b = carve(ws, M, E);
   const size_t P = (size_t)M * kTopK, maxt128 = (size_t)E + P / 128 + 1;
-  constexpr int kNBands = kDimP / 256;  // 20 bands of 256 cols
+  constexpr int kNBands = kDimP / kBandCols;
+  static_assert(kNBands == 20 && kDimP % kBandCols == 0);
   uint8_t* ptr = reinterpret_cast<uint8_t*>(b.dout);
   size_t off = 0;
   auto take = [&](size_t sz) {
@@ -3278,7 +3295,9 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
     off += align256(sz);
     return r;
   };
-  float* band = reinterpret_cast<float*>(take((size_t)M * 256 * 4));
+  // Only real rows need accumulators. The last CTA zeroes padding directly in the MR.
+  const size_t band_bytes = (size_t)M * kBandCols * sizeof(float);
+  float* band = reinterpret_cast<float*>(take(band_bytes));
   uint32_t* tickets = reinterpret_cast<uint32_t*>(take((size_t)M * 4));
   int4* tiles128 = reinterpret_cast<int4*>(take(maxt128 * 16));
   int* ntiles128 = reinterpret_cast<int*>(take(4));
@@ -3330,7 +3349,6 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
     if (cap > 0) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap);
     return cap;
   }();
-  const size_t band_bytes = (size_t)M * 256 * 4;
   cudaStreamAttrValue attr{};
   if (max_persist > 0) {
     attr.accessPolicyWindow.base_ptr = band;
@@ -3424,7 +3442,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   if (cfg.phases & 1) {
     launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles,
                b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder);
-    if (banded)
+    if (banded || (comm::kRanks == 8 && cfg.dmr))
       launch_pdl(k_moe_scatter<true>, dim3((P + 239) / 240), dim3(256), 0, st, true, a, fused);
     else
       launch_pdl(k_moe_scatter<false>, dim3((P + 255) / 256), dim3(256), 0, st, true, a, fused);

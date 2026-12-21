@@ -365,6 +365,21 @@ The reduce-scatters run on a high-priority stream with 8 blocks each, so the GEM
 GPU. The main stream issues no collective until it has joined them, so every rank still sees one
 sequence of collectives.
 
+On TP=8, `DSGB10_PF_W2_DMR=1` (default) sends nonfused W2 results directly from P24A to the
+[registered ring buffers](ring.md#protocol) in 20 bands of 256 columns. It uses ordinary
+routed-up HQ and stable per-row scatter even with standalone P24A disabled. The resident
+reduce-scatter folds ranks 0 through 7 in FP32 and rounds once to BF16. Set `DSGB10_PF_W2_DMR=0`
+on every rank to restore the previous standalone or grouped path. A band exceeding the channel
+capacity also takes that path. TP=4 keeps its existing UP96 and split-FFN choices.
+
+At M=12,288 and q=1,536 each band uses 8 × 1,536 × 256 × 4 = 12 MiB of a 16 MiB slot
+(1.5 MiB per destination, 768 KiB per rail). The six buffer sets still reserve 768 MiB per rank
+for payloads. Inside the existing 720 MiB BF16 expert-output allocation, Direct-MR uses
+12,582,912 bytes for the real-row FP32 band, 49,152 for tickets, 15,616 for aligned tile
+descriptors, two 256-byte blocks for the tile count and counters, and 73,728 for pick slots.
+The total is 12,721,920 bytes. This avoids writing and rereading standalone P24A's 240 MiB
+FP32 output and 30 MiB owner sum. The allocation remains available for fallback.
+
 `sparse_attn_p` stages each row's RoPE table row with its q, and reads the positions a row ahead
 (a4d174d, 2026-10-11). Before that, the q RoPE read the table from global memory inside the q load,
 an L2 round trip per dependent group, and the window's prefetch waited on the position. bench_pattn

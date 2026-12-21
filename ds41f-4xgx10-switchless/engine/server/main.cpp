@@ -696,6 +696,7 @@ int main(int argc, char** argv) {
 #if DSGB10_RANKS == 8
                          !std::getenv("DSGB10_PF_W2_P24A") || std::atoi(std::getenv("DSGB10_PF_W2_P24A")) == 1,
                          !std::getenv("DSGB10_TP8_MOE9") || std::atoi(std::getenv("DSGB10_TP8_MOE9")) != 0,
+                         !std::getenv("DSGB10_PF_W2_DMR") || std::atoi(std::getenv("DSGB10_PF_W2_DMR")) != 0,
 #endif
     };
     int peers[comm::kRanks][std::size(hello)];
@@ -706,7 +707,7 @@ int main(int argc, char** argv) {
     for (int r = 1; r < comm::kRanks; ++r)
       for (size_t i = 2; i < std::size(hello); ++i)
         if (peers[r][i] != peers[0][i]) die("startup: %s configuration mismatch on rank %d",
-                                            i == 2 ? "Engram" : i == 3 ? "P24A" : "MoE9", r);
+                                            i == 2 ? "Engram" : i == 3 ? "P24A" : i == 4 ? "MoE9" : "W2 DMR", r);
     const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
     model::RankConfig all_cfg[comm::kRanks] = {};
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
