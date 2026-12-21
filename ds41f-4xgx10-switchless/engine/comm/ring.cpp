@@ -536,6 +536,7 @@ struct Ring::Impl {
   HostRegion region;
   uint8_t* base = nullptr;
 #if DSGB10_RANKS == 8
+  bool single_rail = true;
   Link links[kRanks][kDomains];
   int sockets[kRanks];
   int first_peer() const { return rank == 0 ? 1 : 0; }
@@ -829,7 +830,8 @@ const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_
 // count in the high bits so a legacy slot check also fails closed.
 void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].next_ip[0].c_str(), opt.port);
-  const mesh::Hello hello{uint32_t(rank), uint32_t(L.cap), uint8_t(opt.direct), uint8_t(host_bcast)};
+  if (const char* v = std::getenv("DSGB10_TP8_SINGLE_RAIL")) single_rail = std::atoi(v) != 0;
+  const mesh::Hello hello{uint32_t(rank), uint32_t(L.cap), uint8_t(opt.direct), mesh::features(host_bcast, single_rail)};
   auto exchange = [&](int fd, int expected) {
     // Bound a silent or misconfigured peer during setup only. An idle proxy
     // must never interpret elapsed time as a peer death.
@@ -847,9 +849,9 @@ void Ring::Impl::bootstrap() {
     mesh::Hello got{};
     swap_info(hello, got);
     if (!hello.agrees(got))
-      die("comm: TP=8 mesh hello mismatch with rank %u (ranks=%d slots=%d direct=%d bcast=%d cap=%u, "
-          "expected %d/%d/%d/%d/%u)", got.rank, got.ranks, got.slots, got.direct, got.bcast, got.cap,
-          hello.ranks, hello.slots, hello.direct, hello.bcast, hello.cap);
+      die("comm: TP=8 mesh hello mismatch with rank %u (ranks=%d slots=%d direct=%d features=%d cap=%u, "
+          "expected %d/%d/%d/%d/%u)", got.rank, got.ranks, got.slots, got.direct, got.features, got.cap,
+          hello.ranks, hello.slots, hello.direct, hello.features, hello.cap);
     if (got.rank >= kRanks || (expected < 0 ? got.rank >= unsigned(rank) : got.rank != unsigned(expected)) ||
         sockets[got.rank] >= 0)
       die("comm: TP=8 rank %d: unexpected or duplicate peer %u", rank, got.rank);
@@ -1304,16 +1306,19 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   // A retry may poll any CQ, so account for every signalled tail before
   // issuing the first write. Even an empty segment sends its own flag.
   assert(!pending[slot]);
-  pending[slot] = kNumWait;
+  const auto plan = mesh::plan(op, n, single_rail);
+  pending[slot] = plan.tails();
   const size_t src = L.src(slot, rank);
   for (int step = 1; step < kRanks; ++step) {
     const int peer = (rank + step) % kRanks;
-    for (int d = 0; d < kDomains; ++d) {
-      Link& l = links[peer][d];
-      const auto seg = mesh::segment(op, n, peer, d);
+    for (int i = 0; i < plan.chains_per_peer(); ++i) {
+      Link& l = links[peer][plan.rail(rank, peer, seq, i)];
+      const auto seg = plan.payload(peer, i);
       Chain c;
       c.write(l, base + src + seg.off, seg.len, src + seg.off);
-      c.set_flag(l, 0, seq, n, op, L.flag(slot, mesh::wait_index(peer, rank, d)));
+      const auto arrival = L.flag(slot, mesh::wait_index(peer, rank, i));
+      if (plan.paired) c.set_flag_pair(l, seq, n, op, arrival);
+      else c.set_flag(l, 0, seq, n, op, arrival);
       signal_send(c.wr[c.n - 1], seq);
       post_chain(l, c.wr, c.n);
     }

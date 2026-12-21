@@ -14,6 +14,7 @@ fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
 load_config() {
   local saved_vars=(
     TP_RANKS ENGINE_BUILD_DIR ENGRAM_RAM WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
+    DSGB10_AR_FUSE_RS DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM
     FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
@@ -548,6 +549,14 @@ build_service_env() {
     unset DSGB10_RING_DIRECT DSGB10_RING_RSBAL || true
   fi
   eargs+=" --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2"
+  if [[ "$TP_RANKS" == 8 ]]; then
+    eargs+=" --setenv DSGB10_AR_FUSE_RS=${DSGB10_AR_FUSE_RS:-3}"
+    # Carry caller overrides to every rank, including SSH workers.
+    local knob
+    for knob in DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM; do
+      [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
+    done
+  fi
   eargs+=" --setenv DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
   eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560 --prefill-rows 12288 --ring-cap 16777216"
   eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=4"

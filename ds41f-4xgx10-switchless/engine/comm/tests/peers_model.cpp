@@ -392,6 +392,9 @@ using namespace comm;
 
 bool check_mesh_hello() {
   const mesh::Hello me{0, 4096, 1, 1};
+  const mesh::Hello paired{1, 4096, 1, mesh::features(true, true)};
+  if (me.agrees(paired) || paired.agrees(me) || !paired.agrees({0, 4096, 1, mesh::features(true, true)}) ||
+      paired.agrees({0, 4096, 1, mesh::features(false, true)})) return false;
   for (unsigned p = 1; p < kRanks; ++p) {
     if (!me.agrees({p, 4096, 1, 1}) || me.agrees({p, 8192, 1, 1}) ||
         me.agrees({p, 4096, 0, 1}) || me.agrees({p, 4096, 2, 1}) ||
@@ -426,6 +429,58 @@ bool check_mesh_layout() {
       }
     }
   }
+  return true;
+}
+
+// Model the production chain plan. Delay any one chain while all other
+// CQEs retire (including during posting retries). Neither a sender's local
+// credit nor a receiver's 14-flag wait can complete with a tail outstanding.
+bool check_mesh_chains() {
+  static_assert(sizeof(Flag) == 64 && offsetof(Flag, pad) == 16);
+  for (bool enabled : {false, true})
+    for (Op op : {kOpAllExchange, kOpReduceScatter})
+      for (uint32_t len : {0u, 1u, 2u, 255u, 256u, 257u, 923u, 924u, 925u, 1023u, 1024u, 1025u, 1u << 20}) {
+        const auto plan = mesh::plan(op, op == kOpReduceScatter ? kRanks * len : len, enabled);
+        const bool pair = enabled && len <= 1024;
+        const int tails = pair ? 7 : 14;
+        if (plan.paired != pair || plan.tails() != tails) return false;
+        for (uint64_t seq = 1; seq <= 2 * kSlots; ++seq) {
+          std::bitset<kNumWait> arrivals[kRanks];
+          for (int src = 0; src < kRanks; ++src) {
+            int rails[kDomains]{}, posted = 0;
+            for (int dst = 0; dst < kRanks; ++dst) {
+              if (src == dst) continue;
+              const uint32_t base = op == kOpReduceScatter ? dst * len : 0;
+              uint32_t cursor = base;
+              for (int i = 0; i < plan.chains_per_peer(); ++i) {
+                const int d = plan.rail(src, dst, seq, i);
+                if (d < 0 || d >= kDomains || (pair ? d == plan.rail(src, dst, seq + 1, i) : d != i)) return false;
+                ++rails[d];
+                const auto part = plan.payload(dst, i);
+                if (part.off != cursor || part.len > len - (cursor - base)) return false;
+                cursor += part.len;
+                const int first = mesh::wait_index(dst, src, i);
+                for (int j = 0; j < (pair ? 2 : 1); ++j) {
+                  const int flag = first + j;
+                  if (flag >= kNumWait || flag != mesh::wait_index(dst, src, i + j) || arrivals[dst][flag]) return false;
+                  arrivals[dst].set(flag);
+                }
+                ++posted;
+              }
+              if (cursor != base + len) return false;
+            }
+            if (posted != tails || (pair && (rails[0] < 3 || rails[1] < 3))) return false;
+            for (int slow = 0; slow < posted; ++slow) {
+              int pending = plan.tails();
+              for (int i = posted - 1; i >= 0; --i)
+                if (i != slow && --pending <= 0) return false;
+              if (--pending != 0) return false;
+            }
+          }
+          for (const auto& flags : arrivals)
+            if (!flags.all()) return false;
+        }
+      }
   return true;
 }
 
@@ -728,9 +783,10 @@ int main(int argc, char** argv) {
 #if DSGB10_RANKS == 8
   if (!check_mesh_hello()) return std::puts("FAIL: mesh hello agreement"), 1;
   if (!check_mesh_layout()) return std::puts("FAIL: mesh flag or segment mapping"), 1;
+  if (!check_mesh_chains()) return std::puts("FAIL: mesh chain coverage or send credits"), 1;
   if (!check_mesh_death()) return std::puts("FAIL: mesh socket watch"), 1;
   if (!check_mesh_control()) return std::puts("FAIL: mesh barrier, broadcast or shutdown"), 1;
-  std::puts("peers_model: 8 ranks, hello, 14 flags, dual-rail ranges, 131072 socket states, barriers, broadcast and allgather OK");
+  std::puts("peers_model: 8 ranks, hello, 14 flags, 7/14 chains, paired and dual-rail ranges, 131072 socket states, barriers, broadcast and allgather OK");
 #else
   size_t total = 0;
   for (const Rounds& want : kRounds) {

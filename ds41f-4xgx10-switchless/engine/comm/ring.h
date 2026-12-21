@@ -53,12 +53,17 @@ constexpr int kSendLag = kSlots - kDmrDepth;  // wait_all(s) also retires local 
 namespace mesh {
 // Same 12-byte prefix as the ring. On GB10 (little-endian) the high
 // byte of the old slot field now carries the rank count.
+// Bit 0 retains the broadcast setting. Bit 1 negotiates the fixed 1 KiB
+// paired-flag protocol, so a split-only peer rejects it at bootstrap.
+constexpr uint8_t features(bool broadcast, bool single_rail) {
+  return uint8_t(broadcast) | (single_rail ? 2 : 0);
+}
 struct Hello {
   uint32_t rank, cap;
-  uint8_t direct, bcast, slots = kSlots, ranks = kRanks;
+  uint8_t direct, features, slots = kSlots, ranks = kRanks;
 
   bool agrees(const Hello& peer) const {
-    return cap == peer.cap && direct == peer.direct && bcast == peer.bcast &&
+    return cap == peer.cap && direct == peer.direct && features == peer.features &&
            slots == peer.slots && ranks == peer.ranks;
   }
 };
@@ -77,6 +82,27 @@ constexpr Segment segment(uint32_t op, uint32_t bytes, int peer, int rail) {
   const uint32_t off = op == kOpReduceScatter ? peer * len : 0;
   const uint32_t half = len / 2;
   return rail == 0 ? Segment{off, half} : Segment{off + half, len - half};
+}
+
+// A chain always finishes on the payload QP. In paired mode that tail
+// publishes both adjacent flags and accounts for exactly one local CQE.
+struct PostPlan {
+  uint32_t op, bytes;
+  bool paired;
+  constexpr int chains_per_peer() const { return paired ? 1 : kDomains; }
+  constexpr int tails() const { return (kRanks - 1) * chains_per_peer(); }
+  constexpr int rail(int sender, int peer, uint64_t seq, int chain) const {
+    return paired ? int((sender + peer + seq) & 1) : chain;
+  }
+  constexpr Segment payload(int peer, int chain) const {
+    if (!paired) return segment(op, bytes, peer, chain);
+    const uint32_t len = op == kOpReduceScatter ? bytes / kRanks : bytes;
+    return {op == kOpReduceScatter ? peer * len : 0, len};
+  }
+};
+constexpr PostPlan plan(uint32_t op, uint32_t bytes, bool single_rail) {
+  const uint32_t len = op == kOpReduceScatter ? bytes / kRanks : bytes;
+  return {op, bytes, single_rail && len <= 1024};
 }
 }  // namespace mesh
 #endif
