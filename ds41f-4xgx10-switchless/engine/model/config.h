@@ -1,18 +1,20 @@
-// DeepSeek-V4.1-Flash at TP=4 on the GB10 ring: the shapes and the per-layer roles the runner needs.
+// DeepSeek-V4.1-Flash on GB10: the shapes and the per-layer roles the runner needs.
 // Everything here is fixed by the checkpoint (config.json) and DESIGN.md decision 1.
 #pragma once
 #include <cstdint>
+#include "comm/ring_config.h"
 
 namespace model {
 
-constexpr int kRanks = 4;
+constexpr int kRanks = comm::kRanks;
 constexpr int kLayers = 40;
 constexpr int kDim = 5120;
 constexpr int kHc = 4;                      // residual copies (mHC)
 constexpr int kHcDim = kHc * kDim;          // 20480
+constexpr int kHcPart = kHcDim / kRanks;
 constexpr int kMix = 24;                    // (2 + hc) * hc mixes per sublayer
 constexpr int kVocab = 129280;
-constexpr int kVocabPart = kVocab / kRanks;  // 32320 head rows per rank
+constexpr int kVocabPart = kVocab / kRanks;
 // Rows per step, at most (docs/batching.md, B4): one session's decode (1), verify (<= 6) or prefill-by-steps
 // rows (<= kMaxSessRows), or several sessions' runs of consecutive rows (Model::launch_batch) up to 16. The
 // step buffers, the StepIn / SampleOut rings, the sampler's grid and the graphs are sized by it; a graph is
@@ -39,33 +41,43 @@ constexpr int kMaxUnits = 64;
 constexpr int kUnitMul = 8;
 
 // attention, per rank
-constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;  // wq_a: 320 rows per rank
-constexpr int kHead = 512, kKvPart = kHead / kRanks;     // wkv: 128 rows per rank
-constexpr int kCompPart = kHead / kRanks;                // compressor wkv / wgate: 128 rows per rank
-constexpr int kHeads = 16;                               // query heads per rank
-constexpr int kQ = kHeads * kHead;                       // wq_b: 8192 rows per rank
-constexpr int kOGroupRows = 1024;                        // wo_a rows per group (2 groups per rank)
-constexpr int kOPart = 2 * kOGroupRows;                  // 2048 = wo_a rows = wo_b columns per rank
-constexpr int kWoaK = 4096;                              // wo_a input per group (8 heads x 512)
+constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;
+constexpr int kHead = 512, kKvPart = kHead / kRanks;
+constexpr int kCompPart = kHead / kRanks;
+constexpr int kHeads = 64 / kRanks;
+constexpr int kQ = kHeads * kHead;
+constexpr int kOGroupRows = 1024, kOGroups = kHeads / 8;
+constexpr int kOPart = kOGroups * kOGroupRows;
+constexpr int kWoaK = 8 * kHead;
 constexpr int kIdxHeads = 32, kIdxDim = 128;             // indexer (replicated)
 constexpr int kIdxQ = kIdxHeads * kIdxDim;               // 4096
 constexpr int kIdxTopk = 512;
 constexpr int kPoolBlocks = 2048;                        // layer 20's candidate pool (blocks of 8)
 
 // MoE
-constexpr int kExperts = 384, kGatePart = kExperts / kRanks;  // gate: 96 rows per rank
+constexpr int kExperts = 384, kGatePart = kExperts / kRanks;
 constexpr int kTopK = 6;
 constexpr float kRouteScale = 1.5f;
-constexpr int kInterPart = 576;  // expert and shared-expert intermediate columns per rank (2304 / 4)
+constexpr int kInterPart = 2304 / kRanks;
+// Device tiles consume two 32-element quantization blocks at a time. DSW stays unpadded.
+constexpr int kInterTile = (kInterPart + 63) / 64 * 64;
 
 constexpr float kNormEps = 1e-20f;
 
 // Engram (layers 1 and 14): 24 rows of 256 e4m3 + 8 ue8m0 per position; wkv per rank is 5 segments
-// of 1280 output rows: keys 0..3 and the value, each this rank's quarter of the 5120 columns.
+// of kEngramSeg output rows (four keys and the value).
 constexpr int kEngramCols = 24, kEngramRow = 264, kEngramK = kEngramCols * 256;  // 6144
-constexpr int kEngramSeg = kDim / kRanks;                                       // 1280
-constexpr int kEngramN = 5 * kEngramSeg;                                        // 6400
+constexpr int kEngramSeg = kDim / kRanks;
+constexpr int kEngramN = 5 * kEngramSeg;
 constexpr int kEngramPartBytes = 8 * 4 + kEngramSeg * 2;  // per row: 4 dots, 4 key sums of squares, value slice
+
+static_assert(kRanks == 4 || kRanks == 8);
+static_assert(kVocab % kRanks == 0 && kDim % kRanks == 0 && kQLora % kRanks == 0 &&
+              kHead % kRanks == 0 && 64 % kRanks == 0 && kExperts % kRanks == 0 && 2304 % kRanks == 0);
+static_assert(kVocabPart % 32 == 0 && kQaPart % 32 == 0 && kKvPart % 32 == 0 && kCompPart % 32 == 0);
+static_assert(kHeads % 8 == 0 && kQ == kOGroups * kWoaK && kOPart % 256 == 0);
+static_assert(kGatePart % 8 == 0 && kInterPart % 32 == 0 && kInterTile % 64 == 0 &&
+              kEngramSeg % 32 == 0 && kHcPart % 512 == 0 && kMix % kRanks == 0);
 
 // Layer roles (config.json: compress_ratios, kv_source_layers, index_source_layers).
 constexpr int ratio_of(int L) { return L < 2 ? 0 : L < 20 ? 2 : 1; }

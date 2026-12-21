@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
   std::vector<int32_t> toks;
   long from = -1;  // -1: the first quarter
   bool from_last = false;
-  bool by_col = false;  // split=col: rank r owns columns c with c % 4 == r (two heads of every n-gram size)
+  bool by_col = false;  // split=col: rank r owns columns c with c % kWorld == r
   for (int a = 2; a < argc; a++) {
     std::string s = argv[a];
     if (s == "split=col" || s == "split=kit") {
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
   std::vector<uint32_t>().swap(ids);
   std::printf("%zu positions, %s split; owned lookups per position:", n, by_col ? "column" : "kit (row range)");
   for (int r = 0; r < kWorld; r++) std::printf(" %.2f", double(keys[r].size()) / double(n));
-  std::printf("\n%10s  %-31s  from position %zu on\n", "cache MiB", "hit % rank 0..3, all positions", warm_from);
+  std::printf("\n%10s  %-31s  from position %zu on\n", "cache MiB", "hit % by rank, all positions", warm_from);
   for (size_t mib : caps_mib) {
     double all[kWorld], warm[kWorld];
     std::vector<std::thread> th;
@@ -107,8 +107,11 @@ int main(int argc, char** argv) {
         warm[r] = 100.0 * double(hit_w) / double(k.size() - warm_at[r]);
       });
     for (auto& t : th) t.join();
-    std::printf("%10zu  %7.1f %7.1f %7.1f %7.1f  %7.1f %7.1f %7.1f %7.1f\n", mib, all[0], all[1], all[2], all[3],
-                warm[0], warm[1], warm[2], warm[3]);
+    std::printf("%10zu ", mib);
+    for (double v : all) std::printf(" %7.1f", v);
+    std::printf(" ");
+    for (double v : warm) std::printf(" %7.1f", v);
+    std::printf("\n");
   }
   // the working set: distinct rows each rank touches over the whole stream
   std::printf("distinct rows per rank (MiB of records):");

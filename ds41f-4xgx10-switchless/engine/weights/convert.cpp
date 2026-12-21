@@ -1,6 +1,6 @@
 // dsw_convert: cut one rank's weight file out of the safetensors checkpoint.
 //
-//   dsw_convert --ckpt DIR --rank R --out FILE [--world 4] [--threads 8] [--mem-gib 6]
+//   dsw_convert --ckpt DIR --rank R --out FILE [--world N] [--threads 8] [--mem-gib 6]
 //   dsw_convert --ckpt DIR --rank R --plan         print the partition and sizes only
 //
 // Reads with O_DIRECT (no page-cache build-up), one output tensor per task, bounded memory, and
@@ -167,7 +167,7 @@ void print_plan(const Plan& plan) {
 
 int main(int argc, char** argv) {
   std::string ckpt, out, only;
-  int rank = -1, world = 4, threads = 8;
+  int rank = -1, world = kRanks, threads = 8;
   double mem_gib = 6;
   bool plan_only = false, coverage = true;
   for (int i = 1; i < argc; i++) {
@@ -188,8 +188,9 @@ int main(int argc, char** argv) {
     else die("unknown argument %s", a.c_str());
   }
   if (ckpt.empty() || rank < 0 || (!plan_only && out.empty()))
-    die("usage: dsw_convert --ckpt DIR --rank R (--out FILE | --plan) [--world 4] [--threads 8] [--mem-gib 6]");
+    die("usage: dsw_convert --ckpt DIR --rank R (--out FILE | --plan) [--world N] [--threads 8] [--mem-gib 6]");
 
+  if (world != kRanks || rank >= kRanks) die("expected --world %d and --rank 0..%d", kRanks, kRanks - 1);
   double t0 = now_s();
   Checkpoint ck = Checkpoint::open(ckpt);
   std::printf("checkpoint: %zu shards, %zu tensors (%.1f s)\n", ck.shards.size(), ck.tensors.size(), now_s() - t0);

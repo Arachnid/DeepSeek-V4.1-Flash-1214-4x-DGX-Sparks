@@ -9,12 +9,15 @@
 //
 // Device address of a tensor = arena + (entry.offset - header.data_offset).
 #pragma once
+#include "comm/ring_config.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 namespace dsw {
+
+using comm::kRanks;
 
 constexpr char kMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'W', '1'};
 constexpr uint32_t kVersion = 2;     // written by dsw_convert

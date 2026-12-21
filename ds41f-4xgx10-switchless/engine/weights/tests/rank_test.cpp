@@ -3,15 +3,17 @@
 // header and TOC and makes no CUDA call, so no device is needed (CUDA_VISIBLE_DEVICES= makes sure).
 //   dsw_rank_test [DIR]        rank_mismatch on headers; then a small synthetic file per rank in DIR
 //                              (default .; read with O_DIRECT, so not on tmpfs): each opened as its own
-//                              rank, refused as the three others with the file and both ranks in the
-//                              message, and opened as any rank with no rank given (no check)
-//   dsw_rank_test --file F R   a real rank file: opened as rank R of 4, refused as the three others
-//   dsw_rank_test --make F R   writes a synthetic file that says rank R of 4 (for the engine's own refusal
+//                              rank, refused as all other ranks with the file and both ranks in the
+//                              message, and opened as any rank with no rank given (world checked)
+//   dsw_rank_test --file F R   a real rank file: opened as rank R of kRanks, refused as all other ranks
+//   dsw_rank_test --make F R   writes a synthetic file that says rank R of kRanks (for the engine's own refusal
 //                              on the ring: dsgb10_rank --weights F)
+//   dsw_rank_test --plan CKPT [DSW]  check coverage, shapes, padding and optionally an existing TOC
 // Exit 0 when every check passes.
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "model/config.h"
+#include "weights/plan.h"
 #include "weights/io.h"
 #include "weights/loader.h"
 
@@ -33,11 +37,11 @@ void expect(bool ok, const std::string& what) {
 }
 
 // A minimal valid rank file: the header, one TOC entry, one 4 KiB F32 tensor.
-void make_file(const std::string& path, uint32_t rank, uint32_t world) {
+void make_file(const std::string& path, uint32_t rank, uint32_t world, uint32_t version = kVersion) {
   std::vector<uint8_t> f(3 * kAlign, 0);
   Header h{};
   std::memcpy(h.magic, kMagic, 8);
-  h.version = kVersion;
+  h.version = version;
   h.header_bytes = sizeof(Header);
   h.rank = rank;
   h.world = world;
@@ -67,7 +71,7 @@ void make_file(const std::string& path, uint32_t rank, uint32_t world) {
     die("%s: cannot write", path.c_str());
 }
 
-// `path` opened as rank `rank` of 4 (-1: no rank check) in a child process, which dies if refused
+// `path` opened as rank `rank` of kRanks (-1: no rank check) in a child process, which dies if refused
 struct Outcome {
   bool opened = false, aborted = false;
   std::string err;  // the child's stderr
@@ -81,7 +85,7 @@ Outcome open_as(const std::string& path, int rank) {
   if (c == 0) {
     dup2(p[1], 2);
     close(p[0]);
-    WeightFile wf(path, rank, 4);
+    WeightFile wf(path, rank, kRanks);
     std::_Exit(0);
   }
   close(p[1]);
@@ -99,17 +103,70 @@ Outcome open_as(const std::string& path, int rank) {
 
 // opened as its own rank; refused as each other rank, the message naming the file and both ranks
 void check_file(const std::string& path, int own) {
-  for (int r = 0; r < 4; r++) {
+  for (int r = 0; r < kRanks; r++) {
     const Outcome o = open_as(path, r);
     if (r == own) {
       expect(o.opened, path + " opened as rank " + std::to_string(r) + (o.err.empty() ? "" : ": " + o.err));
       continue;
     }
     const bool named = o.err.find(path) != std::string::npos &&
-                       o.err.find("cut for rank " + std::to_string(own) + " of 4") != std::string::npos &&
-                       o.err.find("this process is rank " + std::to_string(r) + " of 4") != std::string::npos;
+                       o.err.find("cut for rank " + std::to_string(own) + " of " + std::to_string(kRanks)) != std::string::npos &&
+                       o.err.find("this process is rank " + std::to_string(r) + " of " + std::to_string(kRanks)) != std::string::npos;
     expect(o.aborted && named, "refused as rank " + std::to_string(r) + ": " + o.err);
   }
+}
+
+void check_plan(const std::string& path, const char* existing) {
+  const Checkpoint ck = Checkpoint::open(path);
+  check_coverage(ck, kRanks);
+  const Plan plan = make_plan(ck, kRanks - 1, kRanks);
+  if (existing) {
+    // Check the entire TOC without reading the payload. Only the data CRCs
+    // come from the existing file. The converter generates every other field.
+    const WeightFile file(existing);
+    const auto& h = file.header();
+    const Plan ref = make_plan(ck, h.rank, kRanks);
+    if (h.n_tensors != ref.tensors.size() || h.file_bytes != ref.file_bytes)
+      die("%s: plan size mismatch", existing);
+    std::vector<TocEntry> toc(h.n_tensors);
+    for (size_t i = 0; i < toc.size(); ++i) {
+      fill_entry(ref.tensors[i], toc[i]);
+      toc[i].crc32c = file.tensors()[i].crc32c;
+    }
+    expect(crc32c(toc.data(), toc.size() * sizeof(TocEntry)) == h.toc_crc32c,
+           std::string(existing) + " matches the planned TOC");
+  }
+  std::printf("TP=%d: complete checkpoint coverage, %zu tensors, %.3f GiB per rank\n", kRanks,
+              plan.tensors.size(), plan.file_bytes / 1073741824.);
+  auto shape = [&](const std::string& name, std::vector<uint64_t> dims) {
+    for (const auto& t : plan.tensors)
+      if (t.name == name) return expect(t.shape == dims, name + " shape");
+    expect(false, "missing " + name);
+  };
+  shape("head.weight", {model::kVocabPart, model::kDim});
+  shape("layers.0.attn.wo_a.weight", {model::kOPart, model::kWoaK});
+  shape("layers.0.attn.wo_b.weight", {model::kDim, model::kOPart});
+  shape("layers.0.hc_attn_fn", {model::kMix, model::kHcPart});
+  shape("layers.1.engram.wkv.weight", {model::kEngramN, model::kEngramK});
+  shape("layers.0.ffn.experts.w1.weight", {model::kExperts, model::kInterPart, model::kDim / 2});
+  shape("layers.0.ffn.experts.w2.scale", {model::kExperts, model::kDim, model::kInterPart / 32});
+  shape("mtp.0.main_proj.weight", {model::kDim / kRanks, 3 * model::kDim});
+  shape("mtp.0.ffn.experts.w2.weight", {128, model::kDim, model::kInterPart / 2});
+  int padded = 0;
+  uint64_t extra = 0;
+  for (const auto& t : plan.tensors) {
+    DeviceTensor d{};
+    d.name = t.name, d.dtype = t.dtype, d.layout = t.layout, d.ndim = int(t.shape.size()), d.bytes = t.bytes;
+    std::copy(t.shape.begin(), t.shape.end(), d.shape);
+    const ExpertPad pad = expert_pad(d);
+    if (!pad.rows) continue;
+    ++padded;
+    extra += align_up(pad.bytes()) - align_up(t.bytes);
+    if (pad.rows * pad.width != t.bytes || pad.bytes() * model::kInterPart != t.bytes * model::kInterTile)
+      die("unexpected padding for %s", t.name.c_str());
+  }
+  std::printf("expert padding: %.3f GiB per rank on device\n", extra / 1073741824.);
+  expect(padded == (kRanks == 8 ? 12 * (model::kLayers + 3) : 0), "main and draft expert padding");
 }
 
 }  // namespace
@@ -117,11 +174,13 @@ void check_file(const std::string& path, int own) {
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "";
   if (mode == "--make" && argc == 4) {
-    make_file(argv[2], uint32_t(std::atoi(argv[3])), 4);
-    std::printf("%s: a synthetic weight file of rank %s of 4\n", argv[2], argv[3]);
+    make_file(argv[2], uint32_t(std::atoi(argv[3])), kRanks);
+    std::printf("%s: a synthetic weight file of rank %s of %d\n", argv[2], argv[3], kRanks);
     return 0;
   }
-  if (mode == "--file" && argc == 4) {
+  if (mode == "--plan" && (argc == 3 || argc == 4)) {
+    check_plan(argv[2], argc == 4 ? argv[3] : nullptr);
+  } else if (mode == "--file" && argc == 4) {
     check_file(argv[2], std::atoi(argv[3]));
   } else if (argc <= 2 && mode.rfind("--", 0) != 0) {
     Header h{};
@@ -131,16 +190,24 @@ int main(int argc, char** argv) {
            "and not rank 1 of 4's: " + rank_mismatch(h, 1, 4));
     expect(!rank_mismatch(h, 2, 8).empty(), "nor rank 2 of 8's: " + rank_mismatch(h, 2, 8));
     const std::string dir = argc > 1 ? argv[1] : ".";
-    for (int r = 0; r < 4; r++) {
+    for (int r = 0; r < kRanks; r++) {
       const std::string path = dir + "/dsw_rank_test." + std::to_string(r) + ".dsw";
-      make_file(path, uint32_t(r), 4);
+      make_file(path, uint32_t(r), kRanks);
       check_file(path, r);
       const Outcome any = open_as(path, -1);
-      expect(any.opened, path + " opened with no rank given (no check)");
+      expect(any.opened, path + " opened with no rank given (world checked)");
+      if (r == 0) {
+        make_file(path, 0, kRanks == 4 ? 8 : 4);
+        expect(open_as(path, 0).aborted && open_as(path, -1).aborted, "refused foreign world with and without rank");
+        make_file(path, kRanks, kRanks);
+        expect(open_as(path, -1).aborted, "refused out-of-range header rank");
+        make_file(path, 0, kRanks, kVersion + 1);
+        expect(open_as(path, 0).aborted, "refused unsupported version");
+      }
       unlink(path.c_str());
     }
   } else {
-    die("usage: dsw_rank_test [DIR] | --file FILE RANK | --make FILE RANK");
+    die("usage: dsw_rank_test [DIR] | --plan CKPT [DSW] | --file FILE RANK | --make FILE RANK");
   }
   std::printf("%s\n", fails ? "FAILED" : "all ok");
   return fails ? 1 : 0;

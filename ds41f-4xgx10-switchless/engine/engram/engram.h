@@ -2,10 +2,11 @@
 //
 // Every position hashes the 2-, 3- and 4-gram ending there into 24 rows per Engram layer
 // (3 n-gram sizes x 8 heads). The rows live on NVMe in the kit's per-rank shards: rank r owns the
-// rows [rows*r/4, rows*(r+1)/4) of each layer's table, as 264-byte records (256 e4m3 values and 8
+// rows [rows*r/kWorld, rows*(r+1)/kWorld) of each layer's table, as 264-byte records (256 e4m3 values and 8
 // ue8m0 scales, one per 32). Each rank reads the rows it owns through io_uring, behind a hot-row
 // cache, packs them in a fixed order, and the comm all-gather gives every rank all 24 rows.
 #pragma once
+#include "comm/ring_config.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -21,7 +22,7 @@ constexpr int kHeads = 8;
 constexpr int kCols = kOrders * kHeads;  // rows per position per layer: order-major, then head
 constexpr int kRowBytes = 264;           // 256 e4m3 + 8 ue8m0
 constexpr int kWeightBytes = 256;
-constexpr int kWorld = 4;
+constexpr int kWorld = comm::kRanks;
 
 // ---- hashing --------------------------------------------------------------------------------
 
@@ -50,7 +51,7 @@ void hash_positions(const HashMap& m, const int32_t* tokens, const uint8_t* live
 
 // ---- who owns which rows --------------------------------------------------------------------
 
-// The kit's split: rank r owns [rows*r/4, rows*(r+1)/4) of each layer's table.
+// The kit's split: rank r owns [rows*r/kWorld, rows*(r+1)/kWorld) of each layer's table.
 struct Split {
   int64_t lo[kLayers][kWorld + 1] = {};
   static Split of(const HashMap& m);
@@ -75,7 +76,7 @@ struct CellMap {
   // comm::allgather moves one size from every rank: the largest segment, rounded up to 16 bytes.
   // Each rank sends its count[rank] records followed by padding.
   size_t seg_bytes() const;
-  // Where each cell's row lands in the gathered [seg_0 | seg_1 | seg_2 | seg_3]:
+  // Where each cell's row lands in the gathered rank-ordered segments:
   // owner * seg_bytes() + index * kRowBytes. out: [n_pos * kCols], for the Engram kernel.
   void offsets(uint32_t* out) const;
 };
@@ -90,7 +91,7 @@ enum class Source {
 struct StoreConfig {
   int rank = 0;                       // rows of this rank; -1 serves every row (single-box mode)
   Source source = Source::KitShard;
-  std::string shard[kLayers];         // KitShard: engram-l1-r{rank}of4.bin, engram-l14-r{rank}of4.bin
+  std::string shard[kLayers];         // KitShard: engram-l1-r{rank}of{world}.bin, engram-l14-r{rank}of{world}.bin
   std::string checkpoint;             // Checkpoint: the checkpoint directory
   size_t cache_bytes = size_t(4) << 30;  // hot-row cache; 0 disables it
   bool prefault_cache = false;           // commit the whole cache at startup instead of on first read

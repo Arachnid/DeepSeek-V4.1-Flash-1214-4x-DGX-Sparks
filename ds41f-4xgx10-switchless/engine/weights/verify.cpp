@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
   if (h.version < kMinVersion || h.version > kVersion || h.header_bytes != sizeof(Header) ||
       h.toc_entry_bytes != sizeof(TocEntry) || h.alignment != kAlign)
     die("%s: unexpected version or geometry", file.c_str());
+  if (h.world != kRanks || h.rank >= h.world) die("%s: invalid rank %u of %u for TP=%d", file.c_str(), h.rank, h.world, kRanks);
   if (h.file_bytes != fsize || h.data_offset + h.data_bytes != fsize || h.data_offset % kAlign)
     die("%s: sizes in the header do not match the file (%llu vs %llu)", file.c_str(), (unsigned long long)h.file_bytes,
         (unsigned long long)fsize);

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <thread>
 
+#include "model/config.h"
 #include "weights/io.h"
 
 namespace dsw {
@@ -22,6 +23,8 @@ WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(pat
       h.data_offset + h.data_bytes != fsize || h.data_offset % kAlign ||
       h.n_tensors * sizeof(TocEntry) > h.data_offset - h.toc_offset)
     die("%s: bad header (version %u, %llu bytes)", path.c_str(), h.version, (unsigned long long)fsize);
+  if (world != kRanks || h.world != kRanks || h.rank >= h.world)
+    die("%s: file rank %u of %u, expected a valid rank of %d", path.c_str(), h.rank, h.world, kRanks);
   if (rank >= 0) {
     const std::string why = rank_mismatch(h, uint32_t(rank), uint32_t(world));
     if (!why.empty()) die("%s: %s (a weight file serves only the rank it was cut for)", path.c_str(), why.c_str());
@@ -67,28 +70,51 @@ const DeviceTensor& WeightFile::operator[](const std::string& name) const {
   return *t;
 }
 
+ExpertPad expert_pad(const DeviceTensor& t) {
+  if constexpr (model::kInterTile == model::kInterPart) return {};
+  const bool shared = t.name.find(".ffn.shared_experts.w") != std::string::npos;
+  if (!shared && t.name.find(".ffn.experts.w") == std::string::npos) return {};
+  const bool down = t.name.find(".w2.") != std::string::npos;
+  const bool scale = t.dtype == DType::F8_E8M0;
+  const int axis = (shared ? 0 : 1) + int(down);
+  const int block = down ? (scale ? 32 : shared ? 1 : 2) : (shared && scale ? 32 : 1);
+  // W1/W3 contain complete 16-row tiles, so extend each expert as a unit.
+  // For W2 extend each output row separately, including the scale rows.
+  const size_t rows = (shared ? 1 : size_t(t.shape[0])) * (down ? model::kDim / (shared && scale ? 32 : 1) : 1);
+  if (t.ndim != (shared ? 2 : 3) || t.shape[axis] != model::kInterPart / block ||
+      (down && t.layout != Layout::Natural) || !rows || t.bytes % rows || (t.bytes / rows) % (model::kInterPart / block))
+    die("%s: incompatible expert geometry", t.name.c_str());
+  const size_t width = t.bytes / rows;
+  return {rows, width, width * model::kInterTile / model::kInterPart, axis};
+}
+
 LoadStats WeightFile::load(const LoadOptions& opt) {
   if (arena_) die("%s: already loaded", path_.c_str());
   const uint64_t chunk = align_up(opt.chunk);
 
-  // The chosen tensors, packed in file order (with no selection the arena is the file's data region
-  // byte for byte); runs of tensors adjacent in the file are read as one extent.
+  // Coalesce runs adjacent in both the file and the device arena. TP=8
+  // reserves a gap for expansion after each selected expert tensor.
   struct Job {
     uint64_t file, arena, len;
   };
   std::vector<Job> ext, jobs;
   std::vector<size_t> chosen;
-  uint64_t total = 0;
+  uint64_t total = 0, scratch_bytes = 0, read_bytes = 0;
   for (size_t i = 0; i < tensors_.size(); i++) {
     DeviceTensor& t = tensors_[i];
     if (opt.select && !opt.select(t)) continue;
     const uint64_t padded = align_up(t.bytes);
-    if (opt.limit && total + padded > opt.limit) break;
+    const ExpertPad pad = opt.pad_experts ? expert_pad(t) : ExpertPad{};
+    const size_t reserved = pad.rows ? align_up(pad.bytes()) : padded;
+    if (opt.limit && total + reserved > opt.limit) break;
+    if (pad.rows) scratch_bytes = std::max(scratch_bytes, t.bytes);
     t.offset = total;
     chosen.push_back(i);
-    if (!ext.empty() && ext.back().file + ext.back().len == t.file_offset) ext.back().len += padded;
+    if (!ext.empty() && ext.back().file + ext.back().len == t.file_offset &&
+        ext.back().arena + ext.back().len == total) ext.back().len += padded;
     else ext.push_back({t.file_offset, total, padded});
-    total += padded;
+    total += reserved;
+    read_bytes += padded;
   }
   if (!total) die("%s: no tensor selected", path_.c_str());
   for (auto& x : ext)
@@ -130,9 +156,9 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   for (auto& t : pool) t.join();
 
   LoadStats s;
-  s.bytes = total;
+  s.bytes = read_bytes;
   s.seconds = now_s() - t0;
-  s.gbps = total / s.seconds / 1e9;
+  s.gbps = read_bytes / s.seconds / 1e9;
   for (size_t i : chosen) tensors_[i].data = static_cast<uint8_t*>(arena_) + tensors_[i].offset;
 
   if (opt.verify_crc) {
@@ -151,6 +177,21 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
     }
     CUDA_CHECK(cudaFreeHost(host));
     s.verify_seconds = now_s() - t1;
+  }
+  if (scratch_bytes) {
+    void* scratch;
+    CUDA_CHECK(cudaMalloc(&scratch, scratch_bytes));
+    for (size_t i : chosen) {
+      DeviceTensor& t = tensors_[i];
+      const ExpertPad pad = expert_pad(t);
+      if (!pad.rows) continue;
+      CUDA_CHECK(cudaMemcpy(scratch, t.data, t.bytes, cudaMemcpyDeviceToDevice));
+      CUDA_CHECK(cudaMemset(t.data, t.dtype == DType::F8_E8M0 ? 127 : 0, pad.bytes()));
+      CUDA_CHECK(cudaMemcpy2D(t.data, pad.pitch, scratch, pad.width, pad.width, pad.rows, cudaMemcpyDeviceToDevice));
+      t.shape[pad.axis] = t.shape[pad.axis] * model::kInterTile / model::kInterPart;
+      t.bytes = pad.bytes();
+    }
+    CUDA_CHECK(cudaFree(scratch));
   }
   return s;
 }

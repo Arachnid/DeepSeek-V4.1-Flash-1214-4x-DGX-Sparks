@@ -25,10 +25,37 @@ static void check_boundary(const HashMap& m) {
   if (std::memcmp(masked, image, sizeof(image))) die("masked and negative look-back differ");
 }
 
+// Exercise both endpoints of every shard and the padding between gathered segments.
+static void check_split(const HashMap& m) {
+  static_assert(kCols % kWorld == 0);
+  const Split split = Split::of(m);
+  uint32_t ids[kLayers * kCols] = {}, offsets[kCols];
+  for (int l = 0; l < kLayers; ++l) {
+    for (int c = 0; c < kCols; ++c) {
+      const int r = c % kWorld;
+      const int64_t lo = m.num_embeddings[l] * r / kWorld;
+      const int64_t hi = m.num_embeddings[l] * (r + 1) / kWorld;
+      ids[l * kCols + c] = uint32_t(c < kWorld ? lo : hi - 1);
+    }
+    CellMap cells;
+    cells.build(split, l, ids, 1);
+    cells.offsets(offsets);
+    const size_t stride = (kCols / kWorld * kRowBytes + 15) & ~size_t(15);
+    for (int c = 0; c < kCols; ++c) {
+      const int r = c % kWorld;
+      if (cells.count[r] != kCols / kWorld || cells.owner[c] != r ||
+          offsets[c] != r * stride + (c / kWorld) * kRowBytes)
+        die("bad shard or gather offset at layer %d column %d", l, c);
+    }
+  }
+  std::printf("shard boundaries and gather offsets: %d ranks ok\n", kWorld);
+}
+
 int main(int argc, char** argv) {
   if (argc != 3) die("usage: %s <engram_hashmap.bin> <hash_cases.bin>", argv[0]);
   const HashMap m = HashMap::load(argv[1]);
   check_boundary(m);
+  check_split(m);
   std::printf("hash map: %lld tokens -> %lld compressed ids, pad %lld, layers %lld,%lld; primes and offsets check\n",
               (long long)m.n_tokens, (long long)m.vocab, (long long)m.pad, (long long)m.layer_ids[0],
               (long long)m.layer_ids[1]);

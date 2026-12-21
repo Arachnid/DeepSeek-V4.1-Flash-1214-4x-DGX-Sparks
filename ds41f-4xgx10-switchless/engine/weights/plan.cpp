@@ -5,6 +5,7 @@
 #include <map>
 #include <unordered_map>
 
+#include "model/config.h"
 #include "weights/io.h"
 #include "weights/layout.h"
 
@@ -21,13 +22,18 @@ struct Entry {
 };
 
 constexpr Layout L1 = Layout::L1, L2 = Layout::L2, L3 = Layout::L3;
+// W2 with a final 32-column block stays compact on disk. Inference
+// completes the last 64-column tile before the normal layout conversion.
+constexpr Layout down_layout(Layout tiled) {
+  return model::kInterPart % 64 ? Layout::Natural : tiled;
+}
 
 // The partition and the layouts. Keys are normalised names (every numeric component is N). Every
 // tensor in the checkpoint must match exactly one key, so nothing is dropped or duplicated by
 // accident. The tiled layouts are what engine/kernels' GEMVs read (engine/kernels/README.md).
 const Entry kGlobal[] = {
     {"embed.weight", Rule::Rep},  // replicated: a lookup reads one 10 KiB row, so no collective is needed
-    {"head.weight", Rule::Rows, L2},  // vocab split, 32,320 rows per rank
+    {"head.weight", Rule::Rows, L2},  // vocab split, equal rows per rank
     {"norm.weight", Rule::Rep},
     {"image_start", Rule::Skip},  // vision is not planned
     {"image_end", Rule::Skip},
@@ -38,20 +44,20 @@ const Entry kGlobal[] = {
 const Entry kBlock[] = {
     {"attn_norm.weight", Rule::Rep},
     {"ffn_norm.weight", Rule::Rep},
-    {"attn.attn_sink", Rule::Rows},  // heads 16r .. 16r+15
+    {"attn.attn_sink", Rule::Rows},  // local heads
     {"attn.wq_a.weight", Rule::Rows, L1},  // split by output, all-gathered with wkv
     {"attn.wq_a.scale", Rule::Rows},
     {"attn.q_norm.weight", Rule::Rep},
     {"attn.wkv.weight", Rule::Rows, L1},
     {"attn.wkv.scale", Rule::Rows},
     {"attn.kv_norm.weight", Rule::Rep},
-    {"attn.wq_b.weight", Rule::Rows, L1},  // heads 16r .. 16r+15
+    {"attn.wq_b.weight", Rule::Rows, L1},  // local heads
     {"attn.wq_b.scale", Rule::Rows},
-    {"attn.wo_a.weight", Rule::Rows, L1},  // groups 2r, 2r+1 (the same heads); scales checked <= 134
+    {"attn.wo_a.weight", Rule::Rows, L1},  // local groups (the same heads); scales checked <= 134
     {"attn.wo_a.scale", Rule::Rows},
-    {"attn.wo_b.weight", Rule::Cols, L1},  // the input columns of those two groups; partial sums
+    {"attn.wo_b.weight", Rule::Cols, L1},  // the input columns of those groups; partial sums
     {"attn.wo_b.scale", Rule::Cols},
-    // all 24 mixes over copy r of the 4 x 5120 stream: 24 partial dot products and a partial sum of
+    // all 24 mixes over a column slice of the 4 x 5120 stream: 24 partial dot products and a partial sum of
     // squares per row, all-reduced (25 floats)
     {"hc_attn_fn", Rule::Cols},
     {"hc_ffn_fn", Rule::Cols},
@@ -59,26 +65,26 @@ const Entry kBlock[] = {
     {"hc_ffn_base", Rule::Rep},
     {"hc_attn_scale", Rule::Rep},
     {"hc_ffn_scale", Rule::Rep},
-    {"ffn.gate.weight", Rule::Rows, L2},  // a quarter of the expert scores, all-gathered
+    {"ffn.gate.weight", Rule::Rows, L2},  // a share of the expert scores, all-gathered
     {"ffn.gate.bias", Rule::Rep},
     {"ffn.gate.bias_vl", Rule::Rep},
-    {"ffn.shared_experts.w1.weight", Rule::Rows, L1},  // 576 of 2304 intermediate columns
+    {"ffn.shared_experts.w1.weight", Rule::Rows, L1},  // local slice of 2304 intermediate columns
     {"ffn.shared_experts.w1.scale", Rule::Rows},
     {"ffn.shared_experts.w3.weight", Rule::Rows, L1},
     {"ffn.shared_experts.w3.scale", Rule::Rows},
-    {"ffn.shared_experts.w2.weight", Rule::Cols, L1},
+    {"ffn.shared_experts.w2.weight", Rule::Cols, down_layout(L1)},
     {"ffn.shared_experts.w2.scale", Rule::Cols},
     // tensor-split like the shared expert, stacked per layer by expert id; values and scales tiled
     {"ffn.experts.N.w1.weight", Rule::Rows, L3},
     {"ffn.experts.N.w1.scale", Rule::Rows, L3},
     {"ffn.experts.N.w3.weight", Rule::Rows, L3},
     {"ffn.experts.N.w3.scale", Rule::Rows, L3},
-    {"ffn.experts.N.w2.weight", Rule::Cols, L3},
-    {"ffn.experts.N.w2.scale", Rule::Cols, L3},
+    {"ffn.experts.N.w2.weight", Rule::Cols, down_layout(L3)},
+    {"ffn.experts.N.w2.scale", Rule::Cols, down_layout(L3)},
 };
 
 const Entry kLayerOnly[] = {
-    // compressor (layers 2, 8, 14: wkv and wgate; 20: wkv): rows [128r, +128) of 512, a quarter of
+    // compressor (layers 2, 8, 14: wkv and wgate; 20: wkv): a rank slice of 512, a share of
     // the projections (the attention line's split); its norm stays whole
     {"attn.compressor.wkv.weight", Rule::Rows},
     {"attn.compressor.wgate.weight", Rule::Rows},
@@ -89,7 +95,7 @@ const Entry kLayerOnly[] = {
     {"attn.indexer.weights_proj.weight", Rule::Rep},
     {"attn.indexer.wk.weight", Rule::Rep},
     {"attn.indexer.k_norm.weight", Rule::Rep},
-    // 4 keys + 1 value, each 5120 wide: every rank takes the same quarter of each
+    // 4 keys + 1 value, each 5120 wide: every rank takes the same slice of each
     {"engram.wkv.weight", Rule::RowsSeg5},
     {"engram.wkv.scale", Rule::RowsSeg5},
     {"engram.q_weight", Rule::Rep},
@@ -297,7 +303,7 @@ std::string normalize(const std::string& name) {
 }
 
 Plan make_plan(const Checkpoint& ck, int rank, int world) {
-  if (world < 1 || rank < 0 || rank >= world) die("bad rank %d / world %d", rank, world);
+  if (world != kRanks || rank < 0 || rank >= world) die("bad rank %d / world %d", rank, world);
   Plan plan;
   plan.rank = rank;
   plan.world = world;
