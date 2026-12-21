@@ -14,9 +14,9 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 
 // Sequence parallel: of a chunk of M rows, rank r owns rows [r q, r q + n) with q = q_rows(M) (n = q
 // but for the last ranks): their residual stream, mixes, sublayer boundaries and the row-split work.
-// Arrays of every row have 4q rows, rank r's at row r q, so that all-gathers fill them in place; the
+// Arrays of every row have kRanks*q rows, rank r's at row r q, so that all-gathers fill them in place; the
 // rows past M are padding.
-inline int q_rows(int M) { return ((M + 3) / 4 + 7) & ~7; }
+inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
 
 // CED (docs/ced.md): the decoder replays the last kReplay positions. Its input is layer 20's input as
 // the encoder left it, kept per position (slot = position mod kReplay) in records of kCedRow bytes: the
@@ -38,9 +38,9 @@ constexpr int kCombRsBlocks = 32;  // blocks of 256 threads of the MoE's combine
 struct PLayer {
   uint8_t *wqa = nullptr, *sqa = nullptr, *wkv = nullptr, *skv = nullptr;  // wq_a [1280], wkv [512] (L1), scales
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
-  uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
-  uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
-  // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): all 4 ranks' wq_b, wo_a, and attn_sink
+  uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][kEngramN] (L1), scales [rank][kEngramN/32][192]
+  uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][kOPart] (L1, each rank's K slice), scales
+  // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): all ranks' wq_b, wo_a, and attn_sink
   uint8_t *wqb = nullptr, *sqb = nullptr, *woa = nullptr, *soa = nullptr;
   float* sink = nullptr;
 };
@@ -61,7 +61,7 @@ struct Prefill {
   bf16 *part, *qa, *kvx, *qr, *q, *o;
   float *ckvf, *cscf, *rwts, *ymoe;
   uint8_t *yq, *ys, *qq, *qs, *qq_s, *qs_s, *oq, *os, *gath;
-  uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales
+  uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][kOPart], scales
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
   int *tok, *pos, *pos_s, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)

@@ -29,18 +29,18 @@ void act_put(Prefill& p, const ActSet& s) {
   p.a_comb = s.a_comb, p.pm = s.pm, p.f_post = s.f_post, p.f_comb = s.f_comb, p.yq = s.yq, p.ys = s.ys;
 }
 ActSet act_alloc(int Q) {
-  const size_t M4 = 4 * (size_t)Q;
+  const size_t padded = kRanks * (size_t)Q;
   ActSet s;
   s.x = dalloc<bf16>((size_t)Q * kHcDim), s.mid = dalloc<bf16>((size_t)Q * kHcDim);
   s.y = dalloc<bf16>((size_t)Q * kDim), s.yraw = dalloc<bf16>((size_t)Q * kDim), s.sub = dalloc<bf16>((size_t)Q * kDim);
   s.a_pre = dalloc<float>((size_t)Q * kHc), s.a_post = dalloc<float>((size_t)Q * kHc);
   s.a_comb = dalloc<float>((size_t)Q * kHc * kHc), s.pm = dalloc<float>((size_t)Q * kHc);
   s.f_post = dalloc<float>((size_t)Q * kHc), s.f_comb = dalloc<float>((size_t)Q * kHc * kHc);
-  s.yq = dalloc<uint8_t>(M4 * kDim), s.ys = dalloc<uint8_t>(M4 * kDim / 32);
+  s.yq = dalloc<uint8_t>(padded * kDim), s.ys = dalloc<uint8_t>(padded * kDim / 32);
   return s;
 }
 void act_copy(const ActSet& d, const ActSet& s, int Q, cudaStream_t st) {
-  const size_t M4 = 4 * (size_t)Q;
+  const size_t padded = kRanks * (size_t)Q;
   auto cp = [&](void* dst, const void* src, size_t b) {
     CUDA_CHECK(cudaMemcpyAsync(dst, src, b, cudaMemcpyDeviceToDevice, st));
   };
@@ -49,7 +49,7 @@ void act_copy(const ActSet& d, const ActSet& s, int Q, cudaStream_t st) {
   cp(d.a_pre, s.a_pre, (size_t)Q * kHc * 4), cp(d.a_post, s.a_post, (size_t)Q * kHc * 4);
   cp(d.a_comb, s.a_comb, (size_t)Q * kHc * kHc * 4), cp(d.pm, s.pm, (size_t)Q * kHc * 4);
   cp(d.f_post, s.f_post, (size_t)Q * kHc * 4), cp(d.f_comb, s.f_comb, (size_t)Q * kHc * kHc * 4);
-  cp(d.yq, s.yq, M4 * kDim), cp(d.ys, s.ys, M4 * kDim / 32);
+  cp(d.yq, s.yq, padded * kDim), cp(d.ys, s.ys, padded * kDim / 32);
 }
 struct Lane {
   cudaStream_t st, cs;

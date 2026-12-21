@@ -35,7 +35,7 @@ __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;
 constexpr int kArGrid = 40;
 constexpr int kArCols = kDim / kArGrid;  // 128
 // (kMixStride, ops.h: floats per row of the mix partials, after the partial sums)
-constexpr int kMaxChunks = kDim / 512;   // attn::hc_project chunks of one copy
+constexpr int kMaxChunks = kHcPart / 512;  // attn::hc_project chunks per rank
 static_assert(kDim % kArGrid == 0, "allreduce_hc columns");
 template <bool kF32, int RB>
 struct ArShape {
@@ -125,7 +125,7 @@ __global__ void __launch_bounds__((ArShape<kF32, RB>::kThreads))
     }
   }
   if constexpr (kMixes) {
-    // block 0, warp w < R: row w's partials, the four ranks' added in rank order, and attn::hc_finish's
+    // block 0, warp w < R: row w's partials, the ranks' added in rank order, and attn::hc_finish's
     // arithmetic into pre, post and comb, which the other blocks read once their wait_all returns
     comm::wait_all(ch, s, [&] {
       if (warp >= R) return;
@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(256) k_allgather_attn(comm::DevChannel ch, con
     reinterpret_cast<float*>(sb + per_rank)[gi] = v < 25 ? chunk_sum(chunks, nchunks, R, gi / kMixStride, v) : 0.f;
   }
   comm::post_grid(ch, s, per_rank + (chunks ? (uint32_t)R * kMixStride * 4 : 0));
-  // All four CTAs have to post before wait_all can complete. Keep the existing overlap
+  // All rank CTAs have to post before wait_all can complete. Keep the existing overlap
   // until a post-wait PDL trigger is tested with rank skew and concurrent streams.
   launch_dependents();
   comm::wait_all(ch, s);
@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_allreduce(comm
   comm::finish_grid(ch, s);
 }
 
-// The mixes from the four ranks' partial sums mix [kRanks][R][kMixStride], added in rank order (warp w:
+// The mixes from the ranks' partial sums mix [kRanks][R][kMixStride], added in rank order (warp w:
 // row w), with attn::hc_finish's arithmetic: allreduce_hc_mix's hook, as a kernel of its own. One block of a
 // warp per row (R <= kMaxRows).
 __global__ void __launch_bounds__(32 * kDecodeRows) k_mix_ranks(const float* mix, int R, const float* scale,

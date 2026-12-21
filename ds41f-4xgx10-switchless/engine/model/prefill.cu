@@ -49,7 +49,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   pf = std::make_unique<Prefill>();
   Prefill& p = *pf;
-  const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), M4 = 4 * Q;  // CED replays 128 rows
+  const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), padded = kRanks * Q;  // CED replays 128 rows
   p.cap = M, p.Q = Q;
   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
   while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
@@ -67,39 +67,39 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
   p.gl = dalloc<float>((size_t)Q * kExperts);
   p.wpf = dalloc<float>((size_t)Q * kIdxHeads);
-  p.wpf_all = dalloc<float>((size_t)M4 * kIdxHeads);
+  p.wpf_all = dalloc<float>((size_t)padded * kIdxHeads);
   p.wpf_s = dalloc<float>((size_t)Q * kIdxHeads);
   p.iq = dalloc<bf16>((size_t)Q * kIdxQ);
-  p.part = dalloc<bf16>((size_t)M4 * kDim);
-  p.qa = dalloc<bf16>((size_t)M4 * kQLora);
-  p.kvx = dalloc<bf16>((size_t)M4 * kHead);
+  p.part = dalloc<bf16>((size_t)padded * kDim);
+  p.qa = dalloc<bf16>((size_t)padded * kQLora);
+  p.kvx = dalloc<bf16>((size_t)padded * kHead);
   p.qr = dalloc<bf16>((size_t)M * kQLora);
   p.q = dalloc<bf16>((size_t)M * kQ);
   p.o = dalloc<bf16>((size_t)M * kQ);
-  p.ckvf = dalloc<float>((size_t)M4 * kHead);
-  p.cscf = dalloc<float>((size_t)M4 * kHead);
-  p.rwts = dalloc<float>((size_t)M4 * kTopK);
-  p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
-  p.yq = dalloc<uint8_t>((size_t)M4 * kDim);
-  p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
-  p.qq = dalloc<uint8_t>((size_t)M4 * kQLora);
-  p.qs = dalloc<uint8_t>((size_t)M4 * kQLora / 32);
+  p.ckvf = dalloc<float>((size_t)padded * kHead);
+  p.cscf = dalloc<float>((size_t)padded * kHead);
+  p.rwts = dalloc<float>((size_t)padded * kTopK);
+  p.ymoe = dalloc<float>((size_t)kRanks * q_rows(mf) * kDim);
+  p.yq = dalloc<uint8_t>((size_t)padded * kDim);
+  p.ys = dalloc<uint8_t>((size_t)padded * kDim / 32);
+  p.qq = dalloc<uint8_t>((size_t)padded * kQLora);
+  p.qs = dalloc<uint8_t>((size_t)padded * kQLora / 32);
   p.qq_s = dalloc<uint8_t>((size_t)Q * kQLora);
   p.qs_s = dalloc<uint8_t>((size_t)Q * kQLora / 32);
-  p.oq = dalloc<uint8_t>((size_t)M * kOPart);
-  p.os = dalloc<uint8_t>((size_t)M * kOPart / 32);
-  p.oqa = dalloc<uint8_t>((size_t)M4 * kOPart);
-  p.osa = dalloc<uint8_t>((size_t)M4 * kOPart / 32);
+  p.oq = dalloc<uint8_t>((size_t)padded * kOPart);
+  p.os = dalloc<uint8_t>((size_t)padded * kOPart / 32);
+  p.oqa = dalloc<uint8_t>((size_t)padded * kOPart);
+  p.osa = dalloc<uint8_t>((size_t)padded * kOPart / 32);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
-  p.lin_kv = dalloc<uint8_t>((size_t)(M4 + 127) * kHead);
-  p.lin_sc = dalloc<uint8_t>((size_t)(M4 + 127) * kHead / 32);
+  p.lin_kv = dalloc<uint8_t>((size_t)(padded + 127) * kHead);
+  p.lin_sc = dalloc<uint8_t>((size_t)(padded + 127) * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
   p.pos_s = dalloc<int>(Q);
-  p.ridx = dalloc<int>((size_t)M4 * kTopK);
+  p.ridx = dalloc<int>((size_t)padded * kTopK);
   p.counters = dalloc<int>(Q);
   p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
-  for (auto& t : p.topk) t = dalloc<int>((size_t)M4 * kIdxTopk);
+  for (auto& t : p.topk) t = dalloc<int>((size_t)padded * kIdxTopk);
   p.pool = dalloc<int>((size_t)Q * kPoolBlocks);
   p.keys = dalloc<uint16_t>(std::max((size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8));
   p.bkeys = dalloc<uint16_t>((size_t)kIdxBatch * kstride / 8);
@@ -176,7 +176,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
                                {w.wob, g.wob, (size_t)kDim * kOPart},
                                {w.sob, g.sob, (size_t)(kDim / 32) * (kOPart / 32)}};
     comm::allgather_multi(ch, ga, 6, st);
-    if (kv_src(L)) {  // this rank's 128 rows of each compressor matrix, gathered, then tiled
+    if (kv_src(L)) {  // this rank's rows of each compressor matrix, gathered, then tiled
       comm::allgather(ch, w.c_wkv, tmp, (size_t)kCompPart * kDim * 2, st);
       dsk::tile_fp8(tmp, g.ckv, kHead, kDim * 2, st);
       if (w.c_wgate) {
@@ -195,7 +195,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free)\n", rank,
               M, (double)(free0 - free1) / 1073741824.0, free1 / 1073741824.0);
   // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): replicate wq_b, wo_a, and attn_sink across
-  // all 4 ranks (~1.06 GiB/rank) when every rank has >= 6.5 GiB free, eliminating all 20 WO-A all-to-alls and
+  // all ranks (~1.06 GiB/rank) when every rank has >= 6.5 GiB free, eliminating all 20 WO-A all-to-alls and
   // 17 of 20 Q-LoRA all-gathers while preserving bit-identical rank-order WO-B partials.
   static const bool want_toa = !std::getenv("DSGB10_PF_TOA") || std::atoi(std::getenv("DSGB10_PF_TOA")) != 0;
   if (want_toa && opt.n_layers >= 20) {
@@ -281,7 +281,7 @@ static const std::string& feat_dir() {
   return d;
 }
 static int feat_rank() {
-  static const int r = std::getenv("DSGB10_FEAT_RANK") ? std::atoi(std::getenv("DSGB10_FEAT_RANK")) : 3;
+  static const int r = std::getenv("DSGB10_FEAT_RANK") ? std::atoi(std::getenv("DSGB10_FEAT_RANK")) : kRanks - 1;
   return r;
 }
 constexpr int kFeatRow = dspark::kMainK + kDim;  // bf16 values per row: main_hidden, then the final collapse
@@ -506,7 +506,7 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
 // ---- row-split pieces ------------------------------------------------------------------------------
 
 // Strided causal load balancing for encoder prefill index_p (L < 20):
-// rank r processes interleaved rows row = 4*i + r so every rank sees identical causal scan lengths.
+// rank r processes interleaved rows row = kRanks*i + r so every rank sees identical causal scan lengths.
 __global__ void __launch_bounds__(160) k_idx_gather(const uint8_t* __restrict__ qq, const uint8_t* __restrict__ qs,
                                                     const float* __restrict__ wpf_all, const int* __restrict__ pos,
                                                     uint8_t* __restrict__ qq_s, uint8_t* __restrict__ qs_s,
@@ -523,7 +523,7 @@ __global__ void __launch_bounds__(160) k_idx_gather(const uint8_t* __restrict__ 
 
 __global__ void __launch_bounds__(128) k_idx_unperm(const int* __restrict__ src, int* __restrict__ dst, int Q) {
   const int row = blockIdx.x, t = threadIdx.x;
-  const int r = row & (kRanks - 1), i = row >> 2;
+  const int r = row & (kRanks - 1), i = row / kRanks;
   // kIdxTopk = 512 ints = 128 uint4s
   reinterpret_cast<uint4*>(dst + (size_t)row * kIdxTopk)[t] =
       reinterpret_cast<const uint4*>(src + (size_t)(r * Q + i) * kIdxTopk)[t];
@@ -672,7 +672,7 @@ static void rs_join(Prefill& p, cudaStream_t st) {
 static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
   static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
-  return on && dmr_on && M == 4 * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)4 * Q * 256 * 4 <= ch_cap;
+  return kRanks == 4 && on && dmr_on && M == kRanks * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)kRanks * Q * 256 * 4 <= ch_cap;
 }
 
 static bool ab_wob3_on(bool p_toa, int L, int M, int Q, size_t ch_cap, int cap, bool has_wp) {
@@ -725,7 +725,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
   const bool need_q_ag = !toa || (idx_stride && idx_src(L) && M >= 512);
   const bool local_pair = pf_local_pair && ncomp == 2 && (a & 7) == 0 && (M & 1) == 0 && M >= 64 &&
-                          (a / 2 + 2 * Q) <= kvs[kv_slot(L)].cap;
+                          (a / 2 + kRanks * (Q / 2)) <= kvs[kv_slot(L)].cap;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
@@ -1084,7 +1084,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   if (ab_ffn_on(M, Q, ch.cap)) {
-    const int Qh = Q / 2, Mh = 4 * Qh;
+    const int Qh = Q / 2, Mh = kRanks * Qh;
     auto run_abnd_gate = [&](int h) {
       const int off = h * Qh;
       dsk::HcBoundary b;
@@ -1291,8 +1291,8 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   const bool fuses = !dmr && (dsk::moe_prefill_fuses(M) || p24a);
   float* const ymoe_use = p24a ? p24_ymoe : p.ymoe;
   float* const ysum_use = p24a ? p24_ysum : p.ysum;
-  if (p24a && M < 4 * Q)
-    CUDA_CHECK(cudaMemsetAsync(ymoe_use + (size_t)M * kDim, 0, (size_t)(4 * Q - M) * kDim * 4, st));
+  if (p24a && M < kRanks * Q)
+    CUDA_CHECK(cudaMemsetAsync(ymoe_use + (size_t)M * kDim, 0, (size_t)(kRanks * Q - M) * kDim * 4, st));
   static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
   static const int pf_cgroups = [] {
     int g = std::getenv("DSGB10_PF_CGROUPS") ? std::atoi(std::getenv("DSGB10_PF_CGROUPS")) : kColGroups;
@@ -1372,7 +1372,7 @@ void Model::Impl::ced_project(int a, int M) {
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
   static const bool pf_local_pair =
       !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
-  const bool local_emit = pf_local_pair && (a & 3) == 0 && M >= 64 && (a + 4 * p.rq) <= k.cap;
+  const bool local_emit = pf_local_pair && (a & 3) == 0 && M >= 64 && (a + kRanks * p.rq) <= k.cap;
   if (p.n > 0) {
     dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16

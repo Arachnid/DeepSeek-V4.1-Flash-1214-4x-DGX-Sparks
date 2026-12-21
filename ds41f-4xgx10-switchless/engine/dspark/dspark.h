@@ -1,5 +1,5 @@
 // DSpark draft module (M7): the three DSpark blocks (mtp.0-2), main_proj, the shared embedding and vocab head,
-// the Markov head and the confidence head, on one rank at TP=4, as model.py's DSpark (README.md: how model.py
+// the Markov head and the confidence head, on one rank, as model.py's DSpark (README.md: how model.py
 // drives it, every launch, the collectives). Every launch is a PDL launch; counts, positions and tokens live on
 // the device, so one CUDA graph of accept() + draft() serves every step.
 //
@@ -44,9 +44,9 @@ inline constexpr int kMaxEnts = 16;  // blk7: kBatchEnts / kBatchRows are batch_
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
 inline constexpr int kWideEnts = 16, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
-inline constexpr int kRanks = 4;
-inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
-inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;
+inline constexpr int kRanks = model::kRanks;
+inline constexpr int kDim = model::kDim, kHc = model::kHc, kQLora = model::kQLora;
+inline constexpr int kVocab = model::kVocab, kVocabRank = model::kVocabPart, kMarkov = 256;
 inline constexpr int kExperts = 128, kTopK = 3, kNoiseToken = 128799;
 inline constexpr int kMainK = 3 * kDim;  // main_hidden: the inputs of layers 37, 38, 39, concatenated
 // stack4: the confidence MLP's shape (Draft::enable_cf): 3 scalars a depth in, one hidden layer, a logit a depth out
@@ -58,12 +58,12 @@ inline constexpr int kCfWords = 2 * kCfIn + kCfHid * kCfIn + kCfHid + kCfD * kCf
 struct BlockW {
   const uint8_t *wq_a, *wq_a_s, *wkv, *wkv_s, *wq_b, *wq_b_s, *wo_a, *wo_a_s, *wo_b, *wo_b_s;  // e4m3 L1, ue8m0
   const uint16_t *q_norm, *kv_norm, *attn_norm, *ffn_norm;
-  const float* sink;                               // [16]: this rank's heads
-  const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][5120]: this rank's copy of the stream
+  const float* sink;                               // [kHeads]: this rank's heads
+  const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][kHcPart]: this rank's slice of the stream
   const float *ffn_fn, *ffn_base, *ffn_scale;
-  const uint8_t* gate;     // bf16 [32][5120] L2: this rank's 32 experts' router rows
+  const uint8_t* gate;     // bf16 [kExperts/kRanks][5120] L2: local router rows
   const float* gate_bias;  // [128]
-  dsk::MoeWeights moe;     // the 128 experts' and the shared expert's 576-row slices
+  dsk::MoeWeights moe;     // the 128 experts' and the shared expert's padded local slices
   // Optional, whole on every rank (the runner gathers them once): the mHC projections over all 4 copies of
   // the stream, [24][20480], and all 128 router rows, bf16 [128][5120] L2. Given, the pass computes every
   // rank's projection chunks and router logits itself, bit for bit what the gathers would bring, without
@@ -73,24 +73,24 @@ struct BlockW {
 };
 struct Weights {
   BlockW b[kBlocks];
-  const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
+  const uint8_t *main_proj, *main_proj_s;  // e4m3 [kDim/kRanks][kMainK] L1, ue8m0 scales
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
-  const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
+  const uint8_t* head;                     // bf16 [kVocabRank][5120] L2, the main model's vocab slice
   const uint16_t* markov_embed;            // bf16 [129280][256] (replicated)
-  const uint8_t* markov_head;              // bf16 [32320][256] L2, the same vocab slice
+  const uint8_t* markov_head;              // bf16 [kVocabRank][256] L2, the same vocab slice
   const uint16_t* conf;                    // bf16 [5376]: confidence_head.proj
   // Optional: an FP8 copy of the head slice (head_fp8()), which the pass then reads instead, half the bytes.
   // The drafts' arithmetic changes with it; the tokens of a spec decode cannot.
-  const uint8_t *head8 = nullptr, *head8_s = nullptr;  // e4m3 [32320][5120] L1, ue8m0 [1010][160]
+  const uint8_t *head8 = nullptr, *head8_s = nullptr;  // e4m3 [kVocabRank][5120] L1, ue8m0 [kVocabRank/32][160]
   // Optional: the head slice coded (dsk::bf16x_encode), which the pass then reads instead of head (without
   // head8), the same bits; the runner codes its head in place (model::Model::code_head, Draft::set_head_coded).
   const uint8_t* head_coded = nullptr;
   // Optional (docs/engine.md, "The draft pass's approximations"; bundle B): the head as MXFP4 (head_fp4()), read
   // before head8 and head_coded, a quarter of the head's bytes; the Markov head as FP8 (markov_fp8()), half its
   // bytes. The drafts' arithmetic changes with them, the tokens cannot.
-  const uint8_t *head4 = nullptr, *head4_s = nullptr;      // dsk::gemv_fp4w_f32's layouts, [32320][5120]
-  const uint8_t *markov8 = nullptr, *markov8_s = nullptr;  // e4m3 [32320][256] (markov_fp8()), ue8m0 [1010][8]
+  const uint8_t *head4 = nullptr, *head4_s = nullptr;      // dsk::gemv_fp4w_f32's layouts, [kVocabRank][5120]
+  const uint8_t *markov8 = nullptr, *markov8_s = nullptr;  // e4m3 [kVocabRank][256] (markov_fp8()), ue8m0 [kVocabRank/32][8]
 };
 // This rank's tensors from loaded weight files (the first file holding a loaded tensor of a name wins): the
 // runner's rank file, or a test's subsets. Dies on a missing tensor or an unexpected size.
@@ -157,7 +157,7 @@ struct Cand {
   float v;
   int id;
 };
-// Top-2 distinct (score, id) candidates across all 4 ranks (16 bytes = 1 uint4, 16-byte aligned).
+// Top-2 distinct (score, id) candidates across all ranks (16 bytes = 1 uint4, 16-byte aligned).
 struct alignas(16) Cand2 {
   float v1, v2;
   int id1, id2;
@@ -240,8 +240,8 @@ struct Taps {
   float* mix[kBlocks][2] = {};         // [5][24]: pre, post, comb of block b's attention (0) / FFN (1) sublayer
   uint16_t* attn_in[kBlocks] = {};     // [5][5120]
   uint16_t* qa[kBlocks] = {};          // [5][1280] (gathered)
-  uint16_t* q_pre[kBlocks] = {};       // [5][16][512]: this rank's heads
-  uint16_t* attn_o[kBlocks] = {};      // [5][16][512]: this rank's heads, inverse RoPE applied
+  uint16_t* q_pre[kBlocks] = {};       // [5][kHeads][512]: this rank's heads
+  uint16_t* attn_o[kBlocks] = {};      // [5][kHeads][512]: this rank's heads, inverse RoPE applied
   uint16_t* attn_out[kBlocks] = {};    // [5][5120] (all-reduced)
   uint16_t* mid[kBlocks] = {};         // [5][4][5120]
   uint16_t* ffn_in[kBlocks] = {};      // [5][5120]
@@ -250,8 +250,8 @@ struct Taps {
   uint16_t* ffn_out[kBlocks] = {};     // [5][5120] (all-reduced)
   uint16_t* out[kBlocks] = {};         // [5][4][5120]
   uint16_t *head_x = nullptr, *head_xn = nullptr;  // [5][5120]: hc_pre's output, then normed
-  float* logits = nullptr;             // [5][32320]: this rank's slice, before the Markov bias
-  float* bias = nullptr;               // [5][32320]: the Markov bias
+  float* logits = nullptr;             // [5][kVocabRank]: this rank's slice, before the Markov bias
+  float* bias = nullptr;               // [5][kVocabRank]: the Markov bias
   uint16_t* markov_embed = nullptr;    // [5][256]
 };
 // EXPERIMENT, bench only (Draft::probe): the drafter along a given path. Depth j (the draft for the anchor
@@ -366,7 +366,7 @@ class Draft {
   const int* tokens() const { return ids_ + 1; }       // [5]: d1..d5
   const float* confidence() const { return conf_; }    // [5]: logit of P(d_j accepted | d_1 .. d_j-1 were)
   const float* survival() const { return conf_ + 8; }  // [5]: P(d_1 .. d_j all accepted) = prod sigmoid(conf)
-  const float* logits() const;                         // [5][32320]: this rank's slice of the biased logits
+  const float* logits() const;                         // [5][kVocabRank]: this rank's slice of the biased logits
   attn::Window window(int b) const;  // block b's window KV in the current slot (ring slot = position & 255)
 
   Taps taps;
