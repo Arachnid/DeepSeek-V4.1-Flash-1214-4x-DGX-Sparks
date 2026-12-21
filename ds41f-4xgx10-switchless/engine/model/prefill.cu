@@ -1101,7 +1101,7 @@ static const int* pf_rsb() {
   return b;
 }
 
-void Model::Impl::ffn_p(int L, int M, int bos2) {
+void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
   NVTX_RANGE("ffn L%02d", L);
   const bool prof = pf_prof_on(rank, L, M);
   Prefill& p = *pf;
@@ -1228,14 +1228,14 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
                                 mc.hq_perm))
       die("ab_ffn: dmr(M) unexpectedly declined");
     if (prof) pev_rec(9, st);
-    const bool next_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
-    if (next_engram) {
+    const bool next_is_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
+    if (allow_pre_engram && next_is_engram) {
       const int ne = engram_index(L + 1);
       ops::wait_seq(&p.e_done[2 * p.e_last + ne], &p.e_wait[2 * p.e_last + ne], p.cs);
       comm::allgather(ch, p.e_send[p.e_last][ne], p.e_gath, p.e_seg[p.e_last][ne], p.cs);
       p.e_ag_prepped = L + 1;
     }
-    const int nL = L + 1 < kLayers && !next_engram ? L + 1 : -1;
+    const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;
     boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
                p.a_comb);
     if (prof) {
@@ -1275,7 +1275,6 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
       });
   }
   rs_join(p, st);
-  if (prof) pev_rec(6, st);
   static const bool pf_sh_ov =
       std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
   if (pf_sh_ov) {
@@ -1309,6 +1308,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   if (prof) pev_rec(7, st);
   const bool dmr = mc.dmr &&
       dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, mc.hq_perm);
+  if (mc.hq_perm && !dmr) die("ffn_p: dmr unexpectedly declined after permuted HQ");
   float *p24_ymoe = nullptr, *p24_ysum = nullptr;
   // Standalone TP8 consumes ordinary HQ and emits full FP32 rows. Retain
   // the same ordered RS and final BF16 conversion as the fused path.
@@ -1572,7 +1572,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);  // drafter2: feature dump
     attention_p(L, a, M, snaps);
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
-    ffn_p(L, M);
+    ffn_p(L, M, -1, L + 1 < l1);
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!last_slice) {
@@ -1817,7 +1817,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
     NVTX_RANGE("rep L%02d", L);
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
     attention_p(L, s, M, at_end, s);
-    ffn_p(L, M);
+    ffn_p(L, M, -1, L + 1 < l1);
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
   if (!last_slice) {

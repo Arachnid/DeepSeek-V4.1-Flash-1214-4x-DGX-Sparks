@@ -362,7 +362,7 @@ struct Model::Impl {
   void prefill_engram_pair(int u0, int M0, int u1, int M1, int set);
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void attention_p_pair(int L, int u0, int M0, int u1, int M1);
-  void ffn_p(int L, int M, int bos2 = -1);
+  void ffn_p(int L, int M, int bos2 = -1, bool allow_pre_engram = true);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s = nullptr,

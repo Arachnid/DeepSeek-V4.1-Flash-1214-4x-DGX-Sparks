@@ -396,7 +396,7 @@ bool moe_prefill_fuses(int M);
 bool moe_p24a_out_ptrs(void* ws, int M, int E, int rq, float** ymoe, float** ysum);
 void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,
                       const MoeWeights& w, void* ws, cudaStream_t st);
-// Select the up layout before bucketing. Only the TP4 UP96 producer can permute HQ.
+// Select the up layout before bucketing. Both TP4 and TP8 UP96 producers can permute HQ.
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm = nullptr);
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,

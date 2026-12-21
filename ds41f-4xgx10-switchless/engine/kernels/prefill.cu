@@ -2884,6 +2884,7 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
     mbar_init(&mbar[1], TMA ? 129u : 128u);  // full[1]
     mbar_init(&mbar[2], 384u);               // empty[0]
     mbar_init(&mbar[3], 384u);               // empty[1]
+    if constexpr (TMA) fence_async_shared();
   }
   if (tid < M_TILE) {
     stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
@@ -3170,6 +3171,7 @@ __global__ __launch_bounds__(384, 1) void k_moe_up_96x96_tp8(MoePArgs a, const i
     mbar_init(&mbar[1], TMA ? 129u : 128u);
     mbar_init(&mbar[2], 256u);
     mbar_init(&mbar[3], 256u);
+    if constexpr (TMA) fence_async_shared();
   }
   if (tid < M_TILE) {
     stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
@@ -3257,8 +3259,8 @@ __global__ __launch_bounds__(384, 1) void k_moe_up_96x96_tp8(MoePArgs a, const i
     return;
   }
 
-  // ---- 8 Consumer Warps (256 threads) @ 152 regs; nw < 3 compute cols 192..287 ----
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 152;\n");
+  // ---- 8 Consumer Warps (256 threads) @ 168 regs; nw < 3 compute cols 192..287 ----
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n");
   const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int mw = warp >> 2, nw = warp & 3;
   const int mt = min(3, max(0, (rows - mw * 48 + 15) >> 4));
