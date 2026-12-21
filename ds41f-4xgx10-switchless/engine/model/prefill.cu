@@ -683,7 +683,13 @@ static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
   // The split boundary/router (including WO deferral) is TP4-only. TP8 runs
   // Direct-MR after the ordinary full-chunk gather, with no half remapping.
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
-  static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  static const int dmr_on = [] {
+    const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");
+    if (lb && std::atoi(lb) != 0) return 0;
+    const char* mc = std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
+    if (mc && std::atoi(mc) == 1) return 0;
+    return std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  }();
   return kRanks == 4 && on && dmr_on && M == kRanks * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)kRanks * Q * 256 * 4 <= ch_cap;
 }
 

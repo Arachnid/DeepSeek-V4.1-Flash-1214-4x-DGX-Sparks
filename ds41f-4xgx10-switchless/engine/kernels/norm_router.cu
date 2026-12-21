@@ -232,9 +232,8 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
     int ord = 0;
 #pragma unroll
     for (int j = 0; j < kTopK; ++j) ord += ((int)row_ids[warp][j] < id);
-    u->id[r] = id;
     u->rw[r][warp] = wv;
-    atomicOr(&s_rows[r], 1u << warp);
+    if (atomicOr(&s_rows[r], 1u << warp) == 0u) u->id[r] = id;
     if (warp < 8) atomicOr(&s_ord_lo[r], (uint32_t)ord << (4 * warp));
     else atomicOr(&s_ord_hi[r], (uint32_t)ord << (4 * (warp - 8)));
   }

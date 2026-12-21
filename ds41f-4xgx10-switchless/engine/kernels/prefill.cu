@@ -3094,6 +3094,7 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
       run_unit(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
       run_unit(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     }
+    if constexpr (TMA) fence_async_shared();
     mbar_arrive(&mbar[2 + st]);  // signal empty[st]
   }
 
@@ -3266,8 +3267,13 @@ void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_sl
 }
 
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm) {
-  static const int pf_dmr =
-      std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  static const int pf_dmr = [] {
+    const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");
+    if (lb && std::atoi(lb) != 0) return 0;
+    const char* mc = std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
+    if (mc && std::atoi(mc) == 1) return 0;
+    return std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  }();
   const bool eligible = pf_dmr && M >= 2048 && !moe_prefill_fuses(M) && dmr_fits(M, rq, ch.cap);
   if (hq_perm) {
     static const bool ldsm = !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
