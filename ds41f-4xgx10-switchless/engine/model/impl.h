@@ -173,6 +173,15 @@ struct Model::Impl {
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
   uint32_t* ctl_h;           // pinned: rank 0's control word
   uint32_t* samp_ctr;        // device: the sampler's completion count
+  uint64_t* exact_mask = nullptr;  // device: 64-bit bitmap of rows requiring full-vocab exact recovery
+  uint32_t* exact_ctl = nullptr;   // device: s_ctl saved across deferred exact recovery
+  uint64_t* exact_stats = nullptr; // device: count of exact recovery executions
+  std::map<int, cudaGraphExec_t> sample_graphs;  // reusable sampler + exact-IF graphs for eager/prefill
+  ops::ExactSample exact_sample_ctx(cudaGraphConditionalHandle h_exact, bool has_hexact) const {
+    return ops::ExactSample{exact_mask, exact_ctl, exact_stats, h_exact, has_hexact};
+  }
+  cudaGraphExec_t ensure_sample_graph(int max_rows);
+  void run_sample_eager(int max_rows);
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows
@@ -383,6 +392,7 @@ struct Model::Impl {
   // positions' layer-20 input; the decoder replay of [P - 128, P)
   void ced_project(int a, int M);
   void ced_keep(int a, int M);
+  void ced_gather_replay(int s, int P);
   void ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps);
 
   // ---- sessions' saved state (state.cu) -----------------------------------------------------

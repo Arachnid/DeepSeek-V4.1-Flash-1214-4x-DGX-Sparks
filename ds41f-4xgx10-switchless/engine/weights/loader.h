@@ -31,7 +31,7 @@ struct ExpertPad {
   int axis = 0;
   uint64_t bytes() const { return rows * pitch; }
 };
-ExpertPad expert_pad(const DeviceTensor& t);
+ExpertPad expert_pad(const DeviceTensor& t, bool pack_w2_288 = false);
 
 struct LoadOptions {
   int threads = 4;               // concurrent O_DIRECT reads

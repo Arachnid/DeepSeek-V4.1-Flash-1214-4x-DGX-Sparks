@@ -18,6 +18,7 @@
 
 #include "model/nvtx.h"
 #include "model/prefill.h"
+#include "model/v17_flags.h"
 #include "model/spec_batch.h"
 
 namespace model {
@@ -1040,13 +1041,19 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     sp.whole.push_back(g);
     if constexpr (kInterTile != kInterPart) {
       // Unlike the main model's bind(), DSpark normally consumes pre-tiled
-      // weights directly. Its two W2s were padded in natural order.
+      // weights directly. Its two W2s are in natural order (routed W2 either native-288 or padded-320).
       auto& m = b.moe;
-      const size_t n = (size_t)dspark::kExperts * kDim * kInterTile;
-      uint8_t* tmp = dalloc<uint8_t>(n / 2 + n / 32);
-      dsk::tile_fp4(m.w2, m.s2, tmp, tmp + n / 2, dspark::kExperts * kDim, kInterTile, st);
-      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.w2), tmp, n / 2, cudaMemcpyDeviceToDevice, st));
-      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.s2), tmp + n / 2, n / 32, cudaMemcpyDeviceToDevice, st));
+      const bool pack288 = tp8_w2_pack288();
+      const size_t wb = (size_t)dspark::kExperts * kDim * ((pack288 ? kInterPart : kInterTile) / 2);
+      const size_t sb = (size_t)dspark::kExperts * kDim * (kInterTile / 32);
+      uint8_t* tmp = dalloc<uint8_t>(std::max(wb + sb, (size_t)kDim * kInterTile));
+      if (pack288)
+        dsk::tile_fp4_288(m.w2, m.s2, tmp, tmp + wb, dspark::kExperts * kDim, st);
+      else
+        dsk::tile_fp4(m.w2, m.s2, tmp, tmp + wb, dspark::kExperts * kDim, kInterTile, st);
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.w2), tmp, wb, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.s2), tmp + wb, sb, cudaMemcpyDeviceToDevice, st));
+      m.w2_pack288 = pack288;
       dsk::tile_fp8(m.sh_w2, tmp, kDim, kInterTile, st);
       CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.sh_w2), tmp, kDim * kInterTile, cudaMemcpyDeviceToDevice, st));
       CUDA_CHECK(cudaFree(tmp));
@@ -1185,11 +1192,11 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     if (path.rfind("~/", 0) == 0 && getenv("HOME")) path = std::string(getenv("HOME")) + path.substr(1);
     std::vector<float> w(dspark::kCfWords + 1);
     FILE* f = std::fopen(path.c_str(), "rb");
-    const size_t n = f ? std::fread(w.data(), 4, w.size(), f) : 0;
+    const size_t nb = f ? std::fread(w.data(), 1, (size_t)dspark::kCfWords * 4 + 1, f) : 0;
     if (f) std::fclose(f);
-    if (n != (size_t)dspark::kCfWords) die("spec: DSGB10_CF_MLP=%s: %zu words, not %d", path.c_str(), n, dspark::kCfWords);
+    if (nb != (size_t)dspark::kCfWords * 4) die("spec: DSGB10_CF_MLP=%s: %zu bytes, not %zu", path.c_str(), nb, (size_t)dspark::kCfWords * 4);
     uint32_t h = 2166136261u;
-    for (size_t i = 0; i < n * 4; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(w.data())[i]) * 16777619u;
+    for (size_t i = 0; i < nb; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(w.data())[i]) * 16777619u;
     const int dbg = getenv("DSGB10_CF_DBG") ? atoi(getenv("DSGB10_CF_DBG")) : 0;
     sp.draft->enable_cf(w.data(), dbg);
     std::fprintf(stderr, "spec: rank %d: confidence MLP %s (hash %08x, dbg %d) for one-session drafts\n", rank, path.c_str(), h, dbg);
@@ -1401,9 +1408,10 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle h, h_head, h_fb{};
+  cudaGraphConditionalHandle h, h_head, h_fb{}, h_exact{};
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
   const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + neon (greedy + Gumbel + top-p)
   if (cert_bodies > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
   // the step's rows, and the body/head switches' values
@@ -1460,15 +1468,15 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     nodes += k;
   }
   sp.nodes = nodes;
-  // the verdicts (with certified top-p tail check), optional exact fallback If node, then draft pass
+  // the verdicts (with certified top-p tail check), optional exact fallback If node, exact recovery If node, then draft pass
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &hsw_node, nullptr, 1, mode));
   ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows,
-              cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{});
-  std::vector<cudaGraphNode_t> after_samp;
+              cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{},
+              exact_sample_ctx(h_exact, true));
+  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  std::vector<cudaGraphNode_t> after_samp(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   if (cert_bodies > 0) {
-    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-    after_samp.assign(deps, deps + nd);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     cudaGraphNodeParams fbp{};
     fbp.type = cudaGraphNodeTypeConditional;
     fbp.conditional.handle = h_fb;
@@ -1484,10 +1492,22 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kMaxSessRows, this->head, kVocabPart, kDim, logits, chead,
                                   cert.mask, st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, {},
+                exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &fbnode, nullptr, 1, mode));
+    after_samp.assign(1, fbnode);
   }
+  cudaGraphNodeParams ep{};
+  ep.type = cudaGraphNodeTypeConditional;
+  ep.conditional.handle = h_exact;
+  ep.conditional.type = cudaGraphCondTypeIf;
+  ep.conditional.size = 1;
+  cudaGraphNode_t exact_node;
+  CUDA_CHECK(cudaGraphAddNode(&exact_node, g, after_samp.data(), nullptr, after_samp.size(), &ep));
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &exact_node, nullptr, 1, mode));
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
   // the step's session's windows (every entry of its slot table holds its slot)
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
@@ -1567,8 +1587,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle hsw, h_head{}, h_fb{}, hpass;
+  cudaGraphConditionalHandle hsw, h_head{}, h_fb{}, h_exact{}, hpass;
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hsw, g, 0, 0));
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hpass, g, 0, 0));
   // DIAGNOSTICS (the batch graph's first instantiation failed on the ring, 2026-10-13): --bgraph-bodies N
   // captures N switch bodies only; --bgraph-noif runs the entries' accepts without if nodes (every entry's,
@@ -1630,7 +1651,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     } else {
       forward_rows(R, ctx, 0, nullptr, 0);
       ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                  R > kDecodeRows ? kMaxRows : kDecodeRows);
+                  R > kDecodeRows ? kMaxRows : kDecodeRows, {}, exact_sample_ctx(h_exact, true));
     }
     g_xbody = false, g_ctail = false;
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -1666,7 +1687,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       forward_head(R, is_cert, 0, nullptr, 0);
       ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
                   R > kDecodeRows ? kMaxRows : kDecodeRows,
-                  is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{});
+                  is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{},
+                  exact_sample_ctx(h_exact, true));
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
     for (int b = 0; b < pb + xbodies + cert_b; ++b) {
@@ -1695,7 +1717,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, dsk::kLowRows, head, kVocabPart, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+                exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     // branch 2: R = 9..16 exact fallback
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[2], nullptr, nullptr, 0, mode));
@@ -1705,9 +1728,24 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kDecodeRows, head, kVocabPart, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, true);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+                exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     tail.assign(1, fbnode);
+  }
+  // Full-vocab exact 192-bit sampling recovery If node (runs only when any row fails single-exchange certification)
+  {
+    cudaGraphNodeParams ep{};
+    ep.type = cudaGraphNodeTypeConditional;
+    ep.conditional.handle = h_exact;
+    ep.conditional.type = cudaGraphCondTypeIf;
+    ep.conditional.size = 1;
+    cudaGraphNode_t exact_node;
+    CUDA_CHECK(cudaGraphAddNode(&exact_node, g, tail.data(), nullptr, tail.size(), &ep));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+    ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    tail.assign(1, exact_node);
   }
   // copy drafts (spec.h): the entries' accepts and the loop's first chunk; a wide step's carries
   cudaGraphConditionalHandle hw{};

@@ -1532,19 +1532,46 @@ void Model::Impl::ced_keep(int a, int M) {
   }
 }
 
-// The decoder replay: layers 20-39 over [P - 128, P) as a chunk of 128 rows (this rank's 32 from the
-// records of the ranks that ran them), the window truncated at P - 128, the decoder rings rewritten.
-void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps) {
-  NVTX_RANGE("replay P=%d", P);
+// Gather the kReplay=128 encoder records for [s, P) into this rank's local replay rows [0, p.n).
+// v17 Bet 2B: on TP=8, use destination-specific comm::alltoall_rows (6.34 MB vs 50.69 MB allgather).
+void Model::Impl::ced_gather_replay(int s, int P) {
   Prefill& p = *pf;
-  const int s = P - kReplay, M = kReplay;
-#ifdef DSGB10_NVTX
-  g_dump_a = s;
-#endif
+  const int M = kReplay;
   for (int q = s; q < P; ++q)
     if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   p.a_cur = s;
+  if constexpr (kRanks == 8) {
+    if (tp8_ced_a2a() && p.rq * kRanks == kReplay) {
+      // p.ced_gath holds kRanks * kReplay * kCedRow bytes; split into two disjoint kReplay-row stages.
+      uint8_t* send_stage = p.ced_gath;
+      uint8_t* recv_stage = p.ced_gath + (size_t)kReplay * kCedRow;
+      CUDA_CHECK(cudaMemsetAsync(send_stage, 0, (size_t)kReplay * kCedRow, st));
+      for (int idx = 0; idx < kReplay;) {
+        const int cslot = (s + idx) % kReplay;
+        if (p.ced_src[cslot] != rank) {
+          ++idx;
+          continue;
+        }
+        int cnt = 1;
+        while (idx + cnt < kReplay && cslot + cnt < kReplay && p.ced_src[cslot + cnt] == rank) ++cnt;
+        CUDA_CHECK(cudaMemcpyAsync(send_stage + (size_t)idx * kCedRow, p.ced_rows + (size_t)cslot * kCedRow,
+                                   (size_t)cnt * kCedRow, cudaMemcpyDeviceToDevice, st));
+        idx += cnt;
+      }
+      const comm::A2aSeg seg{send_stage, kCedRow, recv_stage, kCedRow, kCedRow};
+      comm::alltoall_rows(ch, &seg, 1, p.rq, st);
+      for (int i = 0; i < p.n;) {
+        const int cslot = (s + p.r0 + i) % kReplay, src = p.ced_src[cslot];
+        int cnt = 1;
+        while (i + cnt < p.n && p.ced_src[(s + p.r0 + i + cnt) % kReplay] == src) ++cnt;
+        ced_copy(p, recv_stage + ((size_t)src * p.rq + i) * kCedRow, i, cnt, false, st);
+        i += cnt;
+      }
+      ops::iota(p.pos, s, M, st);
+      return;
+    }
+  }
   comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
   for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank
     const int slot = (s + p.r0 + i) % kReplay, src = p.ced_src[slot];
@@ -1554,6 +1581,17 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     i += cnt;
   }
   ops::iota(p.pos, s, M, st);
+}
+
+// The decoder replay: layers 20-39 over [P - 128, P) as a chunk of 128 rows (this rank's rows from the
+// records of the ranks that ran them), the window truncated at P - 128, the decoder rings rewritten.
+void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps) {
+  NVTX_RANGE("replay P=%d", P);
+  const int s = P - kReplay, M = kReplay;
+#ifdef DSGB10_NVTX
+  g_dump_a = s;
+#endif
+  ced_gather_replay(s, P);
   for (int L = 20; L < kLayers; ++L) {
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
@@ -1707,7 +1745,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
+    run_sample_eager(kDecodeRows);
     n_steps = n + 1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
@@ -1826,7 +1864,7 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
+    run_sample_eager(kDecodeRows);
     n_steps = n + 1;
     if (outs[seg]) *outs[seg] = n;
   }
@@ -1893,19 +1931,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
 #ifdef DSGB10_NVTX
     g_dump_a = s;
 #endif
-    for (int q = s; q < P; ++q)
-      if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
-    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
-    p.a_cur = s;
-    comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
-    for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank
-      const int cslot = (s + p.r0 + i) % kReplay, src = p.ced_src[cslot];
-      int cnt = 1;
-      while (i + cnt < p.n && cslot + cnt < kReplay && p.ced_src[cslot + cnt] == src) ++cnt;
-      ced_copy(p, p.ced_gath + ((size_t)src * kReplay + cslot) * kCedRow, i, cnt, false, st);
-      i += cnt;
-    }
-    ops::iota(p.pos, s, M, st);
+    ced_gather_replay(s, P);
   }
   for (int L = l0; L < l1; ++L) {
     NVTX_RANGE("rep L%02d", L);
@@ -1935,7 +1961,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
+    run_sample_eager(kDecodeRows);
     n_steps = n + 1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));

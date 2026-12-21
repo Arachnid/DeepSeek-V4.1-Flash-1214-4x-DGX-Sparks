@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "dspark/dspark.h"
+#include "model/v17_flags.h"
 
 #include <string>
 #include <type_traits>
@@ -1558,13 +1559,16 @@ Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
     b.ffn_scale = f.f32(p + "hc_ffn_scale", 3);
     b.gate = f.u8(p + "ffn.gate.weight", kGatePart * kDim * 2), b.gate_bias = f.f32(p + "ffn.gate.bias", kExperts);
     constexpr uint64_t shared = kInterTile * kDim, routed = kExperts * shared;
+    const bool pack288 = (model::kInterTile != model::kInterPart) && model::tp8_w2_pack288();
+    const uint64_t w2_bytes = pack288 ? ((uint64_t)kExperts * kDim * (model::kInterPart / 2)) : (routed / 2);
     b.moe = {f.u8(e + "w1.weight", routed / 2), f.u8(e + "w1.scale", routed / 32),
              f.u8(e + "w3.weight", routed / 2), f.u8(e + "w3.scale", routed / 32),
-             f.u8(e + "w2.weight", routed / 2), f.u8(e + "w2.scale", routed / 32),
+             f.u8(e + "w2.weight", w2_bytes), f.u8(e + "w2.scale", routed / 32),
              f.u8(sh + "w1.weight", shared), f.u8(sh + "w1.scale", shared / 1024),
              f.u8(sh + "w3.weight", shared), f.u8(sh + "w3.scale", shared / 1024),
              f.u8(sh + "w2.weight", shared), f.u8(sh + "w2.scale", shared / 1024)};
     b.moe.experts = kExperts;
+    b.moe.w2_pack288 = false;  // set true by bind_spec() only after tile_fp4_288 tiles the natural bytes
   }
   w.main_proj = f.u8("mtp.0.main_proj.weight", kMainPart * kMainK);
   w.main_proj_s = f.u8("mtp.0.main_proj.scale", kMainPart * kMainK / 1024);

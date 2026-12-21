@@ -167,6 +167,22 @@ void check_plan(const std::string& path, const char* existing) {
   }
   std::printf("expert padding: %.3f GiB per rank on device\n", extra / 1073741824.);
   expect(padded == (kRanks == 8 ? 12 * (model::kLayers + 3) : 0), "main and draft expert padding");
+  int padded288 = 0;
+  uint64_t extra288 = 0;
+  for (const auto& t : plan.tensors) {
+    DeviceTensor d{};
+    d.name = t.name, d.dtype = t.dtype, d.layout = t.layout, d.ndim = int(t.shape.size()), d.bytes = t.bytes;
+    std::copy(t.shape.begin(), t.shape.end(), d.shape);
+    const ExpertPad pad = expert_pad(d, true);
+    if (!pad.rows) continue;
+    ++padded288;
+    extra288 += align_up(pad.bytes()) - align_up(t.bytes);
+  }
+  expect(padded288 == (kRanks == 8 ? 11 * (model::kLayers + 3) : 0), "pack288 skips routed w2.weight padding");
+  if (kRanks == 8) {
+    const uint64_t expected_saved = (40ull * model::kExperts + 3ull * 128ull) * model::kDim * 16ull;
+    expect(extra == extra288 + expected_saved, "pack288 saves exact 1,289,748,480 bytes per rank");
+  }
 }
 
 }  // namespace

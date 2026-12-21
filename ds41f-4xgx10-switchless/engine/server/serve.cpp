@@ -981,6 +981,11 @@ class Server {
   }
 
   void tokens(const Request& rq, const model::SampleOut& o, int row) {
+    if (o.row[row].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) {
+      std::fprintf(stderr, "ERROR: refused to emit uncertified/numerical token for req=%llu (flags=0x%x)\n",
+                   (unsigned long long)rq.h.req_id, o.row[row].flags);
+      return;
+    }
     const bool lp = rq.h.flags & fe::kFlagLogprobs;
     const int nt = lp ? std::min<int>({(int)rq.h.n_top_logprobs, model::ops::kTopLogprobs, o.n_top}) : 0;
     const fe::TokensHeader t{rq.h.req_id, 1, (lp ? fe::kTokLogprobs : 0u) | (nt ? fe::kTokTop : 0u)};
@@ -1608,13 +1613,13 @@ class Server {
       if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = 0;
       if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = 0;
       m_.drain();
-      if (k0 != ~0ull && (r1.first.row[0].flags & model::ops::kSampNumerical)) {
-        std::fprintf(stderr, "ERROR: numerical corruption in paired terminal sample req=%llu\n", (unsigned long long)f1.rq.h.req_id);
-        owner_.cancelled = true;
+      if (k0 != ~0ull && (r1.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+        std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
+                     (unsigned long long)f1.rq.h.req_id, r1.first.row[0].flags);
       }
-      if (k1 != ~0ull && (r2.first.row[0].flags & model::ops::kSampNumerical)) {
-        std::fprintf(stderr, "ERROR: numerical corruption in paired terminal sample req=%llu\n", (unsigned long long)f2.rq.h.req_id);
-        owner_.cancelled2 = true;
+      if (k1 != ~0ull && (r2.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+        std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
+                     (unsigned long long)f2.rq.h.req_id, r2.first.row[0].flags);
       }
     }
     if (sl_trace) {
@@ -1986,6 +1991,19 @@ class Server {
     }
 
     // ---- the token, the next to feed; then the last chunk's tail drains
+    if (r.first.row[r.first_row].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) {
+      std::fprintf(stderr, "ERROR: uncertified/numerical first token for req=%llu (flags=0x%x); aborting request\n",
+                   (unsigned long long)f.rq.h.req_id, r.first.row[r.first_row].flags);
+      drain();
+      if (r.end_snap && !r.replay_done) {
+        Cmd c{};
+        c.op = kCmdState;
+        c.slot = s;
+        c.ops[c.n_ops++] = {kStDropSnap, S->h, n, 0};
+        issue(c);
+      }
+      return ended(f, fe::kError);
+    }
     const int32_t tok0 = r.first.row[r.first_row].token;
     tokens(f.rq, r.first, r.first_row);
     f.last_token_enqueue_s = now_s();
@@ -2515,6 +2533,7 @@ class Server {
       if (count < 1 || count > model::kMaxRows) return false;
       int32_t tmp[model::kMaxRows];
       for (int j = 0; j < count; ++j) {
+        if (o.row[row0 + j].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) return false;
         const int32_t t = o.row[row0 + j].token;
         if (stop_id(f, t)) return false;
         tmp[j] = t;

@@ -1,5 +1,6 @@
-// Adversarial unit test for ExactSum192 + 8-bit distributed radix selection over 4 sharded ranks
-// (129,280 vocab = 4 x 32,320) covering flat, tied, single-rank, K > 256, and top_p edge cases.
+// Adversarial unit test for ExactSum192 + exact 190-bit integer thresholds + 8-bit distributed radix
+// selection over sharded ranks (129,280 vocab = kRanks x kVocabPart) covering flat, tied, M=2^24
+// cancellation, ±0.0 canonicalization, K > 64 / K > 512, and top_p / uniform CDF edge cases.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -7,19 +8,25 @@
 #include <cstdlib>
 #include <vector>
 
+#include "model/config.h"
 #include "model/sample_exact.cuh"
 
-static constexpr int kRanks = 4;
-static constexpr int kPart = 32320;
-static constexpr int kVocab = kRanks * kPart;
+static constexpr int kR = model::kRanks;
+static constexpr int kPart = model::kVocabPart;
+static constexpr int kVocab = model::kVocab;
 
 struct Tok {
   float logit;
   uint32_t id;
 };
 
+static bool tok_better(const Tok& a, const Tok& b) {
+  if (a.logit != b.logit) return a.logit > b.logit;
+  return a.id < b.id;
+}
+
 // Reference exact CPU oracle: sort by (descending logit, ascending id), compute ExactSum192 over top-K,
-// find smallest prefix whose exact mass >= top_p * Z_K.
+// find smallest prefix whose exact integer mass satisfies exact_ge(cum, top_p, Z_K).
 static int oracle_nucleus_count(const std::vector<float>& logits, float T, int top_k, float top_p,
                                 uint64_t& out_boundary_key) {
   std::vector<Tok> all(kVocab);
@@ -28,53 +35,53 @@ static int oracle_nucleus_count(const std::vector<float>& logits, float T, int t
     all[i] = {logits[i], (uint32_t)i};
     if (logits[i] > M) M = logits[i];
   }
-  std::sort(all.begin(), all.end(), [](const Tok& a, const Tok& b) {
-    if (a.logit != b.logit) return a.logit > b.logit;
-    return a.id < b.id;
-  });
-  int K = (top_k > 0 && top_k < kVocab) ? top_k : kVocab;
-  float invT = 1.f / T;
-  ops::ExactSum192 Zk;
+  std::sort(all.begin(), all.end(), tok_better);
+  const int K = (top_k > 0 && top_k < kVocab) ? top_k : kVocab;
+  const float invT = 1.f / T;
+  model::ops::ExactSum192 Zk;
   for (int i = 0; i < K; ++i) Zk.add_f32_unit(expf((all[i].logit - M) * invT));
-  double thresh = (double)top_p * Zk.to_double();
   if (top_p >= 1.f) {
-    out_boundary_key = ops::make_desc_key(all[K - 1].logit, all[K - 1].id);
+    out_boundary_key = model::ops::make_desc_key(all[K - 1].logit, all[K - 1].id);
     return K;
   }
-  ops::ExactSum192 cum;
+  if (!(top_p > 0.f)) {
+    out_boundary_key = model::ops::make_desc_key(all[0].logit, all[0].id);
+    return 1;
+  }
+  model::ops::ExactSum192 cum;
   for (int i = 0; i < K; ++i) {
     cum.add_f32_unit(expf((all[i].logit - M) * invT));
-    if (cum.to_double() >= thresh) {
-      out_boundary_key = ops::make_desc_key(all[i].logit, all[i].id);
+    if (model::ops::exact_ge(cum, top_p, Zk)) {
+      out_boundary_key = model::ops::make_desc_key(all[i].logit, all[i].id);
       return i + 1;
     }
   }
-  out_boundary_key = ops::make_desc_key(all[K - 1].logit, all[K - 1].id);
+  out_boundary_key = model::ops::make_desc_key(all[K - 1].logit, all[K - 1].id);
   return K;
 }
 
-// 8-bit distributed radix selector (simulating 4 independent rank shards exchanging 256-bin histograms).
+// 8-bit distributed radix selector using exact 190-bit integer thresholds.
 static int radix_nucleus_count(const std::vector<float>& logits, float T, int top_k, float top_p,
                                uint64_t& out_boundary_key) {
   float M = -INFINITY;
+  int Mi = 0;
   for (int i = 0; i < kVocab; ++i)
-    if (logits[i] > M) M = logits[i];
-  float invT = 1.f / T;
+    if (logits[i] > M) M = logits[i], Mi = i;
+  const float invT = 1.f / T;
 
-  // Step 1: if top_k > 0 && top_k < kVocab, find exact K-th key via 8-bit radix passes
   uint64_t k_bound = ~0ull;
-  int K = (top_k > 0 && top_k < kVocab) ? top_k : kVocab;
+  const int K = (top_k > 0 && top_k < kVocab) ? top_k : kVocab;
   if (K < kVocab) {
     uint64_t prefix = 0;
     int rem = K;
     for (int pass = 7; pass >= 0; --pass) {
-      int shift = pass * 8;
-      uint64_t mask = (pass == 7) ? 0ull : (~0ull << (shift + 8));
+      const int shift = pass * 8;
+      const uint64_t mask = (pass == 7) ? 0ull : (~0ull << (shift + 8));
       int hist[256] = {};
-      for (int r = 0; r < kRanks; ++r) {
-        int base = r * kPart;
+      for (int r = 0; r < kR; ++r) {
+        const int base = r * kPart;
         for (int j = 0; j < kPart; ++j) {
-          uint64_t key = ops::make_desc_key(logits[base + j], (uint32_t)(base + j));
+          const uint64_t key = model::ops::make_desc_key(logits[base + j], (uint32_t)(base + j));
           if ((key & mask) == prefix) hist[(key >> shift) & 0xffu]++;
         }
       }
@@ -91,13 +98,12 @@ static int radix_nucleus_count(const std::vector<float>& logits, float T, int to
     k_bound = prefix;
   }
 
-  // Step 2: compute exact Z_K across the 4 ranks using ExactSum192 (order-independent!)
-  ops::ExactSum192 Zk;
-  for (int r = 0; r < kRanks; ++r) {
-    ops::ExactSum192 local_z;
-    int base = r * kPart;
+  model::ops::ExactSum192 Zk;
+  for (int r = 0; r < kR; ++r) {
+    model::ops::ExactSum192 local_z;
+    const int base = r * kPart;
     for (int j = 0; j < kPart; ++j) {
-      uint64_t key = ops::make_desc_key(logits[base + j], (uint32_t)(base + j));
+      const uint64_t key = model::ops::make_desc_key(logits[base + j], (uint32_t)(base + j));
       if (key <= k_bound) local_z.add_f32_unit(expf((logits[base + j] - M) * invT));
     }
     Zk.add(local_z);
@@ -106,39 +112,44 @@ static int radix_nucleus_count(const std::vector<float>& logits, float T, int to
     out_boundary_key = k_bound;
     return K;
   }
+  if (!(top_p > 0.f)) {
+    out_boundary_key = model::ops::make_desc_key(M, (uint32_t)Mi);
+    return 1;
+  }
 
-  // Step 3: 8-bit radix descent by exact mass to locate exact top_p boundary key
-  double thresh = (double)top_p * Zk.to_double();
   uint64_t prefix = 0;
-  ops::ExactSum192 acc;
+  model::ops::ExactSum192 acc;
   int count = 0;
   for (int pass = 7; pass >= 0; --pass) {
-    int shift = pass * 8;
-    uint64_t mask = (pass == 7) ? 0ull : (~0ull << (shift + 8));
-    ops::ExactSum192 bmass[256];
+    const int shift = pass * 8;
+    const uint64_t mask = (pass == 7) ? 0ull : (~0ull << (shift + 8));
+    model::ops::ExactSum192 bmass[256];
     int bcnt[256] = {};
-    for (int r = 0; r < kRanks; ++r) {
-      int base = r * kPart;
+    for (int r = 0; r < kR; ++r) {
+      const int base = r * kPart;
       for (int j = 0; j < kPart; ++j) {
-        uint64_t key = ops::make_desc_key(logits[base + j], (uint32_t)(base + j));
+        const uint64_t key = model::ops::make_desc_key(logits[base + j], (uint32_t)(base + j));
         if (key <= k_bound && (key & mask) == prefix) {
-          int bin = (int)((key >> shift) & 0xffu);
+          const int bin = (int)((key >> shift) & 0xffu);
           bmass[bin].add_f32_unit(expf((logits[base + j] - M) * invT));
           bcnt[bin]++;
         }
       }
     }
-    int chosen = 255;
+    int chosen = -1, last_ne = 0;
     for (int b = 0; b < 256; ++b) {
-      ops::ExactSum192 cand = acc;
+      if (bcnt[b] == 0) continue;
+      last_ne = b;
+      model::ops::ExactSum192 cand = acc;
       cand.add(bmass[b]);
-      if (cand.to_double() >= thresh) {
+      if (model::ops::exact_ge(cand, top_p, Zk)) {
         chosen = b;
         break;
       }
       acc = cand;
       count += bcnt[b];
     }
+    if (chosen < 0) chosen = last_ne;
     prefix |= ((uint64_t)chosen << shift);
   }
   out_boundary_key = prefix;
@@ -146,6 +157,30 @@ static int radix_nucleus_count(const std::vector<float>& logits, float T, int to
 }
 
 int main() {
+  int fails = 0;
+
+  // Test 1: -0.0f canonicalization matches better()
+  {
+    const uint64_t k_neg0 = model::ops::make_desc_key(-0.0f, 10u);
+    const uint64_t k_pos0 = model::ops::make_desc_key(+0.0f, 20u);
+    const bool ok = (k_neg0 < k_pos0) && (model::ops::f32_to_desc_u32(-0.0f) == model::ops::f32_to_desc_u32(+0.0f));
+    printf("[%s] signed_zero_canon      k(-0,10)<k(+0,20)=%d\n", ok ? "PASS" : "FAIL", (int)ok);
+    if (!ok) fails++;
+  }
+
+  // Test 2: Exact 190-bit integer tie / subnormal boundary
+  {
+    model::ops::ExactSum192 Z{}, C{};
+    Z.add_f32_unit(1.0f);
+    Z.add_f32_unit(1.0f);
+    C.add_f32_unit(1.0f);
+    const bool ok = model::ops::exact_ge(C, 0.5f, Z) && !model::ops::exact_gt(C, 0.5f, Z) &&
+                    !model::ops::exact_ge(C, std::nextafter(0.5f, 1.0f), Z) &&
+                    model::ops::exact_gt(C, std::nextafter(0.5f, 0.0f), Z);
+    printf("[%s] exact190_half_boundary ok=%d\n", ok ? "PASS" : "FAIL", (int)ok);
+    if (!ok) fails++;
+  }
+
   struct Case {
     const char* name;
     float T;
@@ -153,18 +188,21 @@ int main() {
     float P;
   };
   Case cases[] = {
-      {"flat_4_spikes_p95", 1.0f, 0, 0.95f},       // Codex counterexample: 122,816 tokens in nucleus!
-      {"all_equal_p95", 1.0f, 0, 0.95f},           // All 129,280 logits identical
-      {"tied_k257_p10", 0.7f, 257, 1.0f},          // K > 256 boundary
-      {"tied_k4096_p90", 1.0f, 4096, 0.90f},       // Combined large K + top_p
-      {"single_rank_hot_p99", 0.7f, 512, 0.99f},   // Concentrated mass on rank 2
+      {"flat_spikes_p95", 1.0f, 0, 0.95f},
+      {"all_equal_p95", 1.0f, 0, 0.95f},
+      {"tied_k257_p10", 0.7f, 257, 1.0f},
+      {"tied_k4096_p90", 1.0f, 4096, 0.90f},
+      {"single_rank_hot_p99", 0.7f, 512, 0.99f},
+      {"large_M_2p24_2ties", 1.0f, 0, 0.95f},     // Codex M=2^24 cancellation counterexample: must give nucleus=2!
+      {"signed_zero_70ties_sub", 1.0f, 0, 0.50f}, // Mix of -0.0f/+0.0f + subnormal tail (-100): exact 192-bit -> 36!
+      {"signed_zero_70ties_zero", 1.0f, 0, 0.50f},// Mix of -0.0f/+0.0f + zero tail (-1000): exact 192-bit -> 35!
+      {"k600_overflow_p80", 1.0f, 600, 0.80f},    // K > 512 (exceeds 8 * 64 candidates)
   };
 
-  int fails = 0;
-  for (int ci = 0; ci < 5; ++ci) {
+  for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ++ci) {
     std::vector<float> logits(kVocab, 0.f);
     if (ci == 0) {
-      for (int r = 0; r < kRanks; ++r) logits[r * kPart + 7] = 1.0f;
+      for (int r = 0; r < kR; ++r) logits[r * kPart + 7] = 1.0f;
     } else if (ci == 1) {
       std::fill(logits.begin(), logits.end(), 3.5f);
     } else if (ci == 2 || ci == 3) {
@@ -172,13 +210,29 @@ int main() {
     } else if (ci == 4) {
       for (int i = 0; i < kVocab; ++i) logits[i] = -5.f;
       for (int j = 0; j < 600; ++j) logits[2 * kPart + j] = 2.0f - 0.003f * j;
+    } else if (ci == 5) {
+      std::fill(logits.begin(), logits.end(), 0.f);
+      logits[13] = 16777216.0f;            // 2^24
+      logits[kPart + 42] = 16777216.0f;    // 2^24 (2 equal top logits!)
+    } else if (ci == 6) {
+      std::fill(logits.begin(), logits.end(), -100.f);
+      for (int j = 0; j < 70; ++j) logits[j * 1000] = (j & 1) ? -0.0f : +0.0f;
+    } else if (ci == 7) {
+      std::fill(logits.begin(), logits.end(), -1000.f);
+      for (int j = 0; j < 70; ++j) logits[j * 1000] = (j & 1) ? -0.0f : +0.0f;
+    } else if (ci == 8) {
+      for (int i = 0; i < kVocab; ++i) logits[i] = -20.f;
+      for (int j = 0; j < 700; ++j) logits[j * 100] = 5.0f - 0.0005f * j;
     }
     uint64_t ok_key = 0, rk_key = 0;
-    int ok_n = oracle_nucleus_count(logits, cases[ci].T, cases[ci].K, cases[ci].P, ok_key);
-    int rk_n = radix_nucleus_count(logits, cases[ci].T, cases[ci].K, cases[ci].P, rk_key);
+    const int ok_n = oracle_nucleus_count(logits, cases[ci].T, cases[ci].K, cases[ci].P, ok_key);
+    const int rk_n = radix_nucleus_count(logits, cases[ci].T, cases[ci].K, cases[ci].P, rk_key);
     bool pass = (ok_n == rk_n && ok_key == rk_key);
+    if (ci == 5 && ok_n != 2) pass = false;  // M=2^24 2-tie MUST keep 2 tokens!
+    if (ci == 6 && ok_n != 36) pass = false; // 70 ties + 129,210 subnormals (-100) at p=0.50 -> 36!
+    if (ci == 7 && ok_n != 35) pass = false; // 70 ties + zero tail (-1000) at p=0.50 -> 35!
     printf("[%s] %-22s K=%-5d P=%.2f -> oracle=%d radix=%d key_match=%d\n",
-           pass ? "PASS" : "FAIL", cases[ci].name, cases[ci].K, cases[ci].P, ok_n, rk_n, ok_key == rk_key);
+           pass ? "PASS" : "FAIL", cases[ci].name, cases[ci].K, cases[ci].P, ok_n, rk_n, (int)(ok_key == rk_key));
     if (!pass) fails++;
   }
   return fails == 0 ? 0 : 1;

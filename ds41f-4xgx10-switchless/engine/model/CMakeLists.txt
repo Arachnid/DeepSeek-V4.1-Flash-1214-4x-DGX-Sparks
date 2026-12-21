@@ -12,6 +12,10 @@ set_source_files_properties(tests/spec_batch_test.cu PROPERTIES LANGUAGE CXX)
 add_executable(spec_batch_test tests/spec_batch_test.cu)
 target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
+set_source_files_properties(tests/sample_exact_test.cu PROPERTIES LANGUAGE CXX)
+add_executable(sample_exact_test tests/sample_exact_test.cu)
+target_include_directories(sample_exact_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+
 # Profiling builds (-DDSGB10_NVTX=ON): NVTX ranges per turn, chunk, layer and part for nsys (model/nvtx.h),
 # and DSGB10_ROUTE_DUMP (model/prefill.cu). The ranges cost nothing without a profiler attached.
 option(DSGB10_NVTX "NVTX ranges in the model and the server, for nsys" OFF)

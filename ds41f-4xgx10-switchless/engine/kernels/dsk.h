@@ -233,6 +233,9 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* 
 // [N][K/32] -> wt [N/16][K/64][32 lanes][16 B], st [N/16][K/64][8][4 B]. Lane (g, t) of a 16-row
 // tile holds, per 64 k-values, the 8 values k = 8t..8t+7 of blocks 2p and 2p+1 for rows g and g+8.
 void tile_fp4(const uint8_t* w, const uint8_t* s, uint8_t* wt, uint8_t* st, int N, int K, cudaStream_t stream);
+// TP=8 native-288 packed routed W2 tiling: natural w [N][144] (K_nat = 288) and padded s [N][10] (K = 320) ->
+// wt [N/16][2304 B] (4 full 512 B panels + 1 packed 256 B uint2 tail panel) and st [N/16][5][8][4 B].
+void tile_fp4_288(const uint8_t* w, const uint8_t* s, uint8_t* wt, uint8_t* st, int N, cudaStream_t stream);
 
 // The 1-bit code of a tiled (L3) expert scale tensor, made at load time by scale_code: nearly every
 // block scale of a layer's experts is one of two neighbours {b, b + 1}, so per 32-scale group (a tile's
@@ -264,6 +267,7 @@ struct MoeWeights {
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
   int experts = 0;  // decode requires the allocated stack depth, independent of bitmap capacity
+  bool w2_pack288 = false;  // TP=8 routed w2 stored in native-288 2,304 B/tile packed layout
 };
 
 struct MoeCfg {

@@ -184,8 +184,10 @@ struct SpecState {
 // Certified-head top-p tail verification context passed to sample() when DSGB10_CERT runs on T > 0 top-p rows.
 struct CertSample {
   const uint32_t* active = nullptr;   // device flag: 1 if cert_head ran on this step
-  const float* clog = nullptr;        // coarse FP8 logits [R][kVocabPart]
-  const float* B = nullptr;           // per-row error bound [kVocabPart]
+  const float* clog = nullptr;        // coarse FP8/FP4 logits [R][kVocabPart]
+  const float* B = nullptr;           // per-row FP8 error bound [kVocabPart]
+  const float* B4 = nullptr;          // per-row FP4 error bound [kVocabPart] (when R <= fp4_max_r)
+  int fp4_max_r = 0;                  // max R using FP4 coarse head (matches cert_head runtime selection)
   const float* xn = nullptr;          // per-row hidden norm bound [R]
   const uint8_t* mask = nullptr;      // surviving 16-row CTA mask [kVocabPart/16]
   const comm::ArgMax* gcand = nullptr;// global lower bound M_lo per row
@@ -196,10 +198,28 @@ struct CertSample {
   bool fb_switch = false;             // false: If handle (0/1); true: Switch handle (0=skip, 1=r8, 2=r16)
 };
 
+// Exact full-vocab sampling recovery context passed to sample() and sample_exact_recover().
+// When any row's single-exchange boundary certificate cannot provably match the exact 192-bit
+// full-vocab oracle (or top-logprobs overflows the candidate window), sample() flags the row in
+// mask, sets h_exact = 1 without mutating SpecState or publishing o.seq, and sample_exact_recover()
+// gathers the flagged rows into lgath and finalizes the step with 0 kSampApprox publications.
+struct ExactSample {
+  uint64_t* mask = nullptr;           // device 64-bit bitmap of flagged rows in [0, kMaxRows)
+  uint32_t* ctl_save = nullptr;       // device scratch preserving s_ctl for deferred finalization
+  uint64_t* stats = nullptr;          // optional device counter incremented on recovery
+  cudaGraphConditionalHandle h_exact{};
+  bool has_hexact = false;
+};
+
 // kLowRows, a batch graph's kMaxRows).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
-            int max_rows = kDecodeRows, CertSample cert = {});
+            int max_rows = kDecodeRows, CertSample cert = {}, ExactSample exact = {});
+
+// Full-vocab exact 192-bit recovery for rows flagged in exact.mask; gathers flagged rows into lgath
+// (at least kVocab floats), recomputes exact top-k / top-p / top-logprobs, and finalizes the step.
+void sample_exact_recover(const comm::DevChannel& ch, const float* logits, float* lgath, const StepIn* in,
+                          SampleOut* outs, int32_t* fb, SpecState* ss, ExactSample exact, cudaStream_t s);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);

@@ -131,6 +131,7 @@
 #include "model/attic.h"
 #include "model/model.h"
 #include "model/spec_batch.h"
+#include "model/v17_flags.h"
 #include "server/cmd.h"
 #include "server/copy.h"
 #include "server/golden.h"
@@ -561,6 +562,30 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
     const char* v = std::getenv(name);
     return v ? std::atoi(v) : fallback;
   };
+  auto env_hash = [](const char* name) -> double {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return 0.0;
+    uint32_t h = 2166136261u;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p; ++p) h = (h ^ *p) * 16777619u;
+    return (double)h;
+  };
+  auto cf_mlp_hash = [&]() -> double {
+    const char* cf = std::getenv("DSGB10_CF_MLP");
+    if (!cf || !*cf) return 0.0;
+    std::string path = cf;
+    if (path.rfind("~/", 0) == 0 && std::getenv("HOME")) path = std::string(std::getenv("HOME")) + path.substr(1);
+    std::vector<uint8_t> buf((size_t)dspark::kCfWords * 4 + 1);
+    FILE* f = std::fopen(path.c_str(), "rb");
+    const size_t nb = f ? std::fread(buf.data(), 1, buf.size(), f) : 0;
+    if (f) std::fclose(f);
+    if (nb != (size_t)dspark::kCfWords * 4) {
+      if (a.spec) die("rank %d: DSGB10_CF_MLP=%s: %zu bytes, not %zu", ring.rank(), path.c_str(), nb, (size_t)dspark::kCfWords * 4);
+      return -1.0;
+    }
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < nb; ++i) h = (h ^ buf[i]) * 16777619u;
+    return (double)h;
+  };
   auto wide_cost = [&](int idx) -> double {
     double wc[4] = {0.0, 0.0, 0.0, 0.0};
     if (const char* e = std::getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%lf,%lf,%lf,%lf", &wc[0], &wc[1], &wc[2], &wc[3]);
@@ -575,7 +600,7 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
       {"spec", a.spec}, {"slots", a.slots}, {"draft_rows", dspark::draft_rows()},
       {"draft_rows_batch", dspark::draft_rows_batch()}, {"TP8_COST", model::batch_tp8_cost_on() ? 1.0 : 0.0},
       {"BATCH_COST_FP", (double)model::batch_cost_fingerprint()}, {"BATCH_LAM_MAX", model::batch_lambda_max()},
-      {"WIDE_S", (double)model::batch_wide_min_sessions()}, {"WIDE_SMIN", (double)integer("DSGB10_WIDE_SMIN", 0)},
+      {"WIDE_S", (double)model::batch_wide_min_sessions()}, {"WIDE_SMIN", number("DSGB10_WIDE_SMIN", 0)},
       {"WIDE_COST0", wide_cost(0)}, {"WIDE_COST1", wide_cost(1)},
       {"WIDE_COST2", wide_cost(2)}, {"WIDE_COST3", wide_cost(3)},
       {"PAUSE_DRAIN", integer("DSGB10_PAUSE_DRAIN", 1) != 0 ? 1.0 : 0.0},
@@ -595,7 +620,23 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
       {"SOLO_NET", integer("DSGB10_SOLO_NET", 1)}, {"SOLO_LAMBDA_SCALE", number("DSGB10_SOLO_LAMBDA_SCALE", 0.95)},
       {"BATCH_GATE", integer("DSGB10_BATCH_GATE", 1) != 0}, {"BATCH_GLOBAL", integer("DSGB10_BATCH_GLOBAL", 2)},
       {"BATCH_ALLOC_V7", integer("DSGB10_BATCH_ALLOC_V7", 1) != 0},
-      {"BATCH_LAM_SCALE", number("DSGB10_BATCH_LAM_SCALE", 1)}, {"BATCH_DC", number("DSGB10_BATCH_DC", 2.5)}};
+      {"BATCH_LAM_SCALE", number("DSGB10_BATCH_LAM_SCALE", 1)}, {"BATCH_DC", number("DSGB10_BATCH_DC", 2.5)},
+      {"GSAMPLE", (double)model::gsample_mode()},
+      {"GCOUPLE_HASH", env_hash("DSGB10_GCOUPLE")},
+      {"TOP2_HASH", env_hash("DSGB10_TOP2")},
+      {"CF_MLP_HASH", cf_mlp_hash()},
+      {"DOWN_GEOM_HASH", env_hash("DSGB10_DOWN_GEOM")},
+      {"DRAFT_DYN", (double)integer("DSGB10_DRAFT_DYN", 0)},
+      {"DRAFT_LO", (double)integer("DSGB10_DRAFT_LO", dspark::kDraftModel)},
+      {"CERT", (double)(integer("DSGB10_CERT", 0) != 0)},
+      {"CERT_FP4", (double)integer("DSGB10_CERT_FP4", 0)},
+      {"CERT_BSCALE", number("DSGB10_CERT_BSCALE", 1.0)},
+      {"CERT_DELTA", number("DSGB10_CERT_DELTA", 10.5)},
+      {"CERT_FORCE", (double)integer("DSGB10_CERT_FORCE", 0)},
+      {"CERT_REUSE_HFIN", (double)(integer("DSGB10_CERT_REUSE_HFIN", 1) != 0)},
+      {"head_raw", (double)(a.head_raw ? 1 : 0)},
+      {"DOWN_RG32", (double)(integer("DSGB10_DOWN_RG32", 1) != 0)},
+      {"V17_FLAGS", (double)model::v17_config_flags()}};
   double mine[std::size(fields)], all[comm::kRanks][std::size(fields)];
   for (size_t i = 0; i < std::size(fields); ++i) mine[i] = fields[i].second;
   ring.allgather_host(mine, all, sizeof mine);
@@ -738,16 +779,16 @@ int main(int argc, char** argv) {
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
     for (int r = 1; r < comm::kRanks; ++r) {
       if (std::memcmp(&all_cfg[0], &all_cfg[r], sizeof my_cfg) != 0)
-        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u; "
-            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u)",
+        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x; "
+            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x)",
             a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
             all_cfg[0].fuse_mask, all_cfg[0].attn_elide, all_cfg[0].draft_bulk_ffn, all_cfg[0].draft_bulk_attn,
             all_cfg[0].pf_toa, all_cfg[0].wide_rows, all_cfg[0].channel_cap, all_cfg[0].pf_segment,
-            all_cfg[0].verified_publish, all_cfg[0].pf_layout_flags, all_cfg[0].ag_piece, r, all_cfg[r].wide_ar,
-            all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn, all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask,
-            all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn, all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa,
-            all_cfg[r].wide_rows, all_cfg[r].channel_cap, all_cfg[r].pf_segment, all_cfg[r].verified_publish,
-            all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece);
+            all_cfg[0].verified_publish, all_cfg[0].pf_layout_flags, all_cfg[0].ag_piece, all_cfg[0].v17_flags, r,
+            all_cfg[r].wide_ar, all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn, all_cfg[r].bulk_min_attn,
+            all_cfg[r].fuse_mask, all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn, all_cfg[r].draft_bulk_attn,
+            all_cfg[r].pf_toa, all_cfg[r].wide_rows, all_cfg[r].channel_cap, all_cfg[r].pf_segment,
+            all_cfg[r].verified_publish, all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece, all_cfg[r].v17_flags);
     }
   }
   check_copy_config(ring, a);
@@ -798,6 +839,17 @@ int main(int argc, char** argv) {
     std::printf("rank %d: the head coded in %.2f s: %.1f MB in place of %.1f (%d tiles raw)\n", a.rank, now_s() - t1,
                 hb / 1e6, (double)model::kVocabPart * model::kDim * 2 / 1e6, raw);
   }
+  // Post-binding capability agreement (head_coded, cert.on, exact sampler contract) BEFORE graph capture.
+  {
+    const uint32_t mine = m.post_bind_flags();
+    uint32_t all[comm::kRanks] = {};
+    ring.allgather_host(&mine, all, sizeof mine);
+    for (int r = 1; r < comm::kRanks; ++r) {
+      if (all[r] != all[0])
+        die("rank %d: post-bind capability mismatch (rank 0 0x%x, rank %d 0x%x; head_coded/cert must agree across ranks)",
+            a.rank, all[0], r, all[r]);
+    }
+  }
   // 4. Engram
   std::unique_ptr<engram::HashMap> emap;
   std::unique_ptr<engram::Store> store;
@@ -839,6 +891,7 @@ int main(int argc, char** argv) {
   const std::string disk_tag = a.disk_tag.empty() ? "" : "." + a.disk_tag;
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   if (a.mode == "serve") {
+    m.prepare_sample_graphs();
     if (a.spec) m.spec_graphs();
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's

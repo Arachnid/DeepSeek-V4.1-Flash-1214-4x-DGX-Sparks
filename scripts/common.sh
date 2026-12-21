@@ -14,7 +14,9 @@ fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
 load_config() {
   local saved_vars=(
     TP_RANKS ENGINE_BUILD_DIR ENGRAM_RAM WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
-    DSGB10_V16 DSGB10_AR_FUSE_RS DSGB10_AR_BULK DSGB10_DRAFT_AR_BULK DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A
+    DSGB10_V16 DSGB10_V17 DSGB10_TP8_W2_PACK288 DSGB10_TP8_PF_UP9 DSGB10_TP8_CED_A2A DSGB10_TP8_DOWN_RG56
+    DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 DSGB10_L2PF DSGB10_DRAFT_MAXB DSGB10_DOWN_RG32
+    DSGB10_AR_FUSE_RS DSGB10_AR_BULK DSGB10_DRAFT_AR_BULK DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A
     DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM PREFILL_ROWS DSGB10_PF_DMR_RSB DSGB10_PF_UP96 DSGB10_PF_LDSM_A
     DSGB10_PF_W2_DMR DSGB10_PF_AB_FFN DSGB10_PF_AB_WOB3 DSGB10_PF_AB_WO DSGB10_PF_AB_WO_K0 DSGB10_PF_AB_4K
     DSGB10_PF_WOA_FP8 DSGB10_PF_WOA_PQ DSGB10_PF_ATTN64 DSGB10_PF_SUM4_FUSE
@@ -587,7 +589,9 @@ build_service_env() {
       [[ -z ${DSGB10_TP8_COST:-} ]] || eargs+=" --setenv DSGB10_TP8_COST=${DSGB10_TP8_COST}"
     fi
     eargs+=" --setenv DSGB10_PF_DMR_RSB=${DSGB10_PF_DMR_RSB:-6}"
-    for knob in DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL \
+    for knob in DSGB10_V17 DSGB10_TP8_W2_PACK288 DSGB10_TP8_PF_UP9 DSGB10_TP8_CED_A2A \
+                DSGB10_TP8_DOWN_RG56 DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 \
+                DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL \
                 DSGB10_PF_UP96 DSGB10_PF_LDSM_A DSGB10_PF_SWA_BOUNDARY_AG; do
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
@@ -599,12 +603,12 @@ build_service_env() {
               DSGB10_PF_WOA_FP8 DSGB10_PF_WOA_PQ DSGB10_PF_ATTN64 DSGB10_PF_SUM4_FUSE \
               DSGB10_AR_BULK DSGB10_DRAFT_AR_BULK DSGB10_WIDE_S DSGB10_WIDE_SMIN \
               DSGB10_PAUSE_DRAIN DSGB10_DSPARK_SKIP_ZERO DSGB10_BATCH_MAX_STEP_US \
-              DSGB10_CF_GUMBEL_MLP DSGB10_PF_PROFILE; do
+              DSGB10_CF_GUMBEL_MLP DSGB10_DOWN_RG32 DSGB10_PF_PROFILE; do
     [[ "${!knob+x}" == x ]] && eargs+=" --setenv $knob=${!knob}"
   done
-  eargs+=" --setenv DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
+  eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
   eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560 --prefill-rows $prefill_rows --ring-cap 16777216"
-  eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=4"
+  eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=${DSGB10_DRAFT_MAXB:-4}"
   eargs+=" --setenv DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
   eargs+=" --setenv DSGB10_REUSE_EXACT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_GATE_SEP=1"
   if [[ "$GSAMPLE" != 0 ]]; then

@@ -1,6 +1,7 @@
 // The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
 #pragma once
 #include "model/impl.h"
+#include "model/v17_flags.h"
 
 namespace model::detail {
 

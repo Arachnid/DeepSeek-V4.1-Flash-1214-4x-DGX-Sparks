@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "model/config.h"
+#include "model/v17_flags.h"
 #include "weights/io.h"
 
 namespace dsw {
@@ -70,7 +71,7 @@ const DeviceTensor& WeightFile::operator[](const std::string& name) const {
   return *t;
 }
 
-ExpertPad expert_pad(const DeviceTensor& t) {
+ExpertPad expert_pad(const DeviceTensor& t, bool pack_w2_288) {
   if constexpr (model::kInterTile == model::kInterPart) return {};
   const bool shared = t.name.find(".ffn.shared_experts.w") != std::string::npos;
   if (!shared && t.name.find(".ffn.experts.w") == std::string::npos) return {};
@@ -81,11 +82,17 @@ ExpertPad expert_pad(const DeviceTensor& t) {
   // W1/W3 contain complete 16-row tiles, so extend each expert as a unit.
   // For W2 extend each output row separately, including the scale rows.
   const size_t rows = (shared ? 1 : size_t(t.shape[0])) * (down ? model::kDim / (shared && scale ? 32 : 1) : 1);
+  const size_t k_cols = down ? 1 : (scale ? (model::kDim / 32) : (shared ? model::kDim : (model::kDim / 2)));
+  const size_t expected_width = (size_t)(model::kInterPart / block) * k_cols;
   if (t.ndim != (shared ? 2 : 3) || t.shape[axis] != model::kInterPart / block ||
-      (down && t.layout != Layout::Natural) || !rows || t.bytes % rows || (t.bytes / rows) % (model::kInterPart / block))
-    die("%s: incompatible expert geometry", t.name.c_str());
-  const size_t width = t.bytes / rows;
-  return {rows, width, width * model::kInterTile / model::kInterPart, axis};
+      (down && t.layout != Layout::Natural) || !rows || expected_width == 0 ||
+      rows > UINT64_MAX / expected_width || t.bytes != rows * expected_width)
+    die("%s: incompatible expert geometry (bytes=%llu expected=%llu)", t.name.c_str(),
+        (unsigned long long)t.bytes, (unsigned long long)(rows * expected_width));
+  // Native-288 packed routed W2 keeps w2.weight at its natural 144 B/row without arena expansion
+  // (w2.scale still pads 9 -> 10 B/row with 127).
+  if (pack_w2_288 && !shared && down && !scale) return {};
+  return {rows, expected_width, expected_width * model::kInterTile / model::kInterPart, axis};
 }
 
 LoadStats WeightFile::load(const LoadOptions& opt) {
@@ -99,12 +106,13 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   };
   std::vector<Job> ext, jobs;
   std::vector<size_t> chosen;
+  const bool pack288 = model::tp8_w2_pack288();
   uint64_t total = 0, scratch_bytes = 0, read_bytes = 0;
   for (size_t i = 0; i < tensors_.size(); i++) {
     DeviceTensor& t = tensors_[i];
     if (opt.select && !opt.select(t)) continue;
     const uint64_t padded = align_up(t.bytes);
-    const ExpertPad pad = opt.pad_experts ? expert_pad(t) : ExpertPad{};
+    const ExpertPad pad = opt.pad_experts ? expert_pad(t, pack288) : ExpertPad{};
     const size_t reserved = pad.rows ? align_up(pad.bytes()) : padded;
     if (opt.limit && total + reserved > opt.limit) break;
     if (pad.rows) scratch_bytes = std::max(scratch_bytes, t.bytes);
@@ -183,7 +191,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
     CUDA_CHECK(cudaMalloc(&scratch, scratch_bytes));
     for (size_t i : chosen) {
       DeviceTensor& t = tensors_[i];
-      const ExpertPad pad = expert_pad(t);
+      const ExpertPad pad = expert_pad(t, pack288);
       if (!pad.rows) continue;
       CUDA_CHECK(cudaMemcpy(scratch, t.data, t.bytes, cudaMemcpyDeviceToDevice));
       CUDA_CHECK(cudaMemset(t.data, t.dtype == DType::F8_E8M0 ? 127 : 0, pad.bytes()));

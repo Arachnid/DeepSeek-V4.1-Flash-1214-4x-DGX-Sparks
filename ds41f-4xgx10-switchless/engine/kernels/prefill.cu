@@ -19,6 +19,7 @@
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
+#include "model/v17_flags.h"
 
 #include <cuda.h>
 #include <sys/stat.h>
@@ -41,6 +42,8 @@ constexpr size_t kW2P = (size_t)kDimP * kInterP / 2, kS2P = (size_t)kDimP * kKB2
 constexpr int kTileRows = 64;  // rows (token, expert pairs) per grouped-GEMM tile
 // the experts' scale code (scale_code): 16-row tiles a matrix, words of a tile's code block
 constexpr int kT13P = kInterP / 16, kT2P = kDimP / 16, kB13P = code_block_words(kP1P), kB2P = code_block_words(kP2P);
+constexpr size_t kTile288P = 4 * 512 + 256;            // 2,304 B/tile for TP=8 native-288 packed routed W2
+constexpr size_t kW2_288P = (size_t)kT2P * kTile288P;  // 737,280 B/expert
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 
@@ -97,6 +100,15 @@ __device__ __forceinline__ uint4 ldg128(const void* p, uint64_t pol) {
   uint4 r;
   asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(p), "l"(pol));
+  return r;
+}
+template <bool H>
+__device__ __forceinline__ uint2 ldg64(const void* p, uint64_t pol) {
+  if constexpr (!H) return ldg_stream64(p);
+  uint2 r;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+               : "=r"(r.x), "=r"(r.y)
                : "l"(p), "l"(pol));
   return r;
 }
@@ -1016,6 +1028,7 @@ struct MoePArgs {
            // 8 alone: the hinted instructions with evict_normal everywhere; 0: no hints at all
   int gcb;  // k_moe_down_g: column blocks per CTA
   int upf;  // k_moe_up_p: weights prefetched into L2 this many chunks past the registers' (0: none)
+  bool tp8_up9 = false;  // v17 Bet 2A: suppress padded tail warps (q==4, warp>=2) in k_moe_up_p on TP=8
 };
 
 constexpr int kColBlocks = kDimP / 128, kGroupRows = 64;
@@ -1195,19 +1208,21 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   const int e = te.x, base = te.y, rows = te.z;
   const int q = blockIdx.x, nq = q * 4 + warp;  // this warp's n16 group of w1 / w3
   const int mt = (rows + 15) / 16;              // m16 tiles with rows
+  // v17 Bet 2A: on TP=8 (kInterPart=288, kInterP=320), q==4 warps 2..3 cover padded zero cols 288..319.
+  const bool active_n = !(model::kInterPart == 288 && a.tp8_up9 && q == 4 && warp >= 2);
   // CS: the tiles' code blocks (cbo: their word offset) and raw flags: sfl[warp][3 mat + j], steps 32j .. 32j + 31
   // of w1 (mat 0) or w3, read beside the token ids (in shared memory: in registers they spill)
   __shared__ uint32_t sfl[CS ? 4 : 1][8];
   const uint32_t cbo = CS ? ((uint32_t)e * kT13P + nq) * kB13P : 0u;
   uint32_t fword = 0;
-  if (CS && lane < 6) fword = __ldg((lane < 3 ? a.w.c1.code : a.w.c3.code) + cbo + kP1P + lane % 3);
+  if (CS && active_n && lane < 6) fword = __ldg((lane < 3 ? a.w.c1.code : a.w.c3.code) + cbo + kP1P + lane % 3);
   // weights evict_first unless another tile of the expert reads them again
   const uint64_t pol_w = l2_policy((a.l2 & 1) && te.w <= kTileRows), pol_x = l2_policy(a.l2 & 4 ? 2 : 0);
   if (tid < kTileRows) {
     stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
     srw[tid] = tid < rows ? a.perm_w[base + tid] : 0.f;
   }
-  if (CS && lane < 6) sfl[CS ? warp : 0][lane] = fword;
+  if (CS && active_n && lane < 6) sfl[CS ? warp : 0][lane] = fword;
   __syncthreads();
 
   const uint32_t sA0 = smem_addr(&sA[0][0]), sS0 = smem_addr(&sS[0][0]);
@@ -1238,6 +1253,7 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
     return (sfl[CS ? warp : 0][3 * mat + (p0 >> 5)] >> (p0 & 31)) & ((1u << KU) - 1u);
   };
   auto load_w = [&](uint4 (&w)[KU][2], uint32_t (&s)[KU][2], int p0) {
+    if (!active_n) return;
 #pragma unroll
     for (int u = 0; u < KU; ++u) {
       w[u][0] = ldg128<H>(w1p + (size_t)(p0 + u) * 512, pol_w);
@@ -1263,6 +1279,7 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
   auto compute = [&](const uint4 (&w)[KU][2], const uint32_t (&s)[KU][2], int buf, int p0) {
+    if (!active_n) return;
     const uint8_t* A = &sA[buf][0];
     const uint8_t* S = &sS[buf][0];
     uint32_t sw[KU][2];  // the scale words (CS: rebuilt from the code)
@@ -1328,23 +1345,36 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   }
 
   // SwiGLU (gate and up of the same columns sit in this thread), routing weight, bf16 -> sH
+  if (active_n) {
 #pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
+    for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-    for (int h = 0; h < 2; ++h)
+      for (int h = 0; h < 2; ++h)
 #pragma unroll
-      for (int hr = 0; hr < 2; ++hr) {
-        const int r = mi * 16 + g + 8 * hr, col = 16 * warp + 8 * h + 2 * t;
-        const float rw = srw[r];
-        float v[2];
+        for (int hr = 0; hr < 2; ++hr) {
+          const int r = mi * 16 + g + 8 * hr, col = 16 * warp + 8 * h + 2 * t;
+          const float rw = srw[r];
+          float v[2];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const float gt = __bfloat162float(__float2bfloat16_rn(acc[mi][h][2 * hr + j]));
-          const float up = __bfloat162float(__float2bfloat16_rn(acc[mi][2 + h][2 * hr + j]));
-          v[j] = rw * swiglu(gt, up);
+          for (int j = 0; j < 2; ++j) {
+            const float gt = __bfloat162float(__float2bfloat16_rn(acc[mi][h][2 * hr + j]));
+            const float up = __bfloat162float(__float2bfloat16_rn(acc[mi][2 + h][2 * hr + j]));
+            v[j] = rw * swiglu(gt, up);
+          }
+          *reinterpret_cast<uint32_t*>(&sH[r][col]) = pack_bf16x2(v[0], v[1]);
         }
-        *reinterpret_cast<uint32_t*>(&sH[r][col]) = pack_bf16x2(v[0], v[1]);
-      }
+  } else {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+          const int r = mi * 16 + g + 8 * hr, col = 16 * warp + 8 * h + 2 * t;
+          const float z = srw[r] * 0.0f;
+          *reinterpret_cast<uint32_t*>(&sH[r][col]) = pack_bf16x2(z, z);
+        }
+  }
   __syncthreads();
   for (int u = warp; u < rows * 2; u += 4) {
     const int r = u >> 1, jb = u & 1;
@@ -1614,7 +1644,9 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
     target = kTopK * (min(a.M, (grp + 1) * kGroupRows) - grp * kGroupRows);
   }
   // this warp's first n16 group of the CTA's first column block; group i of block b is 8 b + i past it
-  const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
+  const bool pack288_g = (model::kInterPart == 288 && kP2P == 5 && a.w.w2_pack288);
+  const uint8_t* w0 = pack288_g ? nullptr : (a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16);
+  const uint8_t* w0_288 = pack288_g ? (a.w.w2 + (size_t)e * kW2_288P) : nullptr;
   const uint8_t* s0 = a.w.s2 + (size_t)e * kS2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 8 + g) * 4;
   const uint32_t* c0 = CS ? a.w.c2.code + ((size_t)e * kT2P + cb1 * 8 + 2 * warp) * kB2P : nullptr;
   uint32_t fl_cur[2] = {}, fl_nxt[2] = {};
@@ -1634,7 +1666,22 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const size_t st = (size_t)(8 * b_l + i) * kP2P + p_l;
-      w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      if constexpr (model::kInterPart == 288 && kP2P == 5) {
+        if (a.w.w2_pack288) {
+          const size_t tile_i = (size_t)(cb1 * 8 + 2 * warp + 8 * b_l + i);
+          const uint8_t* tb = w0_288 + tile_i * kTile288P;
+          if (p_l < 4) {
+            w[j][i] = ldg128<H>(tb + (size_t)p_l * 512 + lane * 16, pol_w);
+          } else {
+            const uint2 tl = ldg64<H>(tb + 2048 + lane * 8, pol_w);
+            w[j][i] = make_uint4(tl.x, 0u, tl.y, 0u);
+          }
+        } else {
+          w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+        }
+      } else {
+        w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      }
       if constexpr (CS)
         s[j][i] = ldg32_sel<H>(fl_l[i], 1u << p_l, s0 + st * 32, c0 + (size_t)(8 * b_l + i) * kB2P + p_l, pol_w);
       else
@@ -2306,23 +2353,24 @@ __device__ __forceinline__ void tma_load_3d(uint32_t smem_dst, const CUtensorMap
 }
 
 static bool get_l3_tmap(const void* ptr, int E, int T_per_e, int P_steps, uint32_t box_k4, uint32_t box_n16,
-                        CUtensorMap& out) {
+                        CUtensorMap& out, int k_units_override = 0) {
+  const int k_units = k_units_override > 0 ? k_units_override : (4 * P_steps);
   struct Key {
     const void* p;
-    int e, t, p_st;
+    int e, t, ku;
     uint32_t bk, bn;
     bool operator==(const Key& o) const {
-      return p == o.p && e == o.e && t == o.t && p_st == o.p_st && bk == o.bk && bn == o.bn;
+      return p == o.p && e == o.e && t == o.t && ku == o.ku && bk == o.bk && bn == o.bn;
     }
   };
   struct Hash {
     size_t operator()(const Key& k) const {
-      return ((uintptr_t)k.p >> 4) ^ ((size_t)k.e * 2654435761u) ^ ((size_t)k.t << 16) ^ k.bk;
+      return ((uintptr_t)k.p >> 4) ^ ((size_t)k.e * 2654435761u) ^ ((size_t)k.t << 16) ^ ((size_t)k.ku << 8) ^ k.bk;
     }
   };
   static std::mutex mu;
   static std::unordered_map<Key, CUtensorMap, Hash> cache;
-  Key key{ptr, E, T_per_e, P_steps, box_k4, box_n16};
+  Key key{ptr, E, T_per_e, k_units, box_k4, box_n16};
   {
     std::lock_guard<std::mutex> lk(mu);
     auto it = cache.find(key);
@@ -2343,8 +2391,8 @@ static bool get_l3_tmap(const void* ptr, int E, int T_per_e, int P_steps, uint32
     return nullptr;
   }();
   if (!encode_fn) return false;
-  const cuuint64_t gdim[3] = {128u, (cuuint64_t)(4 * P_steps), (cuuint64_t)E * (cuuint64_t)T_per_e};
-  const cuuint64_t gstr[2] = {128u, (cuuint64_t)P_steps * 512u};
+  const cuuint64_t gdim[3] = {128u, (cuuint64_t)k_units, (cuuint64_t)E * (cuuint64_t)T_per_e};
+  const cuuint64_t gstr[2] = {128u, (cuuint64_t)k_units * 128u};
   const cuuint32_t bdim[3] = {128u, box_k4, box_n16};
   const cuuint32_t estr[3] = {1u, 1u, 1u};
   static const int l2p_mode =
@@ -2390,6 +2438,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     uint32_t* __restrict__ work_ctr, const uint8_t* __restrict__ perm_slot, float* __restrict__ band,
     uint32_t* __restrict__ tickets, int cb256_0, int ncb256, int B,
     const __grid_constant__ CUtensorMap tmW2,
+    const __grid_constant__ CUtensorMap tmW2_tail,
     comm::DevChannel ch = {}, uint32_t* __restrict__ band_done = nullptr,
     const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
   constexpr int M_TILE = 128, N_TILE = kBandCols, NS = kP2P, ST = 3;
@@ -2466,18 +2515,34 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const uint64_t pol_h = l2_policy(loc + 1 < cur_B ? 0 : 1);
 
     const uint8_t* hq_row = a.hq + (size_t)(base + (rA < rows ? rA : 0)) * kInterP + 16 * c16A;
+    const bool pack288 = (model::kInterPart == 288 && kP2P == 5 && a.w.w2_pack288);
     const uint8_t* w2_base =
-        e < 0 ? nullptr : a.w.w2 + (size_t)e * kW2P + ((size_t)(cb256 * 16 + warp) * kP2P * 32 + lane) * 16;
+        e < 0 ? nullptr
+              : (pack288 ? (a.w.w2 + (size_t)e * kW2_288P + (size_t)(cb256 * 16 + warp) * kTile288P + lane * 16)
+                         : (a.w.w2 + (size_t)e * kW2P + ((size_t)(cb256 * 16 + warp) * kP2P * 32 + lane) * 16));
 
     auto issue_stage = [&](int st, int p) {
       cp_async16<false>(smA0 + st * 8192 + swA_off, hq_row + p * 64, rA < rows, 0);
       if constexpr (TMA) {
         if (tid == 0) {
-          mbar_expect_tx(&tma_mbar[st], 8192u);
-          tma_load_3d(smB0 + st * 8192, &tmW2, smem_addr(&tma_mbar[st]), 0, 4 * p, e * 320 + cb256 * 16);
+          if (pack288 && p == 4) {
+            mbar_expect_tx(&tma_mbar[st], 4096u);
+            tma_load_3d(smB0 + st * 8192, &tmW2_tail, smem_addr(&tma_mbar[st]), 0, 16, e * 320 + cb256 * 16);
+          } else {
+            mbar_expect_tx(&tma_mbar[st], 8192u);
+            tma_load_3d(smB0 + st * 8192, &tmW2, smem_addr(&tma_mbar[st]), 0, 4 * p, e * 320 + cb256 * 16);
+          }
         }
       } else {
-        cp_async16<false>(smB0 + st * 8192 + tid * 16, w2_base + (size_t)p * 512, true, 0);
+        if (pack288 && p == 4) {
+          if (tid < 256) {
+            const uint8_t* w2_tail_src =
+                a.w.w2 + (size_t)e * kW2_288P + (size_t)(cb256 * 16 + (tid >> 4)) * kTile288P + 2048 + (tid & 15) * 16;
+            cp_async16<false>(smB0 + st * 8192 + tid * 16, w2_tail_src, true, 0);
+          }
+        } else {
+          cp_async16<false>(smB0 + st * 8192 + tid * 16, w2_base + (size_t)p * 512, true, 0);
+        }
       }
       dsk::cp_async_commit();
     };
@@ -2544,8 +2609,17 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
       if (warp_active) {
         const uint8_t* A_cur = smA + (p % ST) * 8192;
         const uint4* B_cur = smB + (p % ST) * 512;
-        const uint4 w0 = B_cur[(2 * nw) * 32 + lane];
-        const uint4 w1 = B_cur[(2 * nw + 1) * 32 + lane];
+        uint4 w0, w1;
+        if (pack288 && p == 4) {
+          const uint2* B_tail = reinterpret_cast<const uint2*>(B_cur);
+          const uint2 t0 = B_tail[(2 * nw) * 32 + lane];
+          const uint2 t1 = B_tail[(2 * nw + 1) * 32 + lane];
+          w0 = make_uint4(t0.x, 0u, t0.y, 0u);
+          w1 = make_uint4(t1.x, 0u, t1.y, 0u);
+        } else {
+          w0 = B_cur[(2 * nw) * 32 + lane];
+          w1 = B_cur[(2 * nw + 1) * 32 + lane];
+        }
         const uint32_t sw0 = sSW[((2 * nw) * NS + p) * 8 + g];
         const uint32_t sw1 = sSW[((2 * nw + 1) * NS + p) * 8 + g];
 #pragma unroll
@@ -3553,10 +3627,14 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
   CUDA_CHECK(cudaGetLastError());
 
   static const bool pf_tma = !std::getenv("DSGB10_PF_TMA") || std::atoi(std::getenv("DSGB10_PF_TMA")) != 0;
-  CUtensorMap tmW2{};
-  const bool use_tma = pf_tma && get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2);
+  CUtensorMap tmW2{}, tmW2_tail{};
+  const bool pack288 = (model::kInterPart == 288 && kP2P == 5 && a.w.w2_pack288);
+  const bool use_tma = pf_tma && (pack288
+                                      ? (get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2, 18) &&
+                                         get_l3_tmap(a.w.w2, E, 320, kP2P, 2u, 16u, tmW2_tail, 18))
+                                      : get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2));
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
-                     CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
   static const K ks[2][2][2] = {
       {{k_moe_down_p24a<false, false, false, false>, k_moe_down_p24a<false, true, false, false>},
        {k_moe_down_p24a<true, false, false, false>, k_moe_down_p24a<true, true, false, false>}},
@@ -3591,7 +3669,7 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
     cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
   }
   fn<<<48, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, cb256_0, ncb256, B,
-                                     tmW2, comm::DevChannel{}, nullptr, nullptr, 0, 0);
+                                     tmW2, tmW2_tail, comm::DevChannel{}, nullptr, nullptr, 0, 0);
   CUDA_CHECK(cudaGetLastError());
   if (B > 0 && max_persist > 0) {
     attr.accessPolicyWindow.num_bytes = 0;
@@ -3669,10 +3747,14 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
              b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, 0, kColBlocks, l2, 0, kUpPrefetch};
 
   static const bool pf_tma = !std::getenv("DSGB10_PF_TMA") || std::atoi(std::getenv("DSGB10_PF_TMA")) != 0;
-  CUtensorMap tmW2{};
-  const bool use_tma = pf_tma && get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2);
+  CUtensorMap tmW2{}, tmW2_tail{};
+  const bool pack288 = (model::kInterPart == 288 && kP2P == 5 && a.w.w2_pack288);
+  const bool use_tma = pf_tma && (pack288
+                                      ? (get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2, 18) &&
+                                         get_l3_tmap(a.w.w2, E, 320, kP2P, 2u, 16u, tmW2_tail, 18))
+                                      : get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2));
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
-                     CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
   static const K ks[2][2][2][2] = {
       {{{k_moe_down_p24a<false, false, true, false, false>, k_moe_down_p24a<false, true, true, false, false>},
         {k_moe_down_p24a<true, false, true, false, false>, k_moe_down_p24a<true, true, true, false, false>}},
@@ -3728,7 +3810,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
 
   // One persistent W2 grid. The next band's GEMM can overlap the previous reduction.
   fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
-                                          tmW2, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
+                                          tmW2, tmW2_tail, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
 
   if (max_persist > 0) {
@@ -3752,7 +3834,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   const int cb0 = cfg.col0 / 128, ncb = cfg.cols ? cfg.cols / 128 : kColBlocks - cb0;
   MoePArgs a{xq, xs, idx, wts, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok, b.perm_w,
              b.pos_of, b.hq, b.hs, b.dout, b.shout, y, b.done, cb0, ncb, l2, 0,
-             g_tune.upf >= 0 ? g_tune.upf : kUpPrefetch};
+             g_tune.upf >= 0 ? g_tune.upf : kUpPrefetch, model::tp8_pf_up9()};
   const int ndone = kColBlocks * ((M + kGroupRows - 1) / kGroupRows);
   // Fused combine while one column block of all picks' outputs plus the h rows it re-reads per column
   // block (P x (256 + 576) B) fit L2 comfortably: up to M ~ 2.5k (saves ~0.7 ms at M = 2048); beyond,
