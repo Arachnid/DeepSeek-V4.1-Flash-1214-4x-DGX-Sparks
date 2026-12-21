@@ -123,6 +123,7 @@
 #include <cuda_runtime.h>
 
 #include "comm/ring.h"
+#include "model/batch_cost.h"
 #include "common/check.h"
 #include "common/keepfile.h"
 #include "dspark/dspark.h"
@@ -318,6 +319,7 @@ struct Args {
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
   int spec_gate = model::ops::kGateThresh;
   float spec_row_ms[model::ops::kDrafts + 1] = {18.80f, 21.90f, 25.00f, 27.60f, 30.80f, 33.10f, 35.80f, 38.20f};
+  bool spec_row_ms_explicit = false;
 };
 
 Args parse(int argc, char** argv) {
@@ -464,6 +466,7 @@ Args parse(int argc, char** argv) {
         r[6] = r[5] + step;
         r[7] = r[6] + step;
       }
+      a.spec_row_ms_explicit = true;
     }
     else die("unknown argument %s", s.c_str());
   }
@@ -527,6 +530,10 @@ Args parse(int argc, char** argv) {
         model::kMaxSessRows);
   if (a.spec_drafts < 0) a.spec_drafts = dspark::draft_rows();  // after every --setenv
   if (a.spec_drafts > model::ops::kDrafts) die("--spec-drafts must be 0..%d", model::ops::kDrafts);
+  if (!a.spec_row_ms_explicit && model::batch_tp8_cost_on()) {
+    const uint32_t* r1 = model::batch_cost_row(1);
+    for (int d = 0; d <= model::ops::kDrafts; ++d) a.spec_row_ms[d] = (float)r1[d + 1] / 1000.0f;
+  }
   if (a.spec && (a.mode == "decode" || a.mode == "generate") && !a.big)
     die("--spec: the prompt goes through the prefill path (--big), which fills the draft module's windows");
   for (int k : a.ks) {
@@ -554,6 +561,11 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
     const char* v = std::getenv(name);
     return v ? std::atoi(v) : fallback;
   };
+  auto wide_cost = [&](int idx) -> double {
+    double wc[4] = {0.0, 0.0, 0.0, 0.0};
+    if (const char* e = std::getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%lf,%lf,%lf,%lf", &wc[0], &wc[1], &wc[2], &wc[3]);
+    return wc[idx];
+  };
   // Exchange only numeric values, never struct padding, pointers or rank-local logging.
   const std::pair<const char*, double> fields[] = {
       {"COPY", c.on}, {"COPY_SELF", c.self}, {"COPY_SAM", c.sam}, {"COPY_ROWS", c.rows},
@@ -561,12 +573,25 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
       {"COPY_MODE", c.mode}, {"COPY_ENTER", c.enter}, {"COPY_EXIT", c.exit}, {"COPY_BACKOFF", c.backoff},
       {"COPY_MINTOK", c.mintok}, {"COPY_SW", c.sw}, {"COPY_DELTA", c.delta},
       {"spec", a.spec}, {"slots", a.slots}, {"draft_rows", dspark::draft_rows()},
-      {"draft_rows_batch", dspark::draft_rows_batch()}, {"WIDE_S", integer("DSGB10_WIDE_S", 6)},
+      {"draft_rows_batch", dspark::draft_rows_batch()}, {"TP8_COST", model::batch_tp8_cost_on() ? 1.0 : 0.0},
+      {"BATCH_COST_FP", (double)model::batch_cost_fingerprint()}, {"BATCH_LAM_MAX", model::batch_lambda_max()},
+      {"WIDE_S", (double)model::batch_wide_min_sessions()}, {"WIDE_SMIN", (double)integer("DSGB10_WIDE_SMIN", 0)},
+      {"WIDE_COST0", wide_cost(0)}, {"WIDE_COST1", wide_cost(1)},
+      {"WIDE_COST2", wide_cost(2)}, {"WIDE_COST3", wide_cost(3)},
+      {"PAUSE_DRAIN", integer("DSGB10_PAUSE_DRAIN", 1) != 0 ? 1.0 : 0.0},
+      {"DSPARK_SKIP_ZERO", integer("DSGB10_DSPARK_SKIP_ZERO", 1) != 0 ? 1.0 : 0.0},
+      {"BATCH_MAX_STEP_S8", (double)model::batch_max_step_us(8)},
+      {"BATCH_MAX_STEP_S16", (double)model::batch_max_step_us(16)},
+      {"SPEC_ROW_MS0", a.spec_row_ms[0]}, {"SPEC_ROW_MS1", a.spec_row_ms[1]},
+      {"SPEC_ROW_MS2", a.spec_row_ms[2]}, {"SPEC_ROW_MS3", a.spec_row_ms[3]},
+      {"SPEC_ROW_MS4", a.spec_row_ms[4]}, {"SPEC_ROW_MS5", a.spec_row_ms[5]},
+      {"SPEC_ROW_MS6", a.spec_row_ms[6]}, {"SPEC_ROW_MS7", a.spec_row_ms[7]},
       {"EXACT_SOLO", integer("DSGB10_EXACT_SOLO", 0) & ((1 << model::ops::kNumWideBuckets) - 1)},
       {"BATCH_EXACT", integer("DSGB10_BATCH_EXACT", 1) != 0}, {"WIDE_EXACT", integer("DSGB10_WIDE_EXACT", 0)},
       {"NORM_EXACT", integer("DSGB10_NORM_EXACT", 0) != 0}, {"BUDGET", integer("DSGB10_BUDGET", 0) > 0},
       {"RELAX", number("DSGB10_RELAX", 0)}, {"RELAX_P", number("DSGB10_RELAX_P", 0)},
       {"RELAX_THRESH", number("DSGB10_RELAX_THRESH", -1)}, {"CF_ALPHA", number("DSGB10_CF_ALPHA", 1)},
+      {"CF_GUMBEL_MLP", integer("DSGB10_CF_GUMBEL_MLP", 2)},
       {"SOLO_NET", integer("DSGB10_SOLO_NET", 1)}, {"SOLO_LAMBDA_SCALE", number("DSGB10_SOLO_LAMBDA_SCALE", 0.95)},
       {"BATCH_GATE", integer("DSGB10_BATCH_GATE", 1) != 0}, {"BATCH_GLOBAL", integer("DSGB10_BATCH_GLOBAL", 2)},
       {"BATCH_ALLOC_V7", integer("DSGB10_BATCH_ALLOC_V7", 1) != 0},
@@ -576,9 +601,9 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
   ring.allgather_host(mine, all, sizeof mine);
   for (int r = 1; r < comm::kRanks; ++r)
     for (size_t i = 0; i < std::size(fields); ++i) {
-      if (i && !all[0][0]) break;  // both disabled
+      if (i >= 1 && i <= 14 && !all[0][0]) continue;  // COPY_* subfields only when COPY=1
       if (std::memcmp(&all[0][i], &all[r][i], sizeof(double)))
-        die("rank %d: startup copy config mismatch for %s (rank 0 %.17g, rank %d %.17g)",
+        die("rank %d: startup config mismatch for %s (rank 0 %.17g, rank %d %.17g)",
             ring.rank(), fields[i].first, all[0][i], r, all[r][i]);
     }
 }

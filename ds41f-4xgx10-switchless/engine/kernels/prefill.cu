@@ -592,14 +592,15 @@ void launch_woa_fp8(const G16Args& a, cudaStream_t st) {
 }
 
 struct WoaPqArgs {
-  const uint8_t *xq, *xs;  // pre-quantized e4m3 [M][lda], ue8m0 [M][lda/32]
+  const uint8_t *xq, *xs;  // pre-quantized e4m3 [M][lda] (or [kRanks][Q][lda] if grouped), ue8m0 [..][lda/32]
   int lda, M, K;
   const uint8_t *W, *S;
   int N, group_rows;
   uint8_t *q, *qs;
+  int Q = 0, off = 0, k0 = 0;  // grouped mode: full-Q slice pitch, row offset within Q, first slice index
 };
 
-template <int BM, int BN, int WM, int WN, int STAGES>
+template <int BM, int BN, int WM, int WN, int STAGES, bool kGrouped = false>
 __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa_fp8_pq(WoaPqArgs a) {
   constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
   constexpr int MI = WM / 16, NI = WN / 8;
@@ -613,6 +614,23 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa_fp8_pq(Wo
   const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
   const int grp = n0 / a.group_rows;
 
+  const uint8_t* xq_base = a.xq;
+  const uint8_t* xs_base = a.xs;
+  const uint8_t* W_base = a.W;
+  const uint8_t* S_base = a.S;
+  uint8_t* q_base = a.q;
+  uint8_t* qs_base = a.qs;
+  if constexpr (kGrouped) {
+    const int k = a.k0 + (int)blockIdx.z;
+    const size_t row_base = (size_t)k * a.Q + a.off;
+    xq_base += row_base * a.lda;
+    xs_base += row_base * ldas;
+    W_base += (size_t)k * a.N * K;
+    S_base += (size_t)k * (a.N / 32) * KB;
+    q_base += row_base * a.N;
+    qs_base += row_base * (a.N / 32);
+  }
+
   const uint8_t* asrc[ACH];
   uint32_t adst[ACH];
   bool aok[ACH];
@@ -620,7 +638,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa_fp8_pq(Wo
   for (int j = 0; j < ACH; ++j) {
     const int i = tid + j * NTH, r = i >> 2, c = i & 3;
     aok[j] = m0 + r < M;
-    asrc[j] = a.xq + (size_t)(aok[j] ? m0 + r : 0) * a.lda + (size_t)grp * K + 16 * c;
+    asrc[j] = xq_base + (size_t)(aok[j] ? m0 + r : 0) * a.lda + (size_t)grp * K + 16 * c;
     adst[j] = r * 64 + 16 * (c ^ ((r >> 1) & 3));
   }
   const uint8_t* bsrc[BCH];
@@ -628,20 +646,20 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa_fp8_pq(Wo
 #pragma unroll
   for (int j = 0; j < BCH; ++j) {
     const int i = tid + j * NTH, r = i >> 2, c = i & 3, n = n0 + r;
-    bsrc[j] = a.W + (size_t)(n >> 3) * KT * 512 + (n & 7) * 64 + 16 * c;
+    bsrc[j] = W_base + (size_t)(n >> 3) * KT * 512 + (n & 7) * 64 + 16 * c;
     bdst[j] = SA + r * 64 + 16 * (c ^ ((r >> 1) & 3));
   }
   const uint16_t* sfa_p[MI];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
     const int r = min(m0 + wm * WM + mi * 16 + g + 8 * (lane & 1), M - 1);
-    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)r * ldas + (size_t)grp * KB);
+    sfa_p[mi] = reinterpret_cast<const uint16_t*>(xs_base + (size_t)r * ldas + (size_t)grp * KB);
   }
   const uint16_t* sfb_p[NI];
 #pragma unroll
   for (int ni = 0; ni < NI; ++ni) {
     const int n = n0 + wn * WN + ni * 8;
-    sfb_p[ni] = reinterpret_cast<const uint16_t*>(a.S + (size_t)(n >> 5) * KB);
+    sfb_p[ni] = reinterpret_cast<const uint16_t*>(S_base + (size_t)(n >> 5) * KB);
   }
   uint32_t sfa_n[MI], sfb_n[NI];
   auto load_sf = [&](int kt) {
@@ -730,19 +748,20 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa_fp8_pq(Wo
     uint32_t e;
     const uint2 qv = quant8(v, e);
     if (row < M) {
-      *reinterpret_cast<uint2*>(a.q + (size_t)row * a.N + n0 + c) = qv;
-      if ((lane & 3) == 0) a.qs[(size_t)row * (a.N / 32) + n0 / 32 + jb] = (uint8_t)e;
+      *reinterpret_cast<uint2*>(q_base + (size_t)row * a.N + n0 + c) = qv;
+      if ((lane & 3) == 0) qs_base[(size_t)row * (a.N / 32) + n0 / 32 + jb] = (uint8_t)e;
     }
   }
 }
 
-template <int BM, int BN, int WM, int WN, int STAGES>
-void launch_woa_fp8_pq(const WoaPqArgs& a, cudaStream_t st) {
+template <int BM, int BN, int WM, int WN, int STAGES, bool kGrouped = false>
+void launch_woa_fp8_pq(const WoaPqArgs& a, cudaStream_t st, int nslices = 1) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
   const size_t smem = std::max<size_t>((size_t)STAGES * (BM * 64 + BN * 64), (size_t)BM * (BN + 8) * 2);
   static bool attr = false;
-  if (!attr) set_smem(k_gemm_woa_fp8_pq<BM, BN, WM, WN, STAGES>, smem), attr = true;
-  launch_pdl(k_gemm_woa_fp8_pq<BM, BN, WM, WN, STAGES>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
+  if (!attr) set_smem(k_gemm_woa_fp8_pq<BM, BN, WM, WN, STAGES, kGrouped>, smem), attr = true;
+  launch_pdl(k_gemm_woa_fp8_pq<BM, BN, WM, WN, STAGES, kGrouped>,
+             dim3(a.N / BN, (a.M + BM - 1) / BM, kGrouped ? nslices : 1), dim3(NTH), smem, st, true,
              a);
 }
 
@@ -2052,7 +2071,18 @@ void gemm_woa_fp8_pq_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_
                        int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st) {
   if (M < 1 || K % 64 || N % 256 || group_rows % 256) die("gemm_woa_fp8_pq_p: M=%d N=%d K=%d", M, N, K);
   WoaPqArgs a{xq, xs, K * (N / group_rows), M, K, W, S, N, group_rows, q, qs};
-  launch_woa_fp8_pq<128, 256, 64, 64, 3>(a, st);
+  launch_woa_fp8_pq<128, 256, 64, 64, 3, false>(a, st);
+}
+
+void gemm_woa_fp8_pq_grouped_p(const uint8_t* xq, const uint8_t* xs, int Q, int off, int rows, const uint8_t* W,
+                               const uint8_t* S, int N, int K, int group_rows, int k0, int nslices, uint8_t* q,
+                               uint8_t* qs, cudaStream_t st) {
+  if (Q < 1 || off < 0 || rows < 1 || off + rows > Q || k0 < 0 || nslices < 1 || k0 + nslices > comm::kRanks ||
+      K <= 0 || N <= 0 || group_rows <= 0 || K % 64 || N % 256 || group_rows % 256 || N % group_rows)
+    die("gemm_woa_fp8_pq_grouped_p: Q=%d off=%d rows=%d k0=%d nslices=%d N=%d K=%d grp=%d", Q, off, rows, k0, nslices,
+        N, K, group_rows);
+  WoaPqArgs a{xq, xs, K * (N / group_rows), rows, K, W, S, N, group_rows, q, qs, Q, off, k0};
+  launch_woa_fp8_pq<128, 256, 64, 64, 3, true>(a, st, nslices);
 }
 
 void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* y,
@@ -3542,9 +3572,11 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
   // Pin band in GB10's persisting L2 partition (capped at 13 MiB so >= 11 MiB stays for hq/w2!)
   static size_t max_persist = [] {
     int v = 0;
-    cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, 0);
+    if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, 0) != cudaSuccess || v <= 0) return (size_t)0;
     size_t cap = std::min((size_t)v, (size_t)(13u << 20));
-    if (cap > 0) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap);
+    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap) != cudaSuccess) return (size_t)0;
+    size_t got = 0;
+    if (cudaDeviceGetLimit(&got, cudaLimitPersistingL2CacheSize) == cudaSuccess) cap = std::min(cap, got);
     return cap;
   }();
   const size_t band_bytes = (size_t)M * B_use * 256 * 4;
@@ -3660,9 +3692,11 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
 
   static size_t max_persist = [] {
     int v = 0;
-    cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, 0);
+    if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxPersistingL2CacheSize, 0) != cudaSuccess || v <= 0) return (size_t)0;
     size_t cap = std::min((size_t)v, (size_t)(13u << 20));
-    if (cap > 0) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap);
+    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap) != cudaSuccess) return (size_t)0;
+    size_t got = 0;
+    if (cudaDeviceGetLimit(&got, cudaLimitPersistingL2CacheSize) == cudaSuccess) cap = std::min(cap, got);
     return cap;
   }();
   cudaStreamAttrValue attr{};

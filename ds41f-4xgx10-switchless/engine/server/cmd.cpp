@@ -981,9 +981,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // night T2/T4 (DSGB10_BUDGET=1): every entry may draft up to the rows left after one per entry, and the
     // device's gate keeps the step within kMaxRows by survival across the entries (lossless)
     static const bool budget = getenv("DSGB10_BUDGET") && atoi(getenv("DSGB10_BUDGET")) > 0;
-    // wide64: with DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least DSGB10_WIDE_S entries (6) may
-    // reach those rows; fewer entries keep the 16-row steps
-    static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
+    // wide64: with DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least batch_wide_min_sessions() entries
+    // may reach those rows; fewer entries keep the 16-row steps
+    const int wide_s = model::batch_wide_min_sessions();
     const int rows_cap = S >= wide_s ? m.spec_batch_rows() : model::kDecodeRows;
     const int kDb = dspark::draft_rows_batch();  // blk7: the batch passes' rows
     const int cap = !S ? 0 : budget ? std::min({kDb, c.spec_drafts, rows_cap - S})
@@ -1004,7 +1004,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     const double bms_s = g_bms[S_idx];
     const int r_seed = std::min(rows_cap, std::max(S_idx, (int)(S_idx * 2)));
     const int b_seed = model::ops::spec_body(r_seed) + 1;
-    const double init_ms = (double)model::kBatchCostUsV7[S_idx][b_seed] / 1000.0;
+    const uint32_t* cost_row = model::batch_cost_row(S_idx);
+    const double init_ms = (double)cost_row[b_seed] / 1000.0;
     const double cur_lam = bms_s > 0.0 ? (btok_s / bms_s) : ((S_idx * 1.6) / std::max(1.0, init_ms));
     const float agg_thresh =
         (batch_gate && S >= 2) ? std::clamp((float)(cur_lam * batch_dc), 0.18f, 0.72f) : 0.f;
@@ -1013,11 +1014,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         (alloc_v7 || (S <= 5 && rows_cap <= model::kDecodeRows));
     if (use_global) {
       b.global_r16 = batch_global;
-      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.60);
+      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, model::batch_lambda_max());
       b.lambda_q = (uint32_t)(lam_eff * 1000000.0 + 0.5);
       const uint32_t max_us = alloc_v7 ? model::batch_max_step_us(S_idx) : 0u;
       b.allowed_mask = model::batch_allowed_mask(S_idx, rows_cap, max_us);
-      std::memcpy(b.cost_us, model::kBatchCostUsV7[S_idx], sizeof(b.cost_us));
+      std::memcpy(b.cost_us, cost_row, sizeof(b.cost_us));
     }
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
@@ -1215,7 +1216,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (act_s == s.launch_S && o.step_rows >= 1 && o.step_rows <= model::kMaxRows) {
         const int S_idx = std::clamp(act_s, 1, (int)model::ops::kMaxSess);
         const int b_idx = model::ops::spec_body(o.step_rows) + 1;
-        const double est_ms = (double)model::kBatchCostUsV7[S_idx][b_idx] / 1000.0;
+        const double est_ms = (double)model::batch_cost_row(S_idx)[b_idx] / 1000.0;
         double& btok_s = g_btok[S_idx];
         double& bms_s = g_bms[S_idx];
         if (bms_s == 0.0) {

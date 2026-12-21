@@ -2369,7 +2369,7 @@ class Server {
     }
     static const bool alloc_v7 = !getenv("DSGB10_BATCH_ALLOC_V7") || atoi(getenv("DSGB10_BATCH_ALLOC_V7")) != 0;
     if (drafts) {
-      static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
+      const int wide_s = model::batch_wide_min_sessions();
       int rows_cap = n >= wide_s ? m_.spec_batch_rows() : model::kDecodeRows;
       if (alloc_v7 && n >= 2) {
         uint32_t cap_us = model::batch_max_step_us(n);

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "model/batch_cost.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
@@ -248,6 +249,30 @@ int main() {
       check(v[k].row0 == rr && v[k].step_rows == 1 && v[k].rows == 1 && v[k].pos0 == g.pos[rr] && v[k].bonus == fb[rr],
             "given: one final row per entry", it);
       ++rr;
+    }
+  }
+  // Verify batch_cost tables, monotonic bucket costs, tail caps, and TP=4/TP=8 invariants.
+  for (int S = 1; S <= kMaxSess; ++S) {
+    const uint32_t* row = batch_cost_row(S);
+    for (int b = 2; b < kBatchCostBuckets; ++b) {
+      check(row[b] >= row[b - 1] && row[b] > 0, "batch_cost: monotonic positive row", S * 100 + b);
+      check(batch_tail_us(S, b) >= row[b], "batch_cost: tail >= base", S * 100 + b);
+    }
+    const uint32_t mask = batch_allowed_mask(S, kMaxRows, batch_max_step_us(S));
+    const int b0 = spec_body(S) + 1;
+    check(((mask >> b0) & 1u) != 0, "batch_cost: mandatory R=S always allowed", S);
+  }
+  if (!std::getenv("DSGB10_TP8_COST") && !std::getenv("DSGB10_WIDE_S") && !std::getenv("DSGB10_BATCH_MAX_STEP_US")) {
+    if constexpr (comm::kRanks == 8) {
+      check(batch_tp8_cost_on(), "batch_cost: TP=8 cost enabled by default", 0);
+      check(batch_wide_min_sessions() == 4, "batch_cost: TP=8 default WIDE_S == 4", 0);
+      check(batch_lambda_max() >= 1.49, "batch_cost: TP=8 lambda max >= 1.50", 0);
+      const uint32_t m16 = batch_allowed_mask(16, kMaxRows, batch_max_step_us(16));
+      check(((m16 >> (spec_body(32) + 1)) & 1u) != 0, "batch_cost: TP=8 unlocks Rb=32 at S=16", 16);
+      check(((m16 >> (spec_body(40) + 1)) & 1u) != 0, "batch_cost: TP=8 unlocks Rb=40 at S=16", 16);
+    } else {
+      check(!batch_tp8_cost_on(), "batch_cost: TP=4 retains V7 table", 0);
+      check(batch_wide_min_sessions() == 6, "batch_cost: TP=4 default WIDE_S == 6", 0);
     }
   }
   std::printf("spec_batch_test: %d checks over %d iterations, %d failed\n", checks, kIters, fails);

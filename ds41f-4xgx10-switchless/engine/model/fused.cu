@@ -336,11 +336,12 @@ __global__ void __launch_bounds__(kWideThreads)
   const uint64_t s = comm::next_seq(ch);
   uint8_t* sb = comm::send_buf(ch, s);
   const int nitems = R * kItems;
-  for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
-    if (i < 0) continue;
-    const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
-    const size_t off = ((size_t)r * kDim + d0) * ES;
-    *reinterpret_cast<uint4*>(sb + off) = *reinterpret_cast<const uint4*>(part + off);
+  if (t >= 32) {
+    for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
+      const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
+      const size_t off = ((size_t)r * kDim + d0) * ES;
+      *reinterpret_cast<uint4*>(sb + off) = *reinterpret_cast<const uint4*>(part + off);
+    }
   }
   const size_t moff = (size_t)R * kDim * ES;
   if (kMixes)
@@ -384,109 +385,149 @@ __global__ void __launch_bounds__(kWideThreads)
   } else {
     comm::wait_all(ch, s);
   }
-  for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
-    if (i < 0) continue;
-    const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
-    const size_t off = ((size_t)r * kDim + d0) * ES;
-    Vec xin[kHc];
-    float po[kHc], pr[kHc], cb[kHc * kHc];
-    if (i == i0) {
+  if (t >= 32) {
+    for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
+      const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
+      const size_t off = ((size_t)r * kDim + d0) * ES;
+      Vec xin[kHc];
+      float po[kHc], pr[kHc], cb[kHc * kHc];
+      if (i == i0) {
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) xin[c] = xin0[c];
-    } else {
+        for (int c = 0; c < kHc; ++c) xin[c] = xin0[c];
+      } else {
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
-    }
-    if (kMixes) {
-#pragma unroll
-      for (int j = 0; j < kHc; ++j) po[j] = __ldcg(post + r * kHc + j), pr[j] = __ldcg(pre + r * kHc + j);
-#pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) cb[j] = __ldcg(comb + r * kHc * kHc + j);
-    } else if (i == i0) {
-#pragma unroll
-      for (int j = 0; j < kHc; ++j) po[j] = po0[j], pr[j] = pr0[j];
-#pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) cb[j] = cb0[j];
-    } else {
-#pragma unroll
-      for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;
-#pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) cb[j] = comb[r * kHc * kHc + j];
-    }
-    float v[N];
-    if constexpr (kF32) {
-      const float4 a = comm::sum4_f32(ch, s, off);
-      v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w;
-    } else {
-      comm::sum8_bf16(ch, s, off, v);
-    }
-#pragma unroll
-    for (int j = 0; j < N; ++j) v[j] = bf2f(f2bf(v[j]));
-    if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = pack_bf16<N>(v);
-    float y[kHc][N];
-#pragma unroll
-    for (int j = 0; j < N; ++j) {
-      float x[kHc];
-#pragma unroll
-      for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
-#pragma unroll
-      for (int c = 0; c < kHc; ++c) {
-        float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
-        a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
-        a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
-        y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
+        for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
       }
-    }
-    uint16_t* so = stream + (size_t)r * kHcDim;
+      if (kMixes) {
 #pragma unroll
-    for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
-    if (yraw) {
-      float a[N];
+        for (int j = 0; j < kHc; ++j) po[j] = __ldcg(post + r * kHc + j), pr[j] = __ldcg(pre + r * kHc + j);
+#pragma unroll
+        for (int j = 0; j < kHc * kHc; ++j) cb[j] = __ldcg(comb + r * kHc * kHc + j);
+      } else if (i == i0) {
+#pragma unroll
+        for (int j = 0; j < kHc; ++j) po[j] = po0[j], pr[j] = pr0[j];
+#pragma unroll
+        for (int j = 0; j < kHc * kHc; ++j) cb[j] = cb0[j];
+      } else {
+#pragma unroll
+        for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;
+#pragma unroll
+        for (int j = 0; j < kHc * kHc; ++j) cb[j] = comb[r * kHc * kHc + j];
+      }
+      float v[N];
+      if constexpr (kF32) {
+        const float4 a = comm::sum4_f32(ch, s, off);
+        v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w;
+      } else {
+        comm::sum8_bf16(ch, s, off, v);
+      }
+#pragma unroll
+      for (int j = 0; j < N; ++j) v[j] = bf2f(f2bf(v[j]));
+      if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = pack_bf16<N>(v);
+      float y[kHc][N];
 #pragma unroll
       for (int j = 0; j < N; ++j) {
-        float q = __fadd_rn(__fmul_rn(pr[0], y[0][j]), __fmul_rn(pr[1], y[1][j]));
-        q = __fadd_rn(q, __fmul_rn(pr[2], y[2][j]));
-        a[j] = __fadd_rn(q, __fmul_rn(pr[3], y[3][j]));
+        float x[kHc];
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) {
+          float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
+          a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
+          a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
+          y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
+        }
       }
-      *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+      uint16_t* so = stream + (size_t)r * kHcDim;
+#pragma unroll
+      for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
+      if (yraw) {
+        float a[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+          float q = __fadd_rn(__fmul_rn(pr[0], y[0][j]), __fmul_rn(pr[1], y[1][j]));
+          q = __fadd_rn(q, __fmul_rn(pr[2], y[2][j]));
+          a[j] = __fadd_rn(q, __fmul_rn(pr[3], y[3][j]));
+        }
+        *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+      }
     }
   }
   comm::finish_grid(ch, s);
 }
 
-// Single-chunk FP32 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (no mixes).
-// Grid = kArGrid (40), 1 item (4 cols = 16 B FP32 / 8 B BF16) per worker thread (warp 0 reserved for polling).
-template <int kThreads, bool kEarlyRes>
+// Single-chunk FP32/BF16 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (no mixes).
+// Grid = kArGrid (40), 16-byte items (4 FP32 cols or 8 BF16 cols) across worker threads (warp 0 reserved for polling).
+template <bool kF32, int kThreads, bool kLoop, bool kEarlyRes>
 __global__ void __launch_bounds__(kThreads)
     k_allreduce_hc_rs(comm::DevChannel ch, const uint8_t* part, int R, const uint16_t* res, const float* pre,
                       const float* post, const float* comb, uint16_t* stream, uint16_t* yraw, uint16_t* sub) {
-  constexpr int N = 4, kItems = kArCols / N;  // 32 items/row/block
+  constexpr int N = kF32 ? 4 : 8, ES = kF32 ? 4 : 2, kItems = kArCols / N;
+  using Vec = BfVec<N>;
   static_assert(kDim % (kArGrid * N) == 0 && kDim % (N * comm::kRanks) == 0, "allreduce_hc_rs geometry");
-  const int t = threadIdx.x, i = t - 32;
-  const bool item = i >= 0 && i < R * kItems;
-  const int r = item ? i / kItems : 0, d0 = blockIdx.x * kArCols + (item ? i % kItems : 0) * N;
-  const size_t off = ((size_t)r * kDim + d0) * 4;
-  const uint32_t B = (uint32_t)R * kDim * 4;
-  const uint32_t J = (uint32_t)R * (kDim / (N * comm::kRanks));  // float4 items per rank
+  static_assert(sizeof(Vec) == N * 2 && N * ES == 16, "allreduce_hc_rs item bytes");
+  const int t = threadIdx.x, nitems = R * kItems;
+  const int i0 = t - 32;
+  const bool has0 = i0 >= 0 && i0 < nitems;
+  const int r0 = has0 ? i0 / kItems : 0, d00 = blockIdx.x * kArCols + (has0 ? i0 % kItems : 0) * N;
+  const uint32_t B = (uint32_t)R * kDim * ES;
+  const uint32_t J = (uint32_t)R * (kDim / (N * comm::kRanks));  // 16-byte items per rank
+  const uint32_t ag_bytes = J * (uint32_t)sizeof(Vec);
   wait_prev();
   const uint64_t s = comm::next_seq(ch);
-  if (item) *reinterpret_cast<uint4*>(comm::send_buf(ch, s) + off) = *reinterpret_cast<const uint4*>(part + off);
+  uint8_t* sb = comm::send_buf(ch, s);
+  if constexpr (kLoop) {
+    if (t >= 32) {
+      for (int i = i0; i < nitems; i += kThreads - 32) {
+        const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
+        const size_t off = ((size_t)r * kDim + d0) * ES;
+        *reinterpret_cast<uint4*>(sb + off) = *reinterpret_cast<const uint4*>(part + off);
+      }
+    }
+  } else {
+    if (has0) {
+      const size_t off = ((size_t)r0 * kDim + d00) * ES;
+      *reinterpret_cast<uint4*>(sb + off) = *reinterpret_cast<const uint4*>(part + off);
+    }
+  }
   comm::post_grid(ch, s, B, comm::kOpReduceScatter);
+  comm::wait_all(ch, s);
+  const uint32_t warp = (uint32_t)t >> 5, lane = (uint32_t)t & 31u;
+  const uint32_t j0 = 32u * ((uint32_t)blockIdx.x + (uint32_t)kArGrid * warp) + lane;
+  constexpr uint32_t j_stride = 32u * (uint32_t)kArGrid * (uint32_t)(kThreads / 32);
+  Vec* red = reinterpret_cast<Vec*>(comm::send_buf(ch, s + 1));
+  const size_t qoff = (size_t)ch.rank * (size_t)J * 16;
+  for (uint32_t j = j0; j < J; j += j_stride) {
+    if constexpr (kF32) {
+      const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+      __nv_bfloat16 b[4] = {__float2bfloat16_rn(a.x), __float2bfloat16_rn(a.y), __float2bfloat16_rn(a.z),
+                            __float2bfloat16_rn(a.w)};
+      red[j] = *reinterpret_cast<const uint2*>(b);
+    } else {
+      float f[8];
+      comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+      red[j] = pack_bf16<8>(f);
+    }
+  }
+  comm::post_grid(ch, s + 1, ag_bytes);
   launch_dependents();
-  float po[kHc], pr[kHc];
-  float acc[kHc][N];
-  uint2 xin[kHc];
-  float cb[kHc * kHc];
-  if (item) {
+  float po0[kHc], pr0[kHc];
+  using EarlyAcc = std::conditional_t<!kLoop && kEarlyRes, float[kHc][N], uint8_t>;
+  using LateRes = std::conditional_t<!kLoop && kEarlyRes, uint8_t, Vec[kHc]>;
+  using LateComb = std::conditional_t<!kLoop && kEarlyRes, uint8_t, float[kHc * kHc]>;
+  EarlyAcc acc0;
+  LateRes xin0;
+  LateComb cb0;
+  if (has0) {
 #pragma unroll
-    for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;
-    if constexpr (kEarlyRes) {
-      uint2 lx[kHc];
+    for (int j = 0; j < kHc; ++j) po0[j] = post[r0 * kHc + j], pr0[j] = yraw ? pre[r0 * kHc + j] : 0.f;
+    if constexpr (!kLoop && kEarlyRes) {
+      Vec lx[kHc];
       float lcb[kHc * kHc];
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) lx[c] = *reinterpret_cast<const uint2*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+      for (int c = 0; c < kHc; ++c) lx[c] = *reinterpret_cast<const Vec*>(res + (size_t)r0 * kHcDim + (size_t)c * kDim + d00);
 #pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) lcb[j] = comb[r * kHc * kHc + j];
+      for (int j = 0; j < kHc * kHc; ++j) lcb[j] = comb[r0 * kHc * kHc + j];
 #pragma unroll
       for (int j = 0; j < N; ++j) {
         float x[kHc];
@@ -497,74 +538,126 @@ __global__ void __launch_bounds__(kThreads)
           float a = __fadd_rn(__fmul_rn(lcb[c], x[0]), __fmul_rn(lcb[4 + c], x[1]));
           a = __fadd_rn(a, __fmul_rn(lcb[8 + c], x[2]));
           a = __fadd_rn(a, __fmul_rn(lcb[12 + c], x[3]));
-          acc[c][j] = a;
+          acc0[c][j] = a;
         }
       }
     } else {
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const uint2*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+      for (int c = 0; c < kHc; ++c) xin0[c] = *reinterpret_cast<const Vec*>(res + (size_t)r0 * kHcDim + (size_t)c * kDim + d00);
 #pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) cb[j] = comb[r * kHc * kHc + j];
+      for (int j = 0; j < kHc * kHc; ++j) cb0[j] = comb[r0 * kHc * kHc + j];
     }
   }
-  comm::wait_all(ch, s);
-  const uint32_t warp = (uint32_t)t >> 5, lane = (uint32_t)t & 31u;
-  const uint32_t j = 32u * ((uint32_t)blockIdx.x + (uint32_t)kArGrid * warp) + lane;
-  uint2* red = reinterpret_cast<uint2*>(comm::send_buf(ch, s + 1));
-  const size_t qoff = (size_t)ch.rank * (size_t)J * 16;
-  if (j < J) {
-    const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
-    __nv_bfloat16 b[4] = {__float2bfloat16_rn(a.x), __float2bfloat16_rn(a.y), __float2bfloat16_rn(a.z),
-                          __float2bfloat16_rn(a.w)};
-    red[j] = *reinterpret_cast<const uint2*>(b);
-  }
-  comm::post_grid(ch, s + 1, B / (2 * comm::kRanks));
   comm::wait_all(ch, s + 1);
-  uint2 raw{};
-  if (item) {
-    const size_t g = ((size_t)r * kDim + d0) / 4;
-    const int owner = (int)(g / J);
-    const size_t local = g - (size_t)owner * J;
-    raw = __ldcv(reinterpret_cast<const uint2*>(comm::src(ch, s + 1, owner)) + local);
-  }
-  comm::finish_grid(ch, s + 1);
-  if (!item) return;
-  if (sub) *reinterpret_cast<uint2*>(sub + (size_t)r * kDim + d0) = raw;
-  const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
-  float v[N] = {bf2f(bp[0]), bf2f(bp[1]), bf2f(bp[2]), bf2f(bp[3])};
-  float y[kHc][N];
-  if constexpr (kEarlyRes) {
+  if constexpr (!kLoop) {
+    Vec raw{};
+    if (has0) {
+      const size_t g = ((size_t)r0 * kDim + d00) / N;
+      const int owner = (int)(g / J);
+      const size_t local = g - (size_t)owner * J;
+      raw = __ldcv(reinterpret_cast<const Vec*>(comm::src(ch, s + 1, owner)) + local);
+    }
+    comm::finish_grid(ch, s + 1);
+    if (!has0) return;
+    if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r0 * kDim + d00) = raw;
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
+    float v[N];
 #pragma unroll
-    for (int j = 0; j < N; ++j)
+    for (int q = 0; q < N; ++q) v[q] = bf2f(bp[q]);
+    float y[kHc][N];
+    if constexpr (kEarlyRes) {
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), acc[c][j])));
-  } else {
+      for (int j = 0; j < N; ++j)
 #pragma unroll
-    for (int j = 0; j < N; ++j) {
-      float x[kHc];
+        for (int c = 0; c < kHc; ++c) y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po0[c], v[j]), acc0[c][j])));
+    } else {
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
+      for (int j = 0; j < N; ++j) {
+        float x[kHc];
 #pragma unroll
-      for (int c = 0; c < kHc; ++c) {
-        float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
-        a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
-        a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
-        y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
+        for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin0[c])[j]);
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) {
+          float a = __fadd_rn(__fmul_rn(cb0[c], x[0]), __fmul_rn(cb0[4 + c], x[1]));
+          a = __fadd_rn(a, __fmul_rn(cb0[8 + c], x[2]));
+          a = __fadd_rn(a, __fmul_rn(cb0[12 + c], x[3]));
+          y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po0[c], v[j]), a)));
+        }
       }
     }
-  }
-  uint16_t* so = stream + (size_t)r * kHcDim;
+    uint16_t* so = stream + (size_t)r0 * kHcDim;
 #pragma unroll
-  for (int c = 0; c < kHc; ++c) *reinterpret_cast<uint2*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
-  if (!yraw) return;
-  float a[N];
+    for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d00) = pack_bf16<N>(y[c]);
+    if (!yraw) return;
+    float a[N];
 #pragma unroll
-  for (int j = 0; j < N; ++j) {
-    float q = __fadd_rn(__fmul_rn(pr[0], y[0][j]), __fmul_rn(pr[1], y[1][j]));
-    q = __fadd_rn(q, __fmul_rn(pr[2], y[2][j]));
-    a[j] = __fadd_rn(q, __fmul_rn(pr[3], y[3][j]));
+    for (int j = 0; j < N; ++j) {
+      float q = __fadd_rn(__fmul_rn(pr0[0], y[0][j]), __fmul_rn(pr0[1], y[1][j]));
+      q = __fadd_rn(q, __fmul_rn(pr0[2], y[2][j]));
+      a[j] = __fadd_rn(q, __fmul_rn(pr0[3], y[3][j]));
+    }
+    *reinterpret_cast<Vec*>(yraw + (size_t)r0 * kDim + d00) = pack_bf16<N>(a);
+  } else {
+    if (t >= 32) {
+      for (int i = i0; i < nitems; i += kThreads - 32) {
+        const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
+        const size_t g = ((size_t)r * kDim + d0) / N;
+        const int owner = (int)(g / J);
+        const size_t local = g - (size_t)owner * J;
+        const Vec raw = __ldcv(reinterpret_cast<const Vec*>(comm::src(ch, s + 1, owner)) + local);
+        if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = raw;
+        Vec xin[kHc];
+        float po[kHc], pr[kHc], cb[kHc * kHc];
+        if (i == i0) {
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) xin[c] = xin0[c];
+#pragma unroll
+          for (int j = 0; j < kHc; ++j) po[j] = po0[j], pr[j] = pr0[j];
+#pragma unroll
+          for (int j = 0; j < kHc * kHc; ++j) cb[j] = cb0[j];
+        } else {
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+#pragma unroll
+          for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;
+#pragma unroll
+          for (int j = 0; j < kHc * kHc; ++j) cb[j] = comb[r * kHc * kHc + j];
+        }
+        const uint16_t* bp = reinterpret_cast<const uint16_t*>(&raw);
+        float v[N];
+#pragma unroll
+        for (int q = 0; q < N; ++q) v[q] = bf2f(bp[q]);
+        float y[kHc][N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+          float x[kHc];
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) {
+            float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
+            a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
+            a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
+            y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
+          }
+        }
+        uint16_t* so = stream + (size_t)r * kHcDim;
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
+        if (yraw) {
+          float a[N];
+#pragma unroll
+          for (int j = 0; j < N; ++j) {
+            float q = __fadd_rn(__fmul_rn(pr[0], y[0][j]), __fmul_rn(pr[1], y[1][j]));
+            q = __fadd_rn(q, __fmul_rn(pr[2], y[2][j]));
+            a[j] = __fadd_rn(q, __fmul_rn(pr[3], y[3][j]));
+          }
+          *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+        }
+      }
+    }
+    comm::finish_grid(ch, s + 1);
   }
-  *reinterpret_cast<uint2*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
 }
 
 template <bool kF32, bool kMixes>
@@ -621,24 +714,49 @@ void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R,
   else launch_allreduce_hc<false, false>(ch, part, R, nullptr, 0, nullptr, nullptr, res, pr, po, cb, stream, yraw, sub, s);
 }
 
-void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, int R, const bf16* res, const float* post,
-                     const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, bool early_res,
-                     cudaStream_t s) {
-  const size_t bytes = (size_t)R * kDim * 4;
-  if (R < 1 || R > 28 || bytes > (size_t)(ch.cap & ~(32u * comm::kRanks - 1)))
-    die("allreduce_hc_rs: %d rows, %zu bytes (cap %u)", R, bytes, ch.cap);
+void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res,
+                     const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
+                     bool early_res, cudaStream_t s) {
+  const size_t bytes = (size_t)R * kDim * (f32 ? 4u : 2u);
+  if (R < 1 || R > kMaxRows || bytes > (size_t)(ch.cap & ~(32u * comm::kRanks - 1)))
+    die("allreduce_hc_rs: f32=%d %d rows, %zu bytes (cap %u)", (int)f32, R, bytes, ch.cap);
   const auto* p = static_cast<const uint8_t*>(part);
   const auto* rs = reinterpret_cast<const uint16_t*>(res);
   auto* st = reinterpret_cast<uint16_t*>(stream);
   auto* yr = reinterpret_cast<uint16_t*>(yraw);
   auto* sb = reinterpret_cast<uint16_t*>(sub);
-  if (R <= kDecodeRows) {
-    // Only instantiate <544, false> (STACK:0); <544, true> spilled STACK:8 on sm_121a.
-    (void)early_res;
-    attn::launch(k_allreduce_hc_rs<544, false>, dim3(kArGrid), dim3(544), 0, s, true, ch, p, R, rs, pre, post, comb, st, yr, sb);
+  if (f32) {
+    if (R <= kLowRows) {
+      attn::launch(k_allreduce_hc_rs<true, 288, false, false>, dim3(kArGrid), dim3(288), 0, s, true, ch, p, R, rs, pre,
+                   post, comb, st, yr, sb);
+    } else if (R <= kDecodeRows) {
+      // Only instantiate <544, false> (STACK:0); <544, true> spilled STACK:8 on sm_121a.
+      (void)early_res;
+      attn::launch(k_allreduce_hc_rs<true, 544, false, false>, dim3(kArGrid), dim3(544), 0, s, true, ch, p, R, rs, pre,
+                   post, comb, st, yr, sb);
+    } else if (R <= 28) {
+      if (early_res)
+        attn::launch(k_allreduce_hc_rs<true, 1024, false, true>, dim3(kArGrid), dim3(1024), 0, s, true, ch, p, R, rs,
+                     pre, post, comb, st, yr, sb);
+      else
+        attn::launch(k_allreduce_hc_rs<true, 1024, false, false>, dim3(kArGrid), dim3(1024), 0, s, true, ch, p, R, rs,
+                     pre, post, comb, st, yr, sb);
+    } else {
+      attn::launch(k_allreduce_hc_rs<true, 512, true, false>, dim3(kArGrid), dim3(512), 0, s, true, ch, p, R, rs, pre,
+                   post, comb, st, yr, sb);
+    }
   } else {
-    if (early_res) attn::launch(k_allreduce_hc_rs<1024, true>, dim3(kArGrid), dim3(1024), 0, s, true, ch, p, R, rs, pre, post, comb, st, yr, sb);
-    else attn::launch(k_allreduce_hc_rs<1024, false>, dim3(kArGrid), dim3(1024), 0, s, true, ch, p, R, rs, pre, post, comb, st, yr, sb);
+    (void)early_res;
+    if (R <= kDecodeRows) {
+      attn::launch(k_allreduce_hc_rs<false, 288, false, false>, dim3(kArGrid), dim3(288), 0, s, true, ch, p, R, rs, pre,
+                   post, comb, st, yr, sb);
+    } else if (R <= 28) {
+      attn::launch(k_allreduce_hc_rs<false, 480, false, false>, dim3(kArGrid), dim3(480), 0, s, true, ch, p, R, rs, pre,
+                   post, comb, st, yr, sb);
+    } else {
+      attn::launch(k_allreduce_hc_rs<false, 512, true, false>, dim3(kArGrid), dim3(512), 0, s, true, ch, p, R, rs, pre,
+                   post, comb, st, yr, sb);
+    }
   }
 }
 

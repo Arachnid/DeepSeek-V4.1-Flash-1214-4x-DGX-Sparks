@@ -22,6 +22,12 @@
 #include "model/ops.h"
 
 namespace model {
+// Runtime collective & prefill knobs defined in model.cu / prefill.cu and shared across model TUs.
+int ar_fuse_rs();
+bool wide_ar2();
+int pf_ab_wo_k0();
+bool pf_ab_4k();
+
 namespace detail {
 
 using bf16 = __nv_bfloat16;

@@ -111,19 +111,6 @@ bool wide_ar() {
   return u;
 }
 
-// DSGB10_WIDE_AR=2: as 1, and the FFN's bulk all-reduce rounds each reduced quarter to bf16 on the rank
-// that sums it, before the all-gather (comm::allreduce_bulk_f32_bf16): the all-gather carries half the bytes and the
-// separate f32_to_bf16 kernel goes. The fp32 sums and the one rounding (__float2bfloat16_rn) are the same.
-bool wide_ar2() {
-  static const bool u = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) >= 2;
-  return u;
-}
-
-// DSGB10_AR_BULK=F[,A] (needs DSGB10_WIDE_AR): rows from which the FFN (F) and the attention (A)
-// all-reduce run as the bulk chain; unset: kDecodeRows + 1 for both (wide steps only, as before).
-// DSGB10_AR_FUSE_RS=mask: opt-in fused single-chunk FP32 RS -> BF16 AG -> hc_post/hc_pre (default 0, off).
-// Must match identically across all ranks. Bit 1: narrow R=9..16; bit 2: wide R=17..28;
-// bit 4: reserved (narrow early_res removed due to STACK:8 spill); bit 8: wide early_res.
 int parse_strict_int_env(const char* name, int def_val) {
   const char* e = getenv(name);
   if (!e || !*e) return def_val;
@@ -134,6 +121,7 @@ int parse_strict_int_env(const char* name, int def_val) {
     die("%s=%s: expected base-10 integer", name, e);
   return (int)v;
 }
+
 // DSGB10_ATTN_ELIDE=mask: short-context decode attention elision (default 31; 0 restores exact v13 path).
 // Bit 1: row-bounded reindex scan; bit 2: positions-only direct selection when all rows <= 512;
 // bit 4: early-exit empty compressed target splits; bit 8 (needs 4): elide empty po scratch writes/reads;
@@ -149,16 +137,33 @@ int attn_elide() {
   }();
   return m;
 }
+}  // namespace
+
+// DSGB10_WIDE_AR=2: as 1, and the FFN's bulk all-reduce rounds each reduced quarter to bf16 on the rank
+// that sums it, before the all-gather (comm::allreduce_bulk_f32_bf16): the all-gather carries half the bytes and the
+// separate f32_to_bf16 kernel goes. The fp32 sums and the one rounding (__float2bfloat16_rn) are the same.
+bool wide_ar2() {
+  static const bool u = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) >= 2;
+  return u;
+}
+
+// DSGB10_AR_FUSE_RS=mask: fused single-chunk RS -> BF16 AG -> hc_post/hc_pre. Must match across all ranks.
+// Bit 1: FFN R=9..16; bit 2: FFN R=17..28; bit 4: reserved; bit 8: FFN R=17..28 early_res (needs bit 2);
+// TP=8 only: bit 16: FFN R=2..8; bit 32: FFN R=29..64; bit 64: Attention BF16 R=2..64; bit 128: DSpark R=2..64.
 int ar_fuse_rs() {
   static const int m = [] {
-    const int v = parse_strict_int_env("DSGB10_AR_FUSE_RS", 2);
-    if ((v & ~11) != 0 || ((v & 8) != 0 && (v & 2) == 0))
-      die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed bits 1,2,8; bit 4 reserved; bit 8 requires bit 2)", v);
-    if (v != 2) fprintf(stderr, "comm: DSGB10_AR_FUSE_RS=%d\n", v);
+    constexpr int kDef = comm::kRanks == 8 ? 243 : 2;
+    constexpr int kAllowed = comm::kRanks == 8 ? 251 : 11;
+    const int v = parse_strict_int_env("DSGB10_AR_FUSE_RS", kDef);
+    if ((v & ~kAllowed) != 0 || ((v & 8) != 0 && (v & 2) == 0))
+      die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed mask 0x%x; bit 4 reserved; bit 8 requires bit 2)", v, kAllowed);
+    if (v != kDef) fprintf(stderr, "comm: DSGB10_AR_FUSE_RS=%d\n", v);
     return v;
   }();
   return m;
 }
+
+namespace {
 int ar_bulk_min(int attn) {
   static int m[3] = {0, kDecodeRows + 1, kDecodeRows + 1};
   if (!m[0]) {
@@ -998,7 +1003,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(4, L, R);
   join(sa);
-  if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce + the separate kernels (same bits)
+  const int attn_fuse_rs = ar_fuse_rs();
+  const size_t attn_cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
+  const bool attn_rs_elig = comm::kRanks == 8 && (attn_fuse_rs & 64) != 0 && wide_ar2() && R >= 4 && R <= kMaxRows &&
+                            (size_t)R * kDim * 2 <= attn_cap_rs;
+  if (attn_rs_elig) {
+    ops::allreduce_hc_rs(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, false, st);
+  } else if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce + the separate kernels (same bits)
     comm::allreduce_bulk_bf16(ch, part, sub, (size_t)R * kDim, st);
     attn::hc_post(U(sub), U(x), a_post, a_comb, R, U(mid), st);
     attn::hc_pre(U(mid), a_pre, R, nullptr, U(yraw), nullptr, st);
@@ -1177,12 +1188,16 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
   const int fuse_rs = ar_fuse_rs();
-  const bool rs_elig = fuse_rs != 0 && wide_ar2() && R >= 9 && R <= 28 &&
-                       (size_t)R * kDim * 4 <= (size_t)(ch.cap & ~127u) &&
-                       ((R <= kDecodeRows && (fuse_rs & 1)) || (R > kDecodeRows && (fuse_rs & 2)));
+  const size_t cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
+  const bool rs_elig = fuse_rs != 0 && wide_ar2() && R >= 3 && R <= kMaxRows &&
+                       (size_t)R * kDim * 4 <= cap_rs &&
+                       ((R <= dsk::kLowRows && (fuse_rs & 16)) ||
+                        (R > dsk::kLowRows && R <= kDecodeRows && (fuse_rs & 1)) ||
+                        (R > kDecodeRows && R <= 28 && (fuse_rs & 2)) ||
+                        (R > 28 && (fuse_rs & 32)));
   if (rs_elig) {
-    const bool er = R <= kDecodeRows ? (fuse_rs & 4) != 0 : (fuse_rs & 8) != 0;
-    ops::allreduce_hc_rs(ch, ymoe, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, er, st);
+    const bool er = (R > kDecodeRows && R <= 28) && (fuse_rs & 8) != 0;
+    ops::allreduce_hc_rs(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, er, st);
   } else if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
     if (wide_ar2()) {
       comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
@@ -1967,10 +1982,21 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   const bool pf_small = env_on("DSGB10_PF_SMALL");
   int pf_cgroups = getenv("DSGB10_PF_CGROUPS") ? atoi(getenv("DSGB10_PF_CGROUPS")) : 4;
   if (pf_cgroups < 1 || kDim % pf_cgroups != 0 || (kDim / pf_cgroups) % 128 != 0) pf_cgroups = 4;
+  const uint32_t pf_wo_k0_enc = (uint32_t)(pf_ab_wo_k0() + 1) & 0xfu;
+  const bool pf_woa_fp8 = env_on("DSGB10_PF_WOA_FP8");
+  const bool pf_woa_pq = env_on("DSGB10_PF_WOA_PQ");
+  const bool pf_attn64 = env_on("DSGB10_PF_ATTN64");
+  const bool pf_sum4_fuse = env_on("DSGB10_PF_SUM4_FUSE");
+  const bool pf_ab_wob3 = env_on("DSGB10_PF_AB_WOB3");
+  const bool pf_ab_wo = getenv("DSGB10_PF_AB_WO") && atoi(getenv("DSGB10_PF_AB_WO")) != 0;
   c.pf_layout_flags = (uint32_t(pf_dmr) << 0) | (uint32_t(pf_ab_ffn) << 1) | (uint32_t(pf_local_pair) << 2) |
                       (uint32_t(pf_idx_stride) << 3) | (uint32_t(pf_wpf_fuse) << 4) |
                       (uint32_t(pf_swa_boundary) << 5) | (uint32_t(pf_pack_qkv) << 6) |
-                      (uint32_t(pf_small) << 7) | (uint32_t(pf_cgroups & 0xff) << 8);
+                      (uint32_t(pf_small) << 7) | (uint32_t(pf_cgroups & 0xff) << 8) |
+                      (pf_wo_k0_enc << 16) | (uint32_t(pf_ab_4k()) << 20) |
+                      (uint32_t(pf_woa_fp8) << 21) | (uint32_t(pf_woa_pq) << 22) |
+                      (uint32_t(pf_attn64) << 23) | (uint32_t(pf_sum4_fuse) << 24) |
+                      (uint32_t(pf_ab_wob3) << 25) | (uint32_t(pf_ab_wo) << 26);
   const uint32_t ag_cap =
       getenv("DSGB10_AG_PIECE") ? (uint32_t)strtoul(getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
   const uint32_t piece = std::min<uint32_t>(channel_cap, ag_cap ? ag_cap : channel_cap) & ~63u;

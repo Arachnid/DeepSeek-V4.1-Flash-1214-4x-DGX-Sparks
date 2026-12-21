@@ -70,9 +70,100 @@ inline constexpr uint32_t kBatchCostUsV7[ops::kMaxSess + 1][kBatchCostBuckets] =
      80800, 87800, 95200, 102500, 119500, 134000, 148500, 163000},
 };
 
+// Representative full-step GPU microseconds C[S][b] calibrated on live 8x GB10 (TP=8, sm_121a)
+// with OEA=off, CERT=1, WIDE=64, WIDE_EXACT=95, WIDE_AR=2, AR_FUSE_RS=243 (v16 Bet 2, live-fitted R=1..56).
+inline constexpr uint32_t kBatchCostUsTp8[ops::kMaxSess + 1][kBatchCostBuckets] = {
+    {0},
+    // S = 1 (live: R=1..8: 12.3, 14.1, 16.0, 17.6, 19.6, 21.1, 22.2, 23.4 ms)
+    {0, 12300, 14100, 16000, 17600, 19600, 21100, 22200, 23400, 24800, 26200, 27600, 29000, 30400, 31800, 33200, 34400,
+     39500, 44500, 49500, 56000, 65800, 73800, 81800, 90500},
+    // S = 2
+    {0, 12400, 14200, 16300, 18100, 20100, 21700, 22600, 24300, 25500, 27200, 28500, 29700, 31000, 32400, 33900, 34700,
+     40000, 45000, 50000, 56800, 66600, 74600, 82600, 91300},
+    // S = 3
+    {0, 12500, 14300, 16600, 18700, 20600, 22400, 22800, 25200, 26200, 28200, 29400, 30400, 31600, 33000, 34600, 35000,
+     40400, 45500, 50500, 57500, 67300, 75300, 83300, 92000},
+    // S = 4 (live: R=4: 19.2, R=6: 23.0, R=8: 26.2, R=10: 29.2, R=12: 31.1, R=14: 33.6, R=16: 35.2, Rb=20: 40.9 ms)
+    {0, 12600, 14400, 16900, 19200, 21200, 23000, 23400, 26200, 27000, 29200, 30300, 31100, 32200, 33600, 35200, 35400,
+     40900, 46000, 51000, 58200, 68000, 76000, 84000, 92800},
+    // S = 5
+    {0, 12800, 14500, 16950, 19250, 21300, 23050, 23500, 26250, 27100, 29300, 30450, 31300, 32500, 33850, 35450, 35800,
+     41500, 46500, 51400, 58600, 68400, 76400, 84400, 93200},
+    // S = 6
+    {0, 13000, 14600, 17000, 19300, 21400, 23100, 23600, 26300, 27200, 29400, 30600, 31500, 32800, 34100, 35700, 36200,
+     42100, 47000, 51800, 59000, 68800, 76800, 84800, 93600},
+    // S = 7
+    {0, 13200, 14700, 17050, 19350, 21500, 23150, 23700, 26350, 27300, 29500, 30750, 31700, 33100, 34350, 35950, 36600,
+     42700, 47500, 52200, 59400, 69200, 77200, 85200, 94000},
+    // S = 8 (live: R=12: 31.9, R=14: 34.6, R=16: 37.0-38.5 ms)
+    {0, 13400, 14800, 17100, 19400, 21600, 23200, 23800, 26400, 27400, 29600, 30900, 31900, 33400, 34600, 36200, 37000,
+     43300, 48000, 52600, 59800, 69600, 77600, 85600, 94400},
+    // S = 9
+    {0, 13575, 14850, 17100, 19400, 21550, 23200, 23850, 26350, 27350, 29575, 31000, 31960, 33625, 34775, 36425, 37325,
+     43810, 48450, 52860, 60100, 69900, 77875, 85850, 94660},
+    // S = 10
+    {0, 13750, 14900, 17100, 19400, 21500, 23200, 23900, 26300, 27300, 29550, 31100, 32025, 33850, 34950, 36650, 37650,
+     44325, 48900, 53125, 60400, 70200, 78150, 86100, 94925},
+    // S = 11
+    {0, 13925, 14950, 17100, 19400, 21450, 23200, 23950, 26250, 27250, 29525, 31200, 32090, 34075, 35125, 36875, 37975,
+     44840, 49350, 53390, 60700, 70500, 78425, 86350, 95190},
+    // S = 12
+    {0, 14100, 15000, 17100, 19400, 21400, 23200, 24000, 26200, 27200, 29500, 31300, 32150, 34300, 35300, 37100, 38300,
+     45350, 49800, 53650, 61000, 70800, 78700, 86600, 95450},
+    // S = 13
+    {0, 14275, 15050, 17100, 19400, 21350, 23150, 24050, 26150, 27150, 29475, 31400, 32210, 34525, 35475, 37325, 38625,
+     45860, 50250, 53910, 61300, 71100, 78975, 86850, 95710},
+    // S = 14
+    {0, 14450, 15100, 17100, 19400, 21300, 23100, 24100, 26100, 27100, 29450, 31500, 32275, 34750, 35650, 37550, 38950,
+     46375, 50700, 54175, 61600, 71400, 79250, 87100, 95975},
+    // S = 15
+    {0, 14625, 15150, 17100, 19400, 21250, 23050, 24150, 26050, 27050, 29425, 31600, 32340, 34975, 35825, 37775, 39275,
+     46890, 51150, 54440, 61900, 71700, 79525, 87350, 96240},
+    // S = 16 (live: R=16: 39.6, Rb=20: 47.4, Rb=24: 51.6, Rb=28: 54.7, Rb=32: 62.2, Rb=40: 72.0, Rb=48: 79.8, Rb=56: 87.6 ms)
+    {0, 14800, 15200, 17100, 19400, 21200, 23000, 24200, 26000, 27000, 29400, 31700, 32400, 35200, 36000, 38000, 39600,
+     47400, 51600, 54700, 62200, 72000, 79800, 87600, 96500},
+};
+
+inline bool batch_tp8_cost_on() {
+  static const bool on = [] {
+    if constexpr (comm::kRanks != 8) return false;
+    const char* v = std::getenv("DSGB10_TP8_COST");
+    return !v || !*v || std::atoi(v) != 0;
+  }();
+  return on;
+}
+
+inline const uint32_t* batch_cost_row(int S) {
+  const int sc = S < 1 ? 1 : (S > ops::kMaxSess ? ops::kMaxSess : S);
+  return batch_tp8_cost_on() ? kBatchCostUsTp8[sc] : kBatchCostUsV7[sc];
+}
+
+inline int batch_wide_min_sessions() {
+  static const int ws = [] {
+    const char* v = std::getenv("DSGB10_WIDE_S");
+    if (v && *v) return std::atoi(v);
+    return batch_tp8_cost_on() ? 4 : 6;
+  }();
+  return ws;
+}
+
+inline double batch_lambda_max() { return batch_tp8_cost_on() ? 1.50 : 0.60; }
+
+inline uint32_t batch_cost_fingerprint() {
+  uint32_t h = 2166136261u;
+  for (int S = 1; S <= ops::kMaxSess; ++S) {
+    const uint32_t* row = batch_cost_row(S);
+    for (int b = 0; b < kBatchCostBuckets; ++b) {
+      h ^= row[b];
+      h *= 16777619u;
+    }
+  }
+  return h;
+}
+
 inline uint32_t batch_tail_us(int S, int b) {
   if (S < 1 || S > ops::kMaxSess || b < 1 || b >= kBatchCostBuckets) return 0;
-  const uint32_t base = kBatchCostUsV7[S][b];
+  const uint32_t base = batch_cost_row(S)[b];
   // Upper-tail guard: +6% for exact R<=16, +8% for wide64 buckets.
   return b <= kDecodeRows ? (base * 106u) / 100u : (base * 108u) / 100u;
 }
@@ -86,10 +177,10 @@ inline uint32_t batch_max_step_us(int S) {
   }();
   if (mode >= 0) return (uint32_t)mode;
   // Auto per-S ITL tail caps (compared against batch_tail_us = 1.06x..1.08x representative):
-  //   S <= 5  : uncapped (R<=16 already <= 62ms)
-  //   S = 6..8: 72ms tail cap (keeps C=6..8 in exact R<=16 <= 64.3ms, eliminating 85-112ms wide spikes)
-  //   S = 9..12: 95ms tail cap (allows up to Rb=24 <= 86ms)
-  //   S = 13..16: 104ms tail cap (allows up to Rb=28 <= 95ms, eliminating 102-126ms Rb>=32 spikes)
+  //   S <= 5  : uncapped
+  //   S = 6..8: 72ms tail cap
+  //   S = 9..12: 95ms tail cap
+  //   S = 13..16: 104ms tail cap
   if (S <= 5) return 0;
   if (S <= 8) return 72000u;
   if (S <= 12) return 95000u;
@@ -98,11 +189,12 @@ inline uint32_t batch_max_step_us(int S) {
 
 inline uint32_t batch_allowed_mask(int S, int rows_cap, uint32_t max_step_us) {
   if (S < 1 || S > ops::kMaxSess) return 0;
+  const uint32_t* row = batch_cost_row(S);
   uint32_t mask = 0;
   const int lim = rows_cap < kMaxRows ? rows_cap : kMaxRows;
   for (int R = S; R <= lim; ++R) {
     const int b = ops::spec_body(R) + 1;
-    if (b >= 1 && b < kBatchCostBuckets && kBatchCostUsV7[S][b] > 0) {
+    if (b >= 1 && b < kBatchCostBuckets && row[b] > 0) {
       if (max_step_us == 0 || batch_tail_us(S, b) <= max_step_us) mask |= (1u << b);
     }
   }

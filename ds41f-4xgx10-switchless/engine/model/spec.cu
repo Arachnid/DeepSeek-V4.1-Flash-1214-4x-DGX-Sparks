@@ -899,9 +899,15 @@ class RingComm final : public dspark::Comm {
   }
   bool all_reduce_hc(const void* src, bool f32, int rows, const uint16_t* res, const float* post,
                      const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) override {
-    if (use_draft_ar_bulk(rows, f32)) return false;
     if (rows < 1 || rows > model::kMaxRows) return false;
-    const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4 : 2);
+    const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4u : 2u);
+    if (comm::kRanks == 8 && (model::ar_fuse_rs() & 128) != 0 && model::wide_ar2() && rows >= 2 &&
+        bytes <= (size_t)(ch_.cap & ~(32u * comm::kRanks - 1))) {
+      ops::allreduce_hc_rs(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
+                           reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), false, s);
+      return true;
+    }
+    if (use_draft_ar_bulk(rows, f32)) return false;
     if (bytes > ch_.cap) return false;
     ops::allreduce_hc(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
                       reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), s);
