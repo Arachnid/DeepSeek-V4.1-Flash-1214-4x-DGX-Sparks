@@ -687,12 +687,20 @@ int main(int argc, char** argv) {
   comm::Ring ring(ro);
   {
     // Stage 1 also rejects incompatible peers during transport setup.
-    const int hello[2] = {a.rank, comm::kRanks};
-    int peers[comm::kRanks][2];
+    const int hello[] = {a.rank, comm::kRanks,
+#if DSGB10_RANKS == 8
+                         !std::getenv("DSGB10_PF_W2_P24A") || std::atoi(std::getenv("DSGB10_PF_W2_P24A")) == 1,
+                         !std::getenv("DSGB10_TP8_MOE9") || std::atoi(std::getenv("DSGB10_TP8_MOE9")) != 0,
+#endif
+    };
+    int peers[comm::kRanks][std::size(hello)];
     ring.allgather_host(hello, peers, sizeof hello);
     for (int r = 0; r < comm::kRanks; ++r)
       if (peers[r][0] != r || peers[r][1] != comm::kRanks)
         die("startup: expected rank %d of %d, got %d of %d", r, comm::kRanks, peers[r][0], peers[r][1]);
+    for (int r = 1; r < comm::kRanks; ++r)
+      for (size_t i = 2; i < std::size(hello); ++i)
+        if (peers[r][i] != peers[0][i]) die("startup: TP8 MoE configuration mismatch on rank %d", r);
     const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
     model::RankConfig all_cfg[comm::kRanks] = {};
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);

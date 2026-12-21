@@ -1287,7 +1287,10 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   const bool dmr =
       dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, hq_perm);
   float *p24_ymoe = nullptr, *p24_ysum = nullptr;
-  const bool p24a = !dmr && dsk::moe_p24a_out_ptrs(p.moe_ws, M, kExperts, Q, &p24_ymoe, &p24_ysum);
+  // Standalone TP8 consumes ordinary HQ and emits full FP32 rows. Retain
+  // the same ordered RS and final BF16 conversion as the fused path.
+  const bool p24a = !dmr && (kRanks == 4 || !hq_perm) &&
+                    dsk::moe_p24a_out_ptrs(p.moe_ws, M, kExperts, Q, &p24_ymoe, &p24_ysum);
   const bool fuses = !dmr && (dsk::moe_prefill_fuses(M) || p24a);
   float* const ymoe_use = p24a ? p24_ymoe : p.ymoe;
   float* const ysum_use = p24a ? p24_ysum : p.ysum;
