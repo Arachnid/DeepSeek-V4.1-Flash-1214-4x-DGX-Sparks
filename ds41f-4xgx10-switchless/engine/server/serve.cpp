@@ -1229,7 +1229,7 @@ class Server {
     if (chunk(*it, has_decoders)) settle(it);
   }
 
-  // Finish any in-progress sliced prefill piece before shutdown (g_stop) so all 4 ranks stay
+  // Finish any in-progress sliced prefill piece before shutdown (g_stop) so all ranks stay
   // synchronized and no partial KV rings or snapshots are ever persisted by keep().
   void drain_owner_for_stop() {
     if (!owner_.active) return;
