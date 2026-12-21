@@ -7,6 +7,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -92,6 +94,7 @@ struct Store::Impl {
     uint64_t base = 0, sbase = 0;
     uint64_t lo = 0, hi = 0;  // rows this source holds
   } src[kLayers];
+  uint8_t* resident[kLayers] = {};
   std::vector<int> fds;
   bool two_part = false;
 
@@ -163,12 +166,23 @@ struct Store::Impl {
   std::thread worker;
 
   std::atomic<uint64_t> st_requests{0}, st_lookups{0}, st_hits{0}, st_joined{0}, st_reads{0}, st_bytes{0},
-      st_evictions{0}, st_pads{0};
+      st_evictions{0}, st_pads{0}, st_ram{0};
 
-  Impl(const StoreConfig& c, const HashMap& m) : cfg(c), sp(Split::of(m)) {
+  Impl(const StoreConfig& c, const HashMap& m) : cfg(c) {
+    if (cfg.ram) {
+      if (cfg.source != Source::KitShard || cfg.rank < 0) die("engram: RAM mode requires packed rank shards");
+      // Bound the split multiplication before constructing the ownership table.
+      for (auto n : m.num_embeddings)
+        if (n <= 0 || n > UINT32_MAX) die("engram: invalid RAM table size");
+    }
+    sp = Split::of(m);
     for (int l = 0; l < kLayers; l++) table_rows[l] = m.num_embeddings[l];
     if (cfg.rank < -1 || cfg.rank >= kWorld) die("engram: bad rank %d", cfg.rank);
     open_sources(m);
+    if (cfg.ram) {
+      worker = std::thread([this] { run(); });
+      return;
+    }
     qd = cfg.queue_depth < 1 ? 1 : cfg.queue_depth;
     ring = std::make_unique<Uring>(unsigned(2 * qd));
     ring->register_files(fds.data(), unsigned(fds.size()));
@@ -195,19 +209,78 @@ struct Store::Impl {
     stop.store(true, std::memory_order_seq_cst);
     wake();
     worker.join();
+    for (int l = 0; l < kLayers; ++l)
+      if (resident[l]) munmap(resident[l], (src[l].hi - src[l].lo) * kRowBytes);
     ring.reset();  // all CQEs retired, release the registration before the mapping
     if (bounce) munmap(bounce, bounce_bytes);
     for (int fd : fds) close(fd);
+  }
+
+  static void read_exact(int fd, const char* path, void* dst, size_t bytes, off_t off) {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (bytes) {
+      const ssize_t n = pread(fd, p, bytes, off);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) die("engram: %s at %lld: %s", path, (long long)off, n ? strerror(errno) : "unexpected EOF");
+      p += n;
+      bytes -= n;
+      off += n;
+    }
+  }
+
+  void load_ram(int l, int fd, const struct stat& before) {
+    const char* path = cfg.shard[l].c_str();
+    const auto& s = src[l];
+    if (s.hi < s.lo || s.hi - s.lo > (INT64_MAX - s.base) / kRowBytes)
+      die("engram: %s: invalid range", path);
+    const uint64_t bytes = (s.hi - s.lo) * kRowBytes;
+    if (!S_ISREG(before.st_mode) || bytes > SIZE_MAX || before.st_size != off_t(s.base + bytes))
+      die("engram: %s: expected %llu bytes", path, (unsigned long long)(s.base + bytes));
+    if (bytes) {
+      auto* data = static_cast<uint8_t*>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+      if (data == MAP_FAILED) die("engram: mmap %s: %s", path, strerror(errno));
+      madvise(data, bytes, MADV_WILLNEED);
+      posix_fadvise(fd, s.base, bytes, POSIX_FADV_SEQUENTIAL);
+      // Release each copied range promptly on unified memory, even after short reads.
+      for (size_t pos = 0; pos < bytes;) {
+        const size_t chunk = std::min<size_t>(bytes - pos, 8u << 20);
+        const off_t off = s.base + pos;
+        read_exact(fd, path, data + pos, chunk, off);
+        posix_fadvise(fd, off, chunk, POSIX_FADV_DONTNEED);
+        pos += chunk;
+      }
+      posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // header and any partial pages at EOF
+      if (mprotect(data, bytes, PROT_READ)) die("engram: mprotect %s: %s", path, strerror(errno));
+      struct rlimit lim{};
+      if (!getrlimit(RLIMIT_MEMLOCK, &lim) && lim.rlim_cur < bytes)
+        std::fprintf(stderr, "engram: %s: unlocked (memlock limit %llu bytes)\n", path, (unsigned long long)lim.rlim_cur);
+      else if (mlock(data, bytes))
+        std::fprintf(stderr, "engram: %s: unlocked (mlock: %s)\n", path, strerror(errno));
+      else
+        std::fprintf(stderr, "engram: %s: locked %llu bytes\n", path, (unsigned long long)bytes);
+      resident[l] = data;
+    }
+    struct stat after{};
+    if (stat(path, &after) || before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+        before.st_size != after.st_size || before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+        before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)
+      die("engram: %s changed during preload", path);
+    close(fd);
   }
 
   void open_sources(const HashMap& m) {
     if (cfg.source == Source::KitShard) {
       if (cfg.rank < 0) die("engram: the kit shards hold one rank each; single-box mode reads the checkpoint");
       for (int l = 0; l < kLayers; l++) {
-        const int fd = open(cfg.shard[l].c_str(), O_RDONLY | O_DIRECT);
+        const int fd = open(cfg.shard[l].c_str(), O_RDONLY | (cfg.ram ? O_CLOEXEC : O_DIRECT));
         if (fd < 0) die("engram: open %s: %s", cfg.shard[l].c_str(), strerror(errno));
         uint64_t h[6];
-        if (pread(fd, h, sizeof(h), 0) != sizeof(h)) {
+        struct stat before{};
+        if (cfg.ram) {
+          if (fstat(fd, &before)) die("engram: stat %s: %s", cfg.shard[l].c_str(), strerror(errno));
+          read_exact(fd, cfg.shard[l].c_str(), h, sizeof(h), 0);
+        } else if (pread(fd, h, sizeof(h), 0) != sizeof(h)) {
           // O_DIRECT may refuse a small unaligned read; fall back to a buffered descriptor
           const int bfd = open(cfg.shard[l].c_str(), O_RDONLY);
           if (bfd < 0 || pread(bfd, h, sizeof(h), 0) != sizeof(h)) die("engram: %s: header", cfg.shard[l].c_str());
@@ -221,7 +294,8 @@ struct Store::Impl {
               (unsigned long long)h[2], (unsigned long long)h[3], cfg.rank, (long long)sp.lo[l][cfg.rank],
               (long long)sp.lo[l][cfg.rank + 1]);
         src[l] = {int(fds.size()), -1, 4096, 0, h[2], h[3]};
-        fds.push_back(fd);
+        if (cfg.ram) load_ram(l, fd, before);
+        else fds.push_back(fd);
       }
     } else {
       const dsw::Checkpoint ck = dsw::Checkpoint::open(cfg.checkpoint);
@@ -277,6 +351,33 @@ struct Store::Impl {
     a.complete = true;
     st_requests.fetch_add(1, std::memory_order_relaxed);
     a.r.done->store(a.r.seq, std::memory_order_release);
+  }
+
+  // No cache, joins or speculative work. Publish only after the last copy,
+  // including the case where this rank owns none of the requested rows.
+  bool scan_ram() {
+    const uint32_t tail = q_tail.load(std::memory_order_acquire);
+    if (q_scan == tail) return false;
+    while (q_scan != tail) {
+      Active& a = q[q_scan % kQ];
+      const Request& r = a.r;
+      const auto& s = src[r.layer];
+      size_t count = 0;
+      for (int p = 0; p < r.n_pos; ++p) {
+        const uint32_t* ids = r.ids + (size_t(p) * kLayers + r.layer) * kCols;
+        for (int c = 0; c < kCols; ++c) {
+          const uint64_t row = ids[c];
+          if (row < s.lo || row >= s.hi) continue;
+          std::memcpy(r.out + count++ * kRowBytes, resident[r.layer] + (row - s.lo) * kRowBytes, kRowBytes);
+        }
+      }
+      st_lookups.fetch_add(count, std::memory_order_relaxed);
+      st_ram.fetch_add(count, std::memory_order_relaxed);
+      complete(a);
+      ++q_scan;
+    }
+    retire();
+    return true;
   }
 
   // Resolves the cells of requests in order until resources run out. Returns true on progress.
@@ -604,12 +705,40 @@ struct Store::Impl {
     submit_reads();
   }
 
+  void sleep_worker(timespec* top) {
+    const uint32_t v = futex_word.load(std::memory_order_seq_cst);
+    sleeping.store(true, std::memory_order_seq_cst);
+    if (q_tail.load(std::memory_order_seq_cst) == q_scan && !stop.load(std::memory_order_seq_cst) &&
+        clear_state.load(std::memory_order_seq_cst) != 1 && !hinted.load())
+      syscall(SYS_futex, &futex_word, FUTEX_WAIT_PRIVATE, v, top, nullptr, 0);
+    sleeping.store(false, std::memory_order_seq_cst);
+  }
+
+  void run_ram() {
+    const uint64_t spin_ns = cfg.spin_us < 0 ? UINT64_MAX : uint64_t(cfg.spin_us) * 1000;
+    uint64_t last = now_ns();
+    for (;;) {
+      if (scan_ram()) last = now_ns();
+      // Observe stop/clear before checking for newly accepted work.
+      const bool stopping = stop.load();
+      if (stopping || clear_state.load() == 1) {
+        if (q_scan != q_tail.load()) continue;
+        if (stopping) break;
+        clear_state.store(2, std::memory_order_release);
+      }
+      if (now_ns() - last >= spin_ns) sleep_worker(nullptr);
+    }
+  }
+
   void run() {
     if (cfg.cpu >= 0) {
       cpu_set_t set;
       CPU_ZERO(&set);
       CPU_SET(cfg.cpu, &set);
       pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+    if (cfg.ram) return run_ram();
+    if (cfg.cpu >= 0) {
       // the io-wq workers off cfg.cpu (StoreConfig::iowq_avoid): measured on GB10 + ZFS, 1 KiB O_DIRECT
       // random reads at depth 128 give 19.5k/s with every worker on one CPU and 241k/s across the rest.
       // The mask goes on after this thread's first submit (iowq_set): the ring was made on another thread,
@@ -697,12 +826,7 @@ struct Store::Impl {
         to = {time_t(rem / 1000000000), long(rem % 1000000000)};
         top = &to;
       }
-      const uint32_t v = futex_word.load(std::memory_order_seq_cst);
-      sleeping.store(true, std::memory_order_seq_cst);
-      if (q_tail.load(std::memory_order_seq_cst) == q_scan && !stop.load(std::memory_order_seq_cst) &&
-          clear_state.load(std::memory_order_seq_cst) != 1 && !hinted.load())
-        syscall(SYS_futex, &futex_word, FUTEX_WAIT_PRIVATE, v, top, nullptr, 0);
-      sleeping.store(false, std::memory_order_seq_cst);
+      sleep_worker(top);
       // `last` stays: a request that woke us counts as work on the next pass, a timeout does not
     }
   }
@@ -723,6 +847,7 @@ StoreStats Store::stats() const {
   s.reads = impl_->st_reads.load(std::memory_order_relaxed);
   s.read_bytes = impl_->st_bytes.load(std::memory_order_relaxed);
   s.evictions = impl_->st_evictions.load(std::memory_order_relaxed);
+  s.ram_loads = impl_->st_ram.load(std::memory_order_relaxed);
   s.pad_reads = impl_->st_pads.load(std::memory_order_relaxed);
   return s;
 }

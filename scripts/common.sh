@@ -13,7 +13,8 @@ fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
 # then fill in defaults from scripts/config.sh.
 load_config() {
   local saved_vars=(
-    TP_RANKS ENGINE_BUILD_DIR WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
+    TP_RANKS ENGINE_BUILD_DIR ENGRAM_RAM WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
+    DSGB10_AR_FUSE_RS DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM
     FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
@@ -43,6 +44,12 @@ load_config() {
   # A shared local.sh commonly pins the legacy four-rank fleet. Keep an explicit caller override.
   if [[ ${TP_RANKS:-4} == 8 && -z ${exported[FLEET_FILE]:-} && ${FLEET_FILE:-} == "$HOME/fleet.conf" ]]; then
     unset FLEET_FILE
+  fi
+  # Use config.sh's 16/16 defaults on TP=8 even when a shared local.sh
+  # shrinks the four-rank pool. Preserve each caller override independently.
+  if [[ ${TP_RANKS:-4} == 8 ]]; then
+    [[ -v exported[SLOTS] ]] || unset SLOTS
+    [[ -v exported[BIG_SLOTS] ]] || unset BIG_SLOTS
   fi
   # shellcheck source=scripts/config.sh
   source "$ROOT_DIR/scripts/config.sh"
@@ -513,6 +520,14 @@ check_nodes() {
 }
 
 build_service_env() {
+  if [[ "$TP_RANKS" == 8 ]]; then
+    [[ "$SLOTS" =~ ^[0-9]+$ && "$BIG_SLOTS" =~ ^[0-9]+$ ]] || fail E_CONFIG "SLOTS and BIG_SLOTS must be whole numbers."
+    local slots=$((10#$SLOTS)) big=$((10#$BIG_SLOTS))
+    (( slots >= 1 && slots <= 16 )) || fail E_CONFIG "SLOTS must be between 1 and 16."
+    if (( big > 0 && big < slots && slots + 7 * big > 64 )); then
+      fail E_CONFIG "SLOTS=$slots BIG_SLOTS=$big exceeds 64 units. Use at most $(((64 - slots) / 7)) big slots in a mixed pool or set BIG_SLOTS=$slots for all full-sized slots."
+    fi
+  fi
   local addrs
   addrs=$(detect_listen_addrs)
 
@@ -521,6 +536,8 @@ build_service_env() {
     margin_gib=$([[ "$VISION" == 1 ]] && echo 4 || echo 2)
   fi
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
+  [[ "$ENGRAM_RAM" != 1 ]] || eargs+=" --engram-ram"
+  [[ -z ${DSGB10_ENGRAM_RAM:-} ]] || eargs+=" --setenv DSGB10_ENGRAM_RAM=$DSGB10_ENGRAM_RAM"
   eargs+=" --setenv DSGB10_BUDGET=1"
   if [[ "$OEA" != off && -n "$OEA" ]]; then
     eargs+=" --setenv DSGB10_OEA=$OEA"
@@ -547,6 +564,14 @@ build_service_env() {
     unset DSGB10_RING_DIRECT DSGB10_RING_RSBAL || true
   fi
   eargs+=" --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2"
+  if [[ "$TP_RANKS" == 8 ]]; then
+    eargs+=" --setenv DSGB10_AR_FUSE_RS=${DSGB10_AR_FUSE_RS:-3}"
+    # Carry caller overrides to every rank, including SSH workers.
+    local knob
+    for knob in DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL; do
+      [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
+    done
+  fi
   eargs+=" --setenv DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32"
   eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560 --prefill-rows 12288 --ring-cap 16777216"
   eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=4"

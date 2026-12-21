@@ -286,6 +286,7 @@ struct Args {
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
   int step_timeout_s = 120, engram_cache_mib = 4096;
+  bool engram_ram = false;       // --engram-ram: preload both packed shards
   bool engram_prefault = false;  // --engram-prefault: commit the whole Engram cache before serving
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
@@ -362,6 +363,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
+    else if (s == "--engram-ram") a.engram_ram = true;
     else if (s == "--engram-prefault") a.engram_prefault = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
@@ -490,6 +492,7 @@ Args parse(int argc, char** argv) {
   };
   path(a.weights, me.weights, "WEIGHTS", "--weights");
   if (!a.draft_weights.empty()) a.draft_weights = comm::fleet_path(a.draft_weights, a.rank);
+  if (const char* v = std::getenv("DSGB10_ENGRAM_RAM")) a.engram_ram = std::atoi(v) != 0;
   if (!a.no_engram) {
     path(a.hashmap, me.hashmap, "HASHMAP", "--hashmap");
     std::string dir = me.engram;
@@ -658,7 +661,8 @@ int main(int argc, char** argv) {
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());
-  if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
+  if (!a.no_engram && a.engram_ram) std::printf("; Engram resident shards");
+  else if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
   std::printf("\n");
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
@@ -683,16 +687,26 @@ int main(int argc, char** argv) {
   comm::Options ro;
   ro.fleet = a.fleet;
   ro.rank = a.rank;
+  ro.server_config = true;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
   {
-    // Stage 1 also rejects incompatible peers during transport setup.
-    const int hello[2] = {a.rank, comm::kRanks};
-    int peers[comm::kRanks][2];
+    // Bump comm::kServerProtocol when changing the startup exchanges.
+    const int hello[] = {a.rank, comm::kRanks, a.no_engram ? -1 : int(a.engram_ram),
+#if DSGB10_RANKS == 8
+                         !std::getenv("DSGB10_PF_W2_P24A") || std::atoi(std::getenv("DSGB10_PF_W2_P24A")) == 1,
+                         !std::getenv("DSGB10_TP8_MOE9") || std::atoi(std::getenv("DSGB10_TP8_MOE9")) != 0,
+#endif
+    };
+    int peers[comm::kRanks][std::size(hello)];
     ring.allgather_host(hello, peers, sizeof hello);
     for (int r = 0; r < comm::kRanks; ++r)
       if (peers[r][0] != r || peers[r][1] != comm::kRanks)
         die("startup: expected rank %d of %d, got %d of %d", r, comm::kRanks, peers[r][0], peers[r][1]);
+    for (int r = 1; r < comm::kRanks; ++r)
+      for (size_t i = 2; i < std::size(hello); ++i)
+        if (peers[r][i] != peers[0][i]) die("startup: %s configuration mismatch on rank %d",
+                                            i == 2 ? "Engram" : i == 3 ? "P24A" : "MoE9", r);
     const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
     model::RankConfig all_cfg[comm::kRanks] = {};
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
@@ -710,11 +724,13 @@ int main(int argc, char** argv) {
     }
   }
   check_copy_config(ring, a);
+  ring.finish_config();
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
     r2.port = ro.port + 1, r2.proxy_cpu = 6;
     ring2 = std::make_unique<comm::Ring>(r2);
+    ring2->finish_config();
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
   // 3. weights (the DSpark blocks with --spec)
@@ -767,6 +783,7 @@ int main(int argc, char** argv) {
     sc.cpu = 9;
     sc.iowq_avoid = {5, 6, 12, 15};  // the ring proxies (comm::Options::proxy_cpu, the probe ring's), serve's
                                      // I/O threads (serve.cpp kIoCpu) and the main thread (pin_self below)
+    sc.ram = a.engram_ram;
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
     sc.prefault_cache = a.engram_prefault;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
@@ -848,29 +865,29 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    const size_t cache_total = (a.no_engram || a.engram_ram) ? 0 : (size_t)a.engram_cache_mib << 20;
     // a prefaulted cache is already committed, so it is already missing from MemAvailable
     const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
     std::string attic_why;
     const uint64_t attic_avail = model::attic::probe_largest(&attic_why);
-    const uint64_t mine[4] = {
-        dfree, avail,
-        std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
-        attic_avail};
-    uint64_t all[comm::kRanks][4];
-    ring.allgather_host(mine, all, sizeof mine);
-    uint64_t attic_min = UINT64_MAX;
-    for (const auto& r : all) attic_min = std::min(attic_min, r[3]);
-    attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
-    auto sys_for = [&](uint64_t m) {
-      uint64_t sm = UINT64_MAX;
-      for (const auto& r : all) {
-        const uint64_t d = r[0] > m ? r[0] - m : 0;
-        const uint64_t h = r[1] > m + cache ? r[1] - m - cache : 0;
-        sm = std::min(sm, std::min(d, h));
-      }
-      return sm;
+    // Deduct only this rank's uncommitted SSD cache. Reduce before subtracting
+    // the common margin so a relaxed margin uses the same offers on every rank.
+    struct Offer {
+      uint64_t device, host, usable, attic, margin, limit;
     };
+    const Offer mine{dfree, avail, std::min(dfree, avail > cache ? avail - cache : 0),
+                     attic_avail, margin, uint64_t(a.session_gib * gib)};
+    Offer all[comm::kRanks];
+    ring.allgather_host(&mine, all, sizeof mine);
+    uint64_t attic_min = UINT64_MAX, usable_min = UINT64_MAX;
+    for (const auto& r : all) {
+      if (r.margin != mine.margin || r.limit != mine.limit)
+        die("session store: ranks disagree on --session-margin-gib or --session-gib");
+      attic_min = std::min(attic_min, r.attic);
+      usable_min = std::min(usable_min, r.usable);
+    }
+    attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
+    auto sys_for = [&](uint64_t m) { return usable_min > m ? usable_min - m : 0; };
     uint64_t eff_margin = margin;
     uint64_t sys_min = sys_for(eff_margin);
     const uint64_t floor_margin = (uint64_t)(2.0 * gib);
@@ -883,7 +900,7 @@ int main(int argc, char** argv) {
         std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
                     margin / gib, eff_margin / gib);
     }
-    uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min + attic_min);
+    uint64_t pool = std::min(mine.limit, sys_min + attic_min);
     uint64_t attic_use = std::min(attic_min, pool) / model::attic::kSlice * model::attic::kSlice;
     if (attic_use > 0) pool = pool / model::attic::kSlice * model::attic::kSlice;
     m.state_reserve(pool, attic_use);
@@ -892,8 +909,10 @@ int main(int argc, char** argv) {
       if (m.state_attic_capacity() > 0)
         std::printf(", including %.2f GiB from spark-attic display carveout", m.state_attic_capacity() / gib);
       std::printf("; free device / available host memory before it, ranks 0-%d:", comm::kRanks - 1);
-      for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
-      if (a.engram_prefault)
+      for (const auto& r : all) std::printf(" %.2f / %.2f", r.device / gib, r.host / gib);
+      if (a.engram_ram && !a.no_engram)
+        std::printf(" GiB, less a margin of %.1f; Engram shards already allocated)\n", eff_margin / gib);
+      else if (a.engram_prefault)
         std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", eff_margin / gib,
                     cache_total / gib);
       else

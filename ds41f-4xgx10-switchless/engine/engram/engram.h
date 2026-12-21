@@ -94,6 +94,7 @@ struct StoreConfig {
   std::string shard[kLayers];         // KitShard: engram-l1-r{rank}of{world}.bin, engram-l14-r{rank}of{world}.bin
   std::string checkpoint;             // Checkpoint: the checkpoint directory
   size_t cache_bytes = size_t(4) << 30;  // hot-row cache; 0 disables it
+  bool ram = false;                    // preload both packed shards instead of using SSD/cache
   bool prefault_cache = false;           // commit the whole cache at startup instead of on first read
   int queue_depth = 128;              // reads in flight
   int spin_us = 1000000;              // the worker busy-polls this long after its last work before it
@@ -132,6 +133,7 @@ struct Request {
 struct StoreStats {
   uint64_t requests = 0, lookups = 0, hits = 0, joined = 0;  // joined: miss on a row already in flight
   uint64_t reads = 0, read_bytes = 0, evictions = 0;
+  uint64_t ram_loads = 0;  // owned records copied from resident shards
   uint64_t pad_reads = 0;  // discarded reads that rounded a batch up to read_batch
 };
 

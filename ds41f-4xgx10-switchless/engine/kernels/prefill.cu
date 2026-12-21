@@ -1086,14 +1086,25 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
       tiles[tile_pos(snt[rank] + j, stot, ord)] = make_int4(e, ex + j * kTileRows, min(kTileRows, c - j * kTileRows), c);
 }
 
+// P24A consumes equal-id picks in stable input order. Keep all six picks
+// in one warp and reserve their bucket positions in one atomic, even when
+// a row straddles a 32-lane boundary in the original linear indexing.
+template <bool WholeRows = false>
 __global__ void k_moe_scatter(MoePArgs a, bool fused) {
   pdl_launch_dependents();
   pdl_wait();
-  const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
-  if (i >= a.M * kTopK) return;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
+  constexpr int picks = 32 / kTopK * kTopK;
+  const int i = WholeRows ? (tid >> 5) * picks + lane : tid;
+  const bool active = (!WholeRows || lane < picks) && i < a.M * kTopK;
+  unsigned mask;
+  if constexpr (WholeRows) mask = __ballot_sync(~0u, active);
+  if (!active) return;
   // one atomic per group of lanes with the same expert; a pick's place inside its bucket does not
   // change any result
   const int e = a.idx[i];
+  unsigned peers;
+  if constexpr (WholeRows) peers = __match_any_sync(mask, e);
   if (unsigned(e) >= unsigned(a.E)) {
     // off[E] counts valid picks. Give each missing pick a distinct unused output slot at
     // the tail, never an expert. Keep the six-way combines complete and propagate NaNs.
@@ -1108,7 +1119,7 @@ __global__ void k_moe_scatter(MoePArgs a, bool fused) {
     }
     return;
   }
-  const unsigned peers = __match_any_sync(__activemask(), e);
+  if constexpr (!WholeRows) peers = __match_any_sync(__activemask(), e);
   const int leader = __ffs(peers) - 1;
   int pos = 0;
   if (lane == leader) pos = atomicAdd(&a.cursor[e], __popc(peers));
@@ -2129,17 +2140,26 @@ bool moe_prefill_fuses(int M) {
   return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;
 }
 
+static int standalone_p24a() {
+  static const int mode = [] {
+    const char* v = std::getenv("DSGB10_PF_W2_P24A");
+    const int b = v ? std::atoi(v) : (comm::kRanks == 8 ? 1 : 0);
+    return comm::kRanks == 8 && b != 1 ? 0 : b;
+  }();
+  return mode;
+}
+
 bool moe_p24a_out_ptrs(void* ws, int M, int E, int rq, float** ymoe, float** ysum) {
-  if constexpr (comm::kRanks == 8) return false;  // P24A/TMA and Direct-MR require the TP=4 geometry
-  static const int pf_w2_p24a =
-      std::getenv("DSGB10_PF_W2_P24A") ? std::atoi(std::getenv("DSGB10_PF_W2_P24A")) : 0;
-  if (pf_w2_p24a <= 0 || moe_prefill_fuses(M) || M < 1024) return false;
+  const int B = standalone_p24a();
+  if (B <= 0 || M < 1024 || moe_prefill_fuses(M)) return false;
+  if constexpr (comm::kRanks == 8) {
+    if (!ws || E < kTopK || E > 1024 || rq <= 0 || (int64_t)rq * comm::kRanks < M) return false;
+  }
   const MoePWs b = carve(ws, M, E);
-  const int B = pf_w2_p24a;
   const size_t P = (size_t)M * kTopK, maxt128 = (size_t)E + P / 128 + 1;
   size_t off = align256((size_t)M * B * 256 * 4) + align256((size_t)M * B * 4) + align256(maxt128 * 16) +
                align256(4) + align256(4) + align256(P);
-  const size_t need_y = align256((size_t)4 * rq * kDimP * 4);
+  const size_t need_y = align256((size_t)comm::kRanks * rq * kDimP * 4);
   const size_t need_s = align256((size_t)rq * kDimP * 4);
   const size_t dout_bytes = P * kDimP * 2;
   if (off + need_y + need_s > dout_bytes) return false;
@@ -2169,11 +2189,15 @@ __device__ __forceinline__ void st_rel_gpu_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 __device__ __forceinline__ void fence_acq_rel_gpu() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
+__device__ __forceinline__ void fence_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
 __device__ __forceinline__ float4 ldg_cg_f4(const float4* p, uint64_t pol) {
   float4 r;
   asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-               : "l"(p), "l"(pol));
+               : "l"(p), "l"(pol)
+               : "memory");
   return r;
 }
 __device__ __forceinline__ void stg_cg_f4(float4* p, float4 v, uint64_t pol) {
@@ -2360,6 +2384,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if (tid == 0) {
 #pragma unroll
       for (int s = 0; s < ST; ++s) mbar_init(&tma_mbar[s], 1u);
+      fence_async_shared();  // Publish initialized barriers to the TMA proxy.
     }
     __syncthreads();
   }
@@ -2527,6 +2552,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           if (tid == 0) mbar_wait(&tma_mbar[nxt], (tma_ph >> nxt) & 1u);
           tma_ph ^= (1u << nxt);
         }
+        // Every reader must order its smB loads before thread 0 refills this stage.
+        if (p + ST < NS) fence_async_shared();
       }
       __syncthreads();
     }
@@ -2558,6 +2585,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         stg128<H>(a.dout + (size_t)(base + r) * kDimP + col_global + (c8 << 3),
                   *reinterpret_cast<const uint4*>(&sO[r * N_TILE + (sw << 3)]), pol_ef);
       }
+      if constexpr (TMA) fence_async_shared();
       __syncthreads();
       continue;
     }
@@ -2617,6 +2645,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           else if (empty_sweeps > 2) __nanosleep(32u);
           continue;
         }
+        // The ballot shares readiness. Order every lane's band loads after the ticket acquires.
+        __syncwarp();
         empty_sweeps = 0;
         rem_mask &= ~ready_mask;
         uint32_t rel_mask = 0u;
@@ -2638,8 +2668,16 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
 
           float4 a0, a1;
           if (slot == 0u) {
-            a0 = v0;
-            a1 = v1;
+            if constexpr (comm::kRanks == 8) {
+              // A first pick of -0 must also pass through the reference +0 add.
+              a0 = make_float4(__fadd_rn(+0.f, v0.x), __fadd_rn(+0.f, v0.y),
+                               __fadd_rn(+0.f, v0.z), __fadd_rn(+0.f, v0.w));
+              a1 = make_float4(__fadd_rn(+0.f, v1.x), __fadd_rn(+0.f, v1.y),
+                               __fadd_rn(+0.f, v1.z), __fadd_rn(+0.f, v1.w));
+            } else {
+              a0 = v0;
+              a1 = v1;
+            }
           } else {
             const uint64_t rpol = (slot == 5u && is_last_grp) ? pol_ef : pol_el;
             a0 = ldg_cg_f4(acc_f4 + lane, rpol);
@@ -2697,6 +2735,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         }
       }
     }
+    // sO aliases smB. Finish all generic accesses before the next tile's TMA writes.
+    if constexpr (TMA) fence_async_shared();
     __syncthreads();
     if constexpr (DMR) {
       if (tid == 0) {
@@ -3335,6 +3375,20 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   // block (P x (256 + 576) B) fit L2 comfortably: up to M ~ 2.5k (saves ~0.7 ms at M = 2048); beyond,
   // the re-read h rows thrash L2 and a separate combine over outputs in DRAM is faster.
   const bool fused = moe_prefill_fuses(M);
+  // The bucket pass can run separately, so select stable scatter independently of W2 phases.
+  float *band_y = nullptr, *band_sum = nullptr;
+  const bool banded = comm::kRanks == 8 && !cfg.hq_perm &&
+      moe_p24a_out_ptrs(ws, M, E, ((M + 63) / 64) * 8, &band_y, &band_sum);
+  const int pf_w2_p24a = standalone_p24a();
+  const bool eligible = comm::kRanks == 4 ? pf_w2_p24a != 0 && !fused && M >= 1024
+                                          : banded && y == band_y;
+  const bool use_p24a = eligible && (cfg.phases & 8) && (pf_w2_p24a < 0 || (cfg.phases & 16)) &&
+                        cb0 >= 0 && ncb > 0 && cb0 % 2 == 0 && ncb % 2 == 0;
+  // Ordinary down + combine needs the entire BF16 dout alive until combine completes.
+  const bool in_dout = uintptr_t(y) - uintptr_t(b.dout) < (size_t)P * kDimP * sizeof(*b.dout);
+  if (in_dout && (cfg.phases & (8 | 16)) && (!use_p24a || pf_w2_p24a < 0))
+    die("moe_prefill: y inside dout requires P24A down + combine (phases %d, columns %d +%d)",
+        cfg.phases, cfg.col0, cfg.cols);
   // The shared expert (compute-bound) can run on a side stream while the routed experts stream
   // their weights; the combine joins both.
   static thread_local cudaEvent_t ev[2] = {nullptr, nullptr};
@@ -3355,7 +3409,10 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   if (cfg.phases & 1) {
     launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles,
                b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder);
-    launch_pdl(k_moe_scatter, dim3((P + 255) / 256), dim3(256), 0, st, true, a, fused);
+    if (banded)
+      launch_pdl(k_moe_scatter<true>, dim3((P + 239) / 240), dim3(256), 0, st, true, a, fused);
+    else
+      launch_pdl(k_moe_scatter<false>, dim3((P + 255) / 256), dim3(256), 0, st, true, a, fused);
     if (!fused)
       launch_pdl(k_moe_sortpos, dim3((M + 255) / 256), dim3(256), 0, st, true, idx, (const int*)b.pos_of, M, b.pos_srt);
   }
@@ -3372,11 +3429,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
                  dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
   }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
-  static const int pf_w2_p24a =
-      std::getenv("DSGB10_PF_W2_P24A") ? std::atoi(std::getenv("DSGB10_PF_W2_P24A")) : 0;
-  const bool use_p24a = comm::kRanks == 4 && pf_w2_p24a != 0 && !fused && (cfg.phases & 8) &&
-                        (a.cb0 % 2 == 0) && (a.ncb % 2 == 0) && M >= 1024;
-  if (use_p24a && (pf_w2_p24a < 0 || (cfg.phases & 16))) {
+  if (use_p24a) {
     launch_down_p24a(a, b, M, E, pf_w2_p24a, h, cs2, st);
     if (pf_w2_p24a > 0) return;
     if (cfg.phases & 16)

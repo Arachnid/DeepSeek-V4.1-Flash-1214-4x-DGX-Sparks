@@ -4,7 +4,10 @@
 //   engram_storecheck <hashmap.bin> rank <r> <shard-l1> <shard-l14> [requests] [hint_qd]   kit shards of rank r
 // With hint_qd: small requests, read_batch=1, hit/miss hints, clear while pending, and shutdown (try 1 and 64).
 //   engram_storecheck <hashmap.bin> ckpt <r|-1> <checkpoint-dir> [requests]      the checkpoint (r = -1: every row)
+//   engram_storecheck --engram-ram    synthetic packed shards, no model files or io_uring
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -21,7 +24,112 @@
 
 using namespace engram;
 
+static int check_ram() {
+  HashMap map;
+  map.layer_ids[0] = 1;
+  map.layer_ids[1] = 14;
+  map.num_embeddings[0] = 37 * kWorld + 1;
+  map.num_embeddings[1] = 43 * kWorld + 3;
+  const Split sp = Split::of(map);
+  StoreConfig cfg;
+  cfg.rank = kWorld - 1;
+  cfg.ram = true;
+  cfg.spin_us = 0;
+  cfg.keepalive_ms = 1;
+  cfg.prefault_cache = true;  // ignored, as are keepalive and hints
+  cfg.cache_bytes = 4096;
+  int fd[kLayers];
+  std::vector<uint8_t> ref[kLayers];
+  for (int l = 0; l < kLayers; ++l) {
+    char name[] = "/tmp/engram-storecheck-XXXXXX";
+    fd[l] = mkstemp(name);
+    if (fd[l] < 0) die("mkstemp failed");
+    cfg.shard[l] = name;
+    const uint64_t lo = sp.lo[l][cfg.rank], hi = sp.lo[l][cfg.rank + 1];
+    const uint64_t header[] = {0x31344E4531565344ull, uint64_t(map.layer_ids[l]), lo, hi,
+                               uint64_t(map.num_embeddings[l]), kRowBytes};
+    ref[l].resize((hi - lo) * kRowBytes);
+    for (size_t i = 0; i < ref[l].size(); ++i) ref[l][i] = uint8_t(71 * l + i * 13 + i / kRowBytes);
+    if (pwrite(fd[l], header, sizeof header, 0) != sizeof header ||
+        pwrite(fd[l], ref[l].data(), ref[l].size(), 4096) != ssize_t(ref[l].size())) die("write test shard");
+  }
+  // Exercise each header check and both length mismatches. die() aborts.
+  for (int i = 0; i < 8; ++i) {
+    const off_t size = 4096 + ref[0].size();
+    uint64_t field = 0;
+    if (i < 6) {
+      if (pread(fd[0], &field, 8, i * 8) != 8) die("read test header");
+      const uint64_t bad = field ^ 1;
+      if (pwrite(fd[0], &bad, 8, i * 8) != 8) die("alter test header");
+    } else if (ftruncate(fd[0], size + (i == 6 ? 1 : -1))) die("resize test shard");
+    const pid_t pid = fork();
+    if (pid == 0) {
+      rlimit zero{};
+      setrlimit(RLIMIT_CORE, &zero);
+      close(STDERR_FILENO);
+      Store store(cfg, map);
+      _exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT)
+      die("storecheck: bad shard case %d accepted or wrong failure", i);
+    if (i < 6) {
+      if (pwrite(fd[0], &field, 8, i * 8) != 8) die("restore test header");
+    } else if (ftruncate(fd[0], size) || pwrite(fd[0], &ref[0].back(), 1, size - 1) != 1) die("restore test shard");
+  }
+
+  constexpr int n = 5;
+  uint32_t ids[n * kLayers * kCols];
+  std::vector<uint8_t> out[kLayers], expected[kLayers];
+  std::atomic<uint64_t> done[kLayers]{};
+  Request req[kLayers];
+  uint64_t checked = 0;
+  {
+    Store store(cfg, map);
+    for (int l = 0; l < kLayers; ++l) {
+      if (pread(fd[l], ref[l].data(), ref[l].size(), 4096) != ssize_t(ref[l].size())) die("reference read");
+      if (unlink(cfg.shard[l].c_str()) || ftruncate(fd[l], 0)) die("remove test shard");
+      close(fd[l]);
+    }
+    for (int q = 0; q < 300; ++q) {
+      for (int l = 0; l < kLayers; ++l) {
+        const uint32_t lo = sp.lo[l][cfg.rank], hi = sp.lo[l][cfg.rank + 1];
+        expected[l].clear();
+        for (int i = 0; i < n * kCols; ++i) {
+          const uint32_t row = q % 3 == 0 || (q % 3 == 1 && i % 4 == 0) ? lo - 1
+                               : i % 3 == 0 ? lo : i % 3 == 1 ? hi - 1 : lo + i % (hi - lo);
+          ids[(i / kCols * kLayers + l) * kCols + i % kCols] = row;
+          if (row < lo) continue;
+          const uint8_t* rec = ref[l].data() + (row - lo) * kRowBytes;
+          expected[l].insert(expected[l].end(), rec, rec + kRowBytes);
+          ++checked;
+        }
+        expected[l].push_back(0xa5);
+        out[l].assign(expected[l].size(), 0xa5);
+        req[l] = {l, ids, n, out[l].data(), &done[l], uint64_t(q + 1)};
+      }
+      store.prefetch(ids);
+      for (const auto& r : req) store.submit(r);
+      if (q % 7 == 0) store.clear_cache();
+      if (q == 299) break;  // destructor must drain the last two demands
+      for (const auto& r : req) {
+        Store::wait(r);
+        if (out[r.layer] != expected[r.layer]) die("RAM packing mismatch");
+      }
+      const auto st = store.stats();
+      if (st.ram_loads != checked || st.lookups != checked || st.requests != uint64_t(q + 1) * kLayers ||
+          st.hits || st.joined || st.reads || st.read_bytes || st.evictions || st.pad_reads) die("RAM stats mismatch");
+    }
+  }
+  for (const auto& r : req)
+    if (r.done->load(std::memory_order_acquire) != r.seq || out[r.layer] != expected[r.layer]) die("RAM drain failed");
+  std::printf("Engram RAM TP=%d: %llu records equal, 8 malformed shards rejected, zero SSD submissions\n",
+              kWorld, (unsigned long long)checked);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--engram-ram") return check_ram();
   if (argc < 5) die("usage: see the header of storecheck.cpp");
   const HashMap map = HashMap::load(argv[1]);
   const std::string mode = argv[2];

@@ -2,6 +2,8 @@
 # Serve DeepSeek-V4.1-Flash-1214 on spark1..spark8 (TP=8, two switched RoCE rails).
 # Run on spark1. WORKER through WORKER7 default to spark2..spark8 in scripts/config.sh.
 # Override them in scripts/local.sh or the environment and match RANK1_SSH..RANK7_SSH.
+# TP=8 defaults to 16 full slots even with a TP=4 local.sh. To override,
+# use e.g. SLOTS=10 BIG_SLOTS=10 ./start-tp8.sh.
 #
 # Copy ds41f-4xgx10-switchless/fleet/tp8-switch.conf.example to ~/fleet-tp8.conf.
 # spark8 is a placeholder. Configure 10.80.0.8 and 10.81.0.8, passwordless SSH
