@@ -16,6 +16,7 @@ load_config() {
     TP_RANKS ENGINE_BUILD_DIR ENGRAM_RAM WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
     DSGB10_V16 DSGB10_V17 DSGB10_V18 DSGB10_TP8_W2_PACK288 DSGB10_TP8_PF_UP9 DSGB10_TP8_CED_A2A DSGB10_TP8_DOWN_RG56
     DSGB10_TP8_PF_LOCAL_WOB DSGB10_TP8_PF_LOCAL_WOB256 DSGB10_TP8_PF_TOA_XPOSE DSGB10_TP8_PF_LAST39 DSGB10_TP8_PF_SKIP39
+    DSGB10_PF_CED_A2A DSGB10_PF_LOCAL_WOB DSGB10_PF_LOCAL_WOB256 DSGB10_PF_TOA_XPOSE DSGB10_PF_LAST39 DSGB10_PF_SKIP39 DSGB10_PF_DMR_DISCARD
     DSGB10_TP8_DOWN_RG64 DSGB10_TP8_DRAFT_RG64 DSGB10_TP8_DRAFT_RG64_REG DSGB10_TP8_COST_V18
     DSGB10_TP8_DMR_DISCARD DSGB10_TP8_DMR_EF5 DSGB10_TP8_AR_WIDE_V18
     DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 DSGB10_L2PF DSGB10_DRAFT_MAXB DSGB10_DOWN_RG32
@@ -613,6 +614,21 @@ build_service_env() {
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
   else
+    local v18_enabled=1
+    if [[ -n ${DSGB10_V18:-} && ${DSGB10_V18} =~ ^[+-]?[0-9]+$ ]] && (( 10#${DSGB10_V18#[+-]} == 0 )); then
+      v18_enabled=0
+    fi
+    if [[ " $ENGINE_EXTRA_ARGS " =~ [[:space:]]DSGB10_V18=[+-]?0+([[:space:]]|$) ]]; then
+      v18_enabled=0
+    fi
+    if [[ "$v18_enabled" == 1 && -z ${DSGB10_CF_GUMBEL_MLP:-} ]]; then
+      eargs+=" --setenv DSGB10_CF_GUMBEL_MLP=1"
+    fi
+    for knob in DSGB10_V18 DSGB10_PF_SWA_BOUNDARY_AG DSGB10_PF_CED_A2A \
+                DSGB10_PF_LOCAL_WOB DSGB10_PF_LOCAL_WOB256 DSGB10_PF_TOA_XPOSE \
+                DSGB10_PF_LAST39 DSGB10_PF_SKIP39 DSGB10_PF_DMR_DISCARD DSGB10_PF_W2_P24A; do
+      [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
+    done
     [[ "${DSGB10_AR_FUSE_RS+x}" == x ]] && eargs+=" --setenv DSGB10_AR_FUSE_RS=${DSGB10_AR_FUSE_RS}"
   fi
   # Forward cross-rank collective, prefill, and confidence overrides consistently on both TP=4 and TP=8.

@@ -1,8 +1,8 @@
 #pragma once
-// Resolved v18 TP=8 runtime optimization flags (single source of truth across kernels, dspark, model, server).
-// All v18 paths are strictly TP=8-only (kRanks == 8) and 100% lossless (0-bit exact).
-// DSGB10_V18=0 disables every v18 path and restores exact v17 behavior while preserving all P0 exact sampling
-// and safety guarantees on both TP=4 and TP=8.
+// Resolved v18 runtime optimization flags (single source of truth across kernels, dspark, model, server).
+// Rank-generic prefill/TTFT/DMR paths (bits 0..5, 10) apply on both TP=4 and TP=8; TP=8-only paths
+// (bits 6..9, 11, 13, 14) are gated by kRanks == 8. All paths are 100% strictly lossless (0-bit exact).
+// DSGB10_V18=0 disables every v18 path while preserving all P0 exact sampling and safety guarantees.
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -13,11 +13,25 @@
 
 namespace model {
 
+inline bool v18_on() {
+  static const bool on = [] {
+    const char* v = std::getenv("DSGB10_V18");
+    return !v || !*v || std::atoi(v) != 0;
+  }();
+  return on;
+}
+
+inline bool v18_knob(const char* name, bool def_when_v18) {
+  if (!v18_on()) return false;
+  const char* v = std::getenv(name);
+  if (!v || !*v) return def_when_v18;
+  return std::atoi(v) != 0;
+}
+
 inline bool tp8_v18_on() {
   static const bool on = [] {
     if constexpr (kRanks != 8) return false;
-    const char* v = std::getenv("DSGB10_V18");
-    return !v || !*v || std::atoi(v) != 0;
+    return v18_on();
   }();
   return on;
 }
@@ -93,9 +107,27 @@ inline bool tp8_pf_local_wob256() {
   return on;
 }
 
+inline bool pf_local_wob() {
+  if constexpr (kRanks == 8) return tp8_pf_local_wob();
+  static const bool on = v18_knob("DSGB10_PF_LOCAL_WOB", true);
+  return on;
+}
+
+inline bool pf_local_wob256() {
+  if constexpr (kRanks == 8) return tp8_pf_local_wob256();
+  static const bool on = v18_knob("DSGB10_PF_LOCAL_WOB256", false);
+  return on;
+}
+
 // Bet 1B: Exact TOA BF16 output transpose (p.o -> p.q) + local WO_A/WO_B + BF16 RS (M == 64 || M == 128).
 inline bool tp8_pf_toa_xpose() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_TOA_XPOSE", true);
+  return on;
+}
+
+inline bool pf_toa_xpose() {
+  if constexpr (kRanks == 8) return tp8_pf_toa_xpose();
+  static const bool on = v18_knob("DSGB10_PF_TOA_XPOSE", true);
   return on;
 }
 
@@ -107,6 +139,18 @@ inline bool tp8_pf_last39() {
 
 inline bool tp8_pf_skip39() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_SKIP39", true);
+  return on;
+}
+
+inline bool pf_last39() {
+  if constexpr (kRanks == 8) return tp8_pf_last39();
+  static const bool on = v18_knob("DSGB10_PF_LAST39", true);
+  return on;
+}
+
+inline bool pf_skip39() {
+  if constexpr (kRanks == 8) return tp8_pf_skip39();
+  static const bool on = v18_knob("DSGB10_PF_SKIP39", true);
   return on;
 }
 
@@ -162,9 +206,15 @@ inline bool tp8_cost_v18() {
   return tp8_down_rg64_eff();
 }
 
-// Bet 3: Direct-MR accumulator lifetime & cache hints (TP=8 DMR B==1 only).
+// Bet 3: Direct-MR accumulator lifetime & cache hints (DMR B==1).
 inline bool tp8_dmr_discard() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_DMR_DISCARD", true);
+  return on;
+}
+
+inline bool pf_dmr_discard() {
+  if constexpr (kRanks == 8) return tp8_dmr_discard();
+  static const bool on = v18_knob("DSGB10_PF_DMR_DISCARD", true);
   return on;
 }
 
@@ -184,22 +234,20 @@ inline bool tp8_ar_wide_v18() {
   return on;
 }
 
-// Packed into TP=8 RankConfig::v18_flags (must agree identically across all 8 ranks at startup).
-// Always 0 on TP=4 (RankConfig stays 64 bytes byte-for-byte unchanged on TP=4).
+// Packed into RankConfig::v18_flags (must agree identically across all ranks at startup).
 inline uint32_t v18_config_flags() {
-  if constexpr (kRanks != 8) return 0u;
   uint32_t f = 0;
-  if (tp8_v18_on()) f |= (1u << 0);
-  if (tp8_pf_local_wob()) f |= (1u << 1);
-  if (tp8_pf_local_wob256()) f |= (1u << 2);
-  if (tp8_pf_toa_xpose()) f |= (1u << 3);
-  if (tp8_pf_last39()) f |= (1u << 4);
-  if (tp8_pf_skip39()) f |= (1u << 5);
+  if (v18_on()) f |= (1u << 0);
+  if (pf_local_wob()) f |= (1u << 1);
+  if (pf_local_wob256()) f |= (1u << 2);
+  if (pf_toa_xpose()) f |= (1u << 3);
+  if (pf_last39()) f |= (1u << 4);
+  if (pf_skip39()) f |= (1u << 5);
   if (tp8_down_rg64_eff()) f |= (1u << 6);
   if (tp8_draft_rg64_eff()) f |= (1u << 7);
   if (tp8_draft_rg64_reg_eff()) f |= (1u << 8);
   if (tp8_cost_v18()) f |= (1u << 9);
-  if (tp8_dmr_discard()) f |= (1u << 10);
+  if (pf_dmr_discard()) f |= (1u << 10);
   if (tp8_dmr_ef5()) f |= (1u << 11);
   // bit 12 reserved (0; HQ_EF cp.async L2::cache_hint rejected on sm_121a)
   if (tp8_pair_cost_v18()) f |= (1u << 13);

@@ -2086,7 +2086,7 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   const bool pf_local_pair = env_on("DSGB10_PF_LOCAL_PAIR");
   const bool pf_idx_stride = env_on("DSGB10_PF_IDX_STRIDE");
   const bool pf_wpf_fuse = env_on("DSGB10_PF_WPF_FUSE");
-  const bool pf_swa_boundary = comm::kRanks == 8 && env_on("DSGB10_PF_SWA_BOUNDARY_AG");
+  const bool pf_swa_boundary = env_on("DSGB10_PF_SWA_BOUNDARY_AG");
   const bool pf_pack_qkv = env_on("DSGB10_PF_PACK_QKV");
   const bool pf_small = env_on("DSGB10_PF_SMALL");
   int pf_cgroups = getenv("DSGB10_PF_CGROUPS") ? atoi(getenv("DSGB10_PF_CGROUPS")) : 4;
@@ -2113,8 +2113,8 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   c.v17_flags = v17_config_flags();
 #if DSGB10_RANKS == 8
   dsk::moe_init();
-  c.v18_flags = v18_config_flags();
 #endif
+  c.v18_flags = v18_config_flags();
   return c;
 }
 

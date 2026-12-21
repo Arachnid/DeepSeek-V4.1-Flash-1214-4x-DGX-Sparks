@@ -56,16 +56,10 @@ struct RankConfig {
   uint32_t pf_layout_flags = 0;
   uint32_t ag_piece = 0;
   uint32_t v17_flags = 0;
-#if DSGB10_RANKS == 8
   uint32_t v18_flags = 0;
-#endif
 };
-#if DSGB10_RANKS == 8
-static_assert(sizeof(RankConfig) == 68, "RankConfig must have no padding on TP=8");
+static_assert(sizeof(RankConfig) == 68, "RankConfig must have no padding");
 static_assert(offsetof(RankConfig, v18_flags) == 64, "RankConfig::v18_flags offset");
-#else
-static_assert(sizeof(RankConfig) == 64, "RankConfig must have no padding on TP=4");
-#endif
 static_assert(offsetof(RankConfig, pf_segment) == 44, "RankConfig::pf_segment offset");
 static_assert(offsetof(RankConfig, verified_publish) == 48, "RankConfig::verified_publish offset");
 static_assert(offsetof(RankConfig, pf_layout_flags) == 52, "RankConfig::pf_layout_flags offset");

@@ -30,7 +30,7 @@ struct SwaGather {
   static SwaGather plan(int a, int M, int Q, const std::vector<int>& snap_pos) {
     static_assert(attn::kRing >= attn::kWindow && attn::kRing >= kSnapRows);
     SwaGather g;
-    if (kRanks != 8 || Q <= attn::kRing || M != kRanks * Q) return g;
+    if (Q <= attn::kRing || M != kRanks * Q) return g;
     g.spans[g.count++] = {Q - attn::kRing, Q};
     for (int pos : snap_pos) {
       // A window crossing an owner boundary already has its prefix in the

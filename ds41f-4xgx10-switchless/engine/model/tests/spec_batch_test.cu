@@ -93,10 +93,6 @@ void check_copy() {
 void check_swa() {
   using detail::SwaGather;
   constexpr int a = 137, M = 12288, Q = M / kRanks;
-  if constexpr (kRanks == 4) {
-    check(!SwaGather::plan(a, M, Q, {}).count, "SWA: TP4 unchanged", 0);
-    return;
-  }
   check(!SwaGather::plan(a, M - 1, Q, {}).count, "SWA: padded tail", 0);
   check(!SwaGather::plan(a, kRanks * 256, 256, {}).count, "SWA: short owners", 0);
   check(!SwaGather::plan(a, M, Q, {a + 150, a + 350, a + 550, a + 750, a + 950}).count,
@@ -300,8 +296,25 @@ int main() {
         tp8_v18_cap_bits().store(0u, std::memory_order_release);
       }
     } else {
-      check(sizeof(RankConfig) == 64, "v18: TP=4 RankConfig stays 64 bytes", 0);
-      check(v18_config_flags() == 0u, "v18: TP=4 v18_config_flags == 0", 0);
+      check(sizeof(RankConfig) == 68, "v18: TP=4 RankConfig is 68 bytes", 0);
+      constexpr uint32_t kTp8OnlyV18Mask = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14);
+      check((v18_config_flags() & kTp8OnlyV18Mask) == 0u, "v18: TP=4 clears TP=8-only v18_flags bits", 0);
+      if (!std::getenv("DSGB10_V18")) {
+        if (!std::getenv("DSGB10_PF_CED_A2A"))
+          check((v17_config_flags() & (1u << 2)) != 0u, "v17: TP=4 enables CED A2A bit 2 by default", 0);
+        if (!std::getenv("DSGB10_PF_LOCAL_WOB"))
+          check((v18_config_flags() & (1u << 0)) != 0u, "v18: TP=4 enables LOCAL_WOB bit 0 by default", 0);
+        if (!std::getenv("DSGB10_PF_TOA_XPOSE"))
+          check((v18_config_flags() & (1u << 1)) != 0u, "v18: TP=4 enables TOA_XPOSE bit 1 by default", 0);
+        if (!std::getenv("DSGB10_PF_LAST39"))
+          check((v18_config_flags() & (1u << 3)) != 0u, "v18: TP=4 enables LAST39 bit 3 by default", 0);
+        if (!std::getenv("DSGB10_PF_LAST39") && !std::getenv("DSGB10_PF_SKIP39"))
+          check((v18_config_flags() & (1u << 4)) != 0u, "v18: TP=4 enables SKIP39 bit 4 by default", 0);
+        if (!std::getenv("DSGB10_PF_LOCAL_WOB256"))
+          check((v18_config_flags() & (1u << 5)) != 0u, "v18: TP=4 enables LOCAL_WOB256 bit 5 by default", 0);
+        if (!std::getenv("DSGB10_PF_DMR_DISCARD"))
+          check((v18_config_flags() & (1u << 10)) != 0u, "v18: TP=4 enables DMR_DISCARD bit 10 by default", 0);
+      }
       check(!tp8_cost_v18(), "v18: TP=4 cost_v18 always false", 0);
       check(!batch_tp8_cost_on(), "batch_cost: TP=4 retains V7 table", 0);
       check(batch_wide_min_sessions() == 6, "batch_cost: TP=4 default WIDE_S == 6", 0);

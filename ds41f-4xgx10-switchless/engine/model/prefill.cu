@@ -203,7 +203,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     uint64_t f_loc[2] = {(uint64_t)free1, 0};
     // Reuse the spare word in the TOA vote. A disabled or older rank votes
     // zero, so all ranks keep the full KV gather in that case.
-    if constexpr (kRanks == 8) {
+    {
       const char* v = std::getenv("DSGB10_PF_SWA_BOUNDARY_AG");
       f_loc[1] = !v || std::atoi(v) != 0;
     }
@@ -238,10 +238,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       }
       sync();
       p.toa = true;
-      if constexpr (kRanks == 8) {
-        p.swa_boundary = true;
-        for (const auto& vote : f_all) p.swa_boundary &= vote[1] == 1;
-      }
+      p.swa_boundary = true;
+      for (const auto& vote : f_all) p.swa_boundary &= vote[1] == 1;
       size_t free2 = 0;
       CUDA_CHECK(cudaMemGetInfo(&free2, &total));
       if (rank == 0)
@@ -840,7 +838,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
     }
     const int reserved = (local_pair ? 4 : ncomp) + int(fuse_wpf);
-    const int nswa = kRanks == 8 && toa
+    const int nswa = toa
         ? p.swa.segments(ag + nag, comm::kMaxAgSegs - nag - reserved, lk0, ls0, r0, Q) : 0;
     if (nswa) {
       nag += nswa;
@@ -938,7 +936,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     const bool has_wp = has_wave_probe(opt.wave_probe, L);
     const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
-    const bool local_toa_wo = (kRanks == 8) && tp8_pf_toa_xpose() && toa && pf_attn64 &&
+    const bool local_toa_wo = pf_toa_xpose() && toa && pf_attn64 &&
                               (M == 64 || M == 128) && M == kRanks * Q && kRanks * Q <= p.cap &&
                               !plan.ab && !plan.legacy_wo && !has_wp;
     if (n > 0) {
@@ -968,7 +966,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         if (prof) pev_rec(3, st);
         if (local_toa_wo) {
           if (n != Q || attn_fp8) die("prefill: local_toa_wo invariant violated (n=%d Q=%d fp8=%d)", n, Q, (int)attn_fp8);
-          constexpr size_t rb = (size_t)kQ * sizeof(bf16);  // 8192 B/row
+          constexpr size_t rb = (size_t)kQ * sizeof(bf16);  // 16384 B/row on TP=4, 8192 B/row on TP=8
           const comm::A2aSeg seg{p.o, rb, p.q, rb, rb};
           rs_join(p, st);
           comm::alltoall_rows(ch, &seg, 1, Q, st, kRsBlocks);
@@ -1070,12 +1068,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   {
     const bool has_wp = has_wave_probe(opt.wave_probe, L);
     const PfWoPlan non_toa_plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
-    const int wob_lim = tp8_pf_local_wob256() ? 256 : 128;
-    if constexpr (kRanks == 8) {
-      if (tp8_pf_local_wob() && M >= 1 && M <= wob_lim && !non_toa_plan.ab && !has_wp) {
-        local_wob_rs_p(L, M, true, false);
-        return;
-      }
+    const int wob_lim = pf_local_wob256() ? 256 : 128;
+    if (pf_local_wob() && M >= 1 && M <= wob_lim && !non_toa_plan.ab && !has_wp) {
+      local_wob_rs_p(L, M, true, false);
+      return;
     }
   }
   cs_after(p, st, 1);
@@ -1162,12 +1158,10 @@ void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
   {
     const bool has_wp = has_wave_probe(opt.wave_probe, L);
     const PfWoPlan pair_plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wp, true);
-    const int wob_lim = tp8_pf_local_wob256() ? 256 : 128;
-    if constexpr (kRanks == 8) {
-      if (tp8_pf_local_wob() && M >= 1 && M <= wob_lim && !pair_plan.ab && !has_wp) {
-        local_wob_rs_p(L, M, true, false);
-        return;
-      }
+    const int wob_lim = pf_local_wob256() ? 256 : 128;
+    if (pf_local_wob() && M >= 1 && M <= wob_lim && !pair_plan.ab && !has_wp) {
+      local_wob_rs_p(L, M, true, false);
+      return;
     }
   }
   cs_after(p, st, 1);
@@ -1226,12 +1220,10 @@ void Model::Impl::local_wob_rs_p(int L, int M, bool do_rs_join, bool prof) {
 
 bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int* term_rows, int term_n) {
   NVTX_RANGE("ffn L%02d", L);
-  if constexpr (kRanks == 8) {
-    if (term_n == 0 && L == kLayers - 1 && tp8_pf_skip39() && feat_dir().empty() &&
-        !has_wave_probe(opt.wave_probe, L)) {
-      const char* rd = std::getenv("DSGB10_ROUTE_DUMP");
-      if (!(rd && *rd)) return false;
-    }
+  if (term_n == 0 && L == kLayers - 1 && pf_skip39() && feat_dir().empty() &&
+      !has_wave_probe(opt.wave_probe, L)) {
+    const char* rd = std::getenv("DSGB10_ROUTE_DUMP");
+    if (!(rd && *rd)) return false;
   }
   const bool prof = pf_prof_on(rank, L, M);
   Prefill& p = *pf;
@@ -1242,15 +1234,13 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
   const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wave_probe(opt.wave_probe, L),
                                            bos2 >= 0);
   bool do_last39 = false;
-  if constexpr (kRanks == 8) {
-    if (tp8_pf_last39() && L == kLayers - 1 && term_rows && term_n >= 1 && term_n <= 2 &&
-        M > term_n && M <= 256 && !plan.ab && !mc.dmr && feat_dir().empty() &&
-        !has_wave_probe(opt.wave_probe, L) && dsk::moe_prefill_fuses(M) && dsk::moe_prefill_fuses(term_n) &&
-        term_n <= Q) {
-      static const int pf_sm_chk = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
-      const char* rd = std::getenv("DSGB10_ROUTE_DUMP");
-      do_last39 = (pf_sm_chk != 0) && !(rd && *rd);
-    }
+  if (pf_last39() && L == kLayers - 1 && term_rows && term_n >= 1 && term_n <= 2 &&
+      M > term_n && M <= 256 && !plan.ab && !mc.dmr && feat_dir().empty() &&
+      !has_wave_probe(opt.wave_probe, L) && dsk::moe_prefill_fuses(M) && dsk::moe_prefill_fuses(term_n) &&
+      term_n <= Q) {
+    static const int pf_sm_chk = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
+    const char* rd = std::getenv("DSGB10_ROUTE_DUMP");
+    do_last39 = (pf_sm_chk != 0) && !(rd && *rd);
   }
   if (plan.ab) {
     const int Qh = Q / 2, Mh = kRanks * Qh;
@@ -1641,7 +1631,7 @@ void Model::Impl::ced_keep(int a, int M) {
 }
 
 // Gather the kReplay=128 encoder records for [s, P) into this rank's local replay rows [0, p.n).
-// v17 Bet 2B: on TP=8, use destination-specific comm::alltoall_rows (6.34 MB vs 50.69 MB allgather).
+// Use destination-specific comm::alltoall_rows (kRanks x less traffic than full allgather).
 void Model::Impl::ced_gather_replay(int s, int P) {
   Prefill& p = *pf;
   const int M = kReplay;
@@ -1649,36 +1639,34 @@ void Model::Impl::ced_gather_replay(int s, int P) {
     if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   p.a_cur = s;
-  if constexpr (kRanks == 8) {
-    if (tp8_ced_a2a() && p.rq * kRanks == kReplay) {
-      // p.ced_gath holds kRanks * kReplay * kCedRow bytes; split into two disjoint kReplay-row stages.
-      uint8_t* send_stage = p.ced_gath;
-      uint8_t* recv_stage = p.ced_gath + (size_t)kReplay * kCedRow;
-      CUDA_CHECK(cudaMemsetAsync(send_stage, 0, (size_t)kReplay * kCedRow, st));
-      for (int idx = 0; idx < kReplay;) {
-        const int cslot = (s + idx) % kReplay;
-        if (p.ced_src[cslot] != rank) {
-          ++idx;
-          continue;
-        }
-        int cnt = 1;
-        while (idx + cnt < kReplay && cslot + cnt < kReplay && p.ced_src[cslot + cnt] == rank) ++cnt;
-        CUDA_CHECK(cudaMemcpyAsync(send_stage + (size_t)idx * kCedRow, p.ced_rows + (size_t)cslot * kCedRow,
-                                   (size_t)cnt * kCedRow, cudaMemcpyDeviceToDevice, st));
-        idx += cnt;
+  if (pf_ced_a2a() && p.rq * kRanks == kReplay) {
+    // p.ced_gath holds kRanks * kReplay * kCedRow bytes; split into two disjoint kReplay-row stages.
+    uint8_t* send_stage = p.ced_gath;
+    uint8_t* recv_stage = p.ced_gath + (size_t)kReplay * kCedRow;
+    CUDA_CHECK(cudaMemsetAsync(send_stage, 0, (size_t)kReplay * kCedRow, st));
+    for (int idx = 0; idx < kReplay;) {
+      const int cslot = (s + idx) % kReplay;
+      if (p.ced_src[cslot] != rank) {
+        ++idx;
+        continue;
       }
-      const comm::A2aSeg seg{send_stage, kCedRow, recv_stage, kCedRow, kCedRow};
-      comm::alltoall_rows(ch, &seg, 1, p.rq, st);
-      for (int i = 0; i < p.n;) {
-        const int cslot = (s + p.r0 + i) % kReplay, src = p.ced_src[cslot];
-        int cnt = 1;
-        while (i + cnt < p.n && p.ced_src[(s + p.r0 + i + cnt) % kReplay] == src) ++cnt;
-        ced_copy(p, recv_stage + ((size_t)src * p.rq + i) * kCedRow, i, cnt, false, st);
-        i += cnt;
-      }
-      ops::iota(p.pos, s, M, st);
-      return;
+      int cnt = 1;
+      while (idx + cnt < kReplay && cslot + cnt < kReplay && p.ced_src[cslot + cnt] == rank) ++cnt;
+      CUDA_CHECK(cudaMemcpyAsync(send_stage + (size_t)idx * kCedRow, p.ced_rows + (size_t)cslot * kCedRow,
+                                 (size_t)cnt * kCedRow, cudaMemcpyDeviceToDevice, st));
+      idx += cnt;
     }
+    const comm::A2aSeg seg{send_stage, kCedRow, recv_stage, kCedRow, kCedRow};
+    comm::alltoall_rows(ch, &seg, 1, p.rq, st);
+    for (int i = 0; i < p.n;) {
+      const int cslot = (s + p.r0 + i) % kReplay, src = p.ced_src[cslot];
+      int cnt = 1;
+      while (i + cnt < p.n && p.ced_src[(s + p.r0 + i + cnt) % kReplay] == src) ++cnt;
+      ced_copy(p, recv_stage + ((size_t)src * p.rq + i) * kCedRow, i, cnt, false, st);
+      i += cnt;
+    }
+    ops::iota(p.pos, s, M, st);
+    return;
   }
   comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
   for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank

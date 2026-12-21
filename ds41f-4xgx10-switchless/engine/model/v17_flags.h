@@ -38,9 +38,20 @@ inline bool tp8_pf_up9() {
   return on;
 }
 
-// Bet 2B: CED replay destination-specific alltoall_rows (6.34 MB vs 50.69 MB allgather).
+// Bet 2B: CED replay destination-specific alltoall_rows (4x less traffic on TP=4, 8x less on TP=8).
 inline bool tp8_ced_a2a() {
   static const bool on = tp8_v17_knob("DSGB10_TP8_CED_A2A", true);
+  return on;
+}
+
+inline bool pf_ced_a2a() {
+  if constexpr (kRanks == 8) return tp8_ced_a2a();
+  static const bool on = [] {
+    const char* v18 = std::getenv("DSGB10_V18");
+    if (v18 && *v18 && std::atoi(v18) == 0) return false;
+    const char* v = std::getenv("DSGB10_PF_CED_A2A");
+    return !v || !*v || std::atoi(v) != 0;
+  }();
   return on;
 }
 
@@ -80,7 +91,8 @@ inline constexpr uint32_t kVerifiedExpfToolkit = 1u;  // host-only TU linked int
 #endif
 
 // Packed into RankConfig::v17_flags (must agree identically across all ranks at startup).
-//   bits  0..3  : effective TP=8 v17 kernel switches (always 0 on TP=4)
+//   bits  0,1,3 : effective TP=8 v17 kernel switches (0 on TP=4)
+//   bit   2     : effective CED replay A2A switch (rank-generic: TP=4 and TP=8)
 //   bit   4     : reserved (0; pair cost not promoted)
 //   bit   5     : effective TP=8 cost_v17 switch (wired into batch_cost.h)
 //   bit   6     : effective TP=8 v17 master switch
@@ -92,7 +104,7 @@ inline uint32_t v17_config_flags() {
   uint32_t f = 0;
   if (tp8_w2_pack288()) f |= (1u << 0);
   if (tp8_pf_up9()) f |= (1u << 1);
-  if (tp8_ced_a2a()) f |= (1u << 2);
+  if (pf_ced_a2a()) f |= (1u << 2);
   if (tp8_down_rg56()) f |= (1u << 3);
   if (tp8_cost_v17()) f |= (1u << 5);
   if (tp8_v17_on()) f |= (1u << 6);

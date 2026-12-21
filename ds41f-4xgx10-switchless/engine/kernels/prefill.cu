@@ -2839,7 +2839,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
                                  : reinterpret_cast<float4*>(a.y + (size_t)tok * kDimP + col_global);
             stg_cg_f4(out_f4 + lane, a0, pol_ef);
             stg_cg_f4(out_f4 + lane + 32, a1, pol_ef);
-            const bool discard_all = DMR && (comm::kRanks == 8) && (B == 1) && ((dmr_flags & 1) != 0);
+            const bool discard_all = DMR && (B == 1) && ((dmr_flags & 1) != 0);
             if (is_last_grp || discard_all) {
               __syncwarp();
               if (lane < 8) asm volatile("discard.global.L2 [%0], 128;" ::"l"(acc_f4 + lane * 8) : "memory");
@@ -3762,7 +3762,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
                      CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int, int);
   const int dmr_flags =
-      (comm::kRanks == 8) ? ((model::tp8_dmr_discard() ? 1 : 0) | (model::tp8_dmr_ef5() ? 2 : 0)) : 0;
+      (model::pf_dmr_discard() ? 1 : 0) | ((comm::kRanks == 8 && model::tp8_dmr_ef5()) ? 2 : 0);
   static const K ks[2][2][2][2] = {
       {{{k_moe_down_p24a<false, false, true, false, false>, k_moe_down_p24a<false, true, true, false, false>},
         {k_moe_down_p24a<true, false, true, false, false>, k_moe_down_p24a<true, true, true, false, false>}},
