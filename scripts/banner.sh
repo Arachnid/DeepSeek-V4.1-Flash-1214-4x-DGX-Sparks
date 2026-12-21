@@ -29,7 +29,7 @@ _banner_wide() {
                         :*+•::∙::            ∙::::::••++•      ██║  ██║██║  ███████╗██║  ██║██████╔╝
                          :+••::                      ∙∙::      ╚═╝  ╚═╝╚═╝  ╚══════╝╚═╝  ╚═╝╚═════╝ 
                          ∙∙                                    
-                 DeepSeek-V4.1-Flash-1214 on four DGX Sparks (GB10, TP=4)
+                 DeepSeek-V4.1-Flash-1214 on '"$count"' DGX Sparks (GB10, TP='"$ranks"')
                Engine by Andy Shu (blaesus/dsgx10) & Pico (pico-dgx-ds4)   '
   printf '%s' "$AE_RESET"
 }
@@ -50,11 +50,13 @@ _banner_narrow() {
                                            ██║  ██║██║  ███████╗██║  ██║██████╔╝
         blaesus/dsgx10 + pico-dgx-ds4      ╚═╝  ╚═╝╚═╝  ╚══════╝╚═╝  ╚═╝╚═════╝ 
                                            
-                 DeepSeek-V4.1-Flash-1214 on four DGX Sparks (GB10, TP=4)'
+                 DeepSeek-V4.1-Flash-1214 on '"$count"' DGX Sparks (GB10, TP='"$ranks"')'
   printf '%s' "$AE_RESET"
 }
 
 banner() {
+  local ranks="${TP_RANKS:-4}" count=four
+  [[ "$ranks" != 8 ]] || count=eight
   brand_style
   if [[ -n $AE_RESET ]]; then
     local cols
@@ -64,5 +66,5 @@ banner() {
   local fab="${FABRIC_MODE:-switch}"
   local oea_lbl="${OEA:-off}"
   printf '%s%s%s\n' "$AE_WHITE" "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214} (native FP8/FP4) | GB10 C++/CUDA + dsfront | by Mia's AI Lab" "$AE_RESET"
-  printf '%s%s%s\n' "$AE_INK" "4x DGX Spark (sm_121a), TP=4 ($fab) | ${MAX_CTX:-1048576} ctx, ${SLOTS:-16} slots | OEA=${oea_lbl} | API :${PORT:-8888}" "$AE_RESET"
+  printf '%s%s%s\n' "$AE_INK" "${ranks}x DGX Spark (sm_121a), TP=$ranks ($fab) | ${MAX_CTX:-1048576} ctx, ${SLOTS:-16} slots | OEA=${oea_lbl} | API :${PORT:-8888}" "$AE_RESET"
 }
