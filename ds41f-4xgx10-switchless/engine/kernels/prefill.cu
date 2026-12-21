@@ -2837,7 +2837,7 @@ constexpr int kUp96Smem = 73728 + 2 * 96 * 4 + 2 * 192 * 4 * 2 + 96 * 8 + 12 * 6
 
 // P3.3: 96x192x128 512-thread Warp-Specialized (12 Consumer warps @ setmaxnreg 152 + 4 Producer warps @ setmaxnreg 48)
 // 2-stage mbarrier pipeline, Native-L3 Rank-3 TMA for W1/W3, branchless A-held / B-streamed + e2m1x8_expand + mma_e4m3_e2m1_bid.
-template <bool H, bool CS, bool TMA = false>
+template <bool H, bool CS, bool TMA, bool DerivePhase>
 __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4* __restrict__ tiles96,
                                                           const int* __restrict__ ntiles96,
                                                           const __grid_constant__ CUtensorMap tmW1,
@@ -2893,8 +2893,13 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
     for (int ch = 0; ch < NCH; ++ch) {
       const int st = ch & 1, p0 = ch * 2;
       if (ch >= 2) {
-        mbar_wait(&mbar[2 + st], (empty_ph >> st) & 1u);
-        empty_ph ^= (1u << st);
+        // Each stage is reused every two chunks. The first empty wait is at ch=2.
+        if constexpr (DerivePhase) {
+          mbar_wait(&mbar[2 + st], ((ch - 2) >> 1) & 1u);
+        } else {
+          mbar_wait(&mbar[2 + st], (empty_ph >> st) & 1u);
+          empty_ph ^= (1u << st);
+        }
       }
       if constexpr (TMA) {
         if (pt == 0) {
@@ -2976,8 +2981,14 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
 #pragma unroll 1
   for (int ch = 0; ch < NCH; ++ch) {
     const int st = ch & 1;
-    mbar_wait(&mbar[st], (full_ph >> st) & 1u);
-    full_ph ^= (1u << st);
+    // Unlike P24A, this pipeline never skips a chunk. Derive the full parity
+    // from the visit count so no phase mask lives across the MMA body.
+    if constexpr (DerivePhase) {
+      mbar_wait(&mbar[st], (ch >> 1) & 1u);
+    } else {
+      mbar_wait(&mbar[st], (full_ph >> st) & 1u);
+      full_ph ^= (1u << st);
+    }
     if (warp_active) {
       const uint8_t* A = smA + st * 12288;
       const uint8_t* S = smS + st * 384;
@@ -3125,13 +3136,17 @@ void launch_up_96x192(MoePArgs a, const MoePWs& b, int M, int E, bool h, bool cs
   const bool use_tma = pf_tma && get_l3_tmap(a.w.w1, E, kT13P, kP1P, 8u, 12u, tmW1) &&
                        get_l3_tmap(a.w.w3, E, kT13P, kP1P, 8u, 12u, tmW3);
   using K = void (*)(MoePArgs, const int4*, const int*, CUtensorMap, CUtensorMap, int);
-  static const K ks[2][2][2] = {
-      {{k_moe_up_96x192<false, false, false>, k_moe_up_96x192<false, true, false>},
-       {k_moe_up_96x192<true, false, false>, k_moe_up_96x192<true, true, false>}},
-      {{k_moe_up_96x192<false, false, true>, k_moe_up_96x192<false, true, true>},
-       {k_moe_up_96x192<true, false, true>, k_moe_up_96x192<true, true, true>}},
+  static const bool derive_phase = !std::getenv("DSGB10_PF_TMA_PHASE") || std::atoi(std::getenv("DSGB10_PF_TMA_PHASE")) != 0;
+  auto select = [&]<bool DerivePhase>() -> K {
+    static const K ks[2][2][2] = {
+        {{k_moe_up_96x192<false, false, false, DerivePhase>, k_moe_up_96x192<false, true, false, DerivePhase>},
+         {k_moe_up_96x192<true, false, false, DerivePhase>, k_moe_up_96x192<true, true, false, DerivePhase>}},
+        {{k_moe_up_96x192<false, false, true, DerivePhase>, k_moe_up_96x192<false, true, true, DerivePhase>},
+         {k_moe_up_96x192<true, false, true, DerivePhase>, k_moe_up_96x192<true, true, true, DerivePhase>}},
+    };
+    return ks[use_tma][h][cs];
   };
-  K fn = ks[use_tma][h][cs];
+  K fn = derive_phase ? select.template operator()<true>() : select.template operator()<false>();
   static bool smem_set[2][2][2] = {};
   if (!smem_set[use_tma][h][cs]) {
     CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kUp96Smem));
