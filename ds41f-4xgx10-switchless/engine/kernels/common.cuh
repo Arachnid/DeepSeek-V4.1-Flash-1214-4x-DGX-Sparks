@@ -2,6 +2,7 @@
 // the reference's activation quantisation. GB10 only (compute_121a / sm_121a).
 #pragma once
 #include <cstdint>
+#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
@@ -282,9 +283,12 @@ __device__ __forceinline__ uint4 rmsnorm8(const uint4& xv, const uint4& wv, floa
 // = scores / (sum + 1e-20) * route_scale. Results in lanes 0..5 (id, weight); E <= 512. The logits
 // come from an earlier kernel and are read through L2. Every load goes out before any math: one
 // round trip, not one per group of 32 experts (that was 10 us of moe_up's start at one row).
+template <class Sort4 = void>
 __device__ __forceinline__ void router_row(const float* logits, const float* bias, int E, float route_scale, int& id_out,
                                            float& w_out) {
-  constexpr int kPer = 16;
+  constexpr bool sorted = !std::is_void_v<Sort4>;
+  constexpr int kPer = sorted ? 12 : 16;
+  if constexpr (sorted) E = 32 * kPer;  // dispatched only for the 384-expert model
   const int lane = threadIdx.x & 31;
   float sc[kPer], key[kPer];
 #pragma unroll
@@ -302,26 +306,38 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
     }
   float picked[kTopK];
   int ids[kTopK];
+  if constexpr (sorted) {
+    Sort4::select(key, lane, ids);
 #pragma unroll
-  for (int k = 0; k < kTopK; ++k) {
-    float bv = -INFINITY;
-    int bj = 0;
+    for (int k = 0; k < kTopK; ++k) {
+      float s = 0.f;
 #pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (key[j] > bv) bv = key[j], bj = j;
-    int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
-      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
+      for (int j = 0; j < kPer; ++j)
+        if (lane + 32 * j == ids[k]) s = sc[j];
+      picked[k] = __shfl_sync(0xffffffffu, s, ids[k] & 31);
     }
-    ids[k] = be;
-    float s = 0.f;
+  } else {
 #pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
-    picked[k] = __shfl_sync(0xffffffffu, s, be & 31);
+    for (int k = 0; k < kTopK; ++k) {
+      float bv = -INFINITY;
+      int bj = 0;
+#pragma unroll
+      for (int j = 0; j < kPer; ++j)
+        if (key[j] > bv) bv = key[j], bj = j;
+      int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+        if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
+      }
+      ids[k] = be;
+      float s = 0.f;
+#pragma unroll
+      for (int j = 0; j < kPer; ++j)
+        if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
+      picked[k] = __shfl_sync(0xffffffffu, s, be & 31);
+    }
   }
   // torch's order for this 6-value sum (4 threads at stride 4, then a shuffle tree with offsets
   // 2, 1), found with tests/probe_router_sum.py: it reproduces all reference weights
