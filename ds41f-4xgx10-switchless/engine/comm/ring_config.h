@@ -7,9 +7,14 @@
 #pragma once
 #include <string>
 
+#ifndef DSGB10_RANKS
+#define DSGB10_RANKS 4
+#endif
+
 namespace comm {
 
-constexpr int kRanks = 4;
+constexpr int kRanks = DSGB10_RANKS;
+static_assert(kRanks == 4 || kRanks == 8, "DSGB10_RANKS must be 4 or 8");
 constexpr int kDomains = 2;
 constexpr int kSlowLink = 0;  // link i joins ranks i and i + 1; L0 (ranks 0 - 1) is 100G, the others 200G
 
@@ -28,7 +33,9 @@ struct RankAddr {
   int engram_read_batch = 1;
 };
 
-// rank r's next_ip[d] and rank r+1's prev_ip[d] share a subnet.
+// On the ring, next_ip[d] and the next rank's prev_ip[d] share a subnet.
+// On the eight-rank switch, NEXT_DEVd / NEXT_IPd reach every peer on rail d.
+// PREV_DEVd / PREV_IPd are optional and unused there.
 struct Fleet {
   std::string file;                // where it was read from
   int gid_index = -1;              // GID_INDEX

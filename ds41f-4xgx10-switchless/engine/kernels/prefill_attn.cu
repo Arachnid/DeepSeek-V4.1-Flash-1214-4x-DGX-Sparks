@@ -28,7 +28,9 @@ namespace dsk {
 namespace {
 
 using attn::kHead;
-using attn::kHeads;
+// Both MMA paths have 16 physical head rows per tile. Only the local
+// path has compact global strides (8 live heads at TP=8).
+constexpr int kHeads = 16;
 using attn::kRope;
 using attn::kWindow;
 
@@ -114,9 +116,9 @@ __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, 
 }
 // row r's q, and its RoPE table row (pos p) into table slot `slot`
 __device__ __forceinline__ void issue_q(const PArgs& a, uint8_t* sm, int r, int p, int slot) {
-  const uint8_t* src = reinterpret_cast<const uint8_t*>(a.q + (size_t)r * kHeads * kHead);
+  const uint8_t* src = reinterpret_cast<const uint8_t*>(a.q + (size_t)r * attn::kHeads * kHead);
   for (int i = threadIdx.x; i < kHeads * 64; i += kThreads)
-    pa::cp16(sm + kOffQ + (i >> 6) * 1024 + qswz(i >> 6, i & 63) * 16, src + i * 16, true);
+    pa::cp16(sm + kOffQ + (i >> 6) * 1024 + qswz(i >> 6, i & 63) * 16, src + (i % (attn::kHeads * 64)) * 16, true);
   if (threadIdx.x < kRope / 4)
     pa::cp16(sm + kOffTab + slot * kRope * 4 + threadIdx.x * 16,
              reinterpret_cast<const uint8_t*>(a.table + (size_t)p * 32) + threadIdx.x * 16, true);
@@ -418,10 +420,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
 
     if (b == a.nb - 1) {  // finish the row: sink, normalise, bf16, inverse RoPE
       const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(a.sink + g), m0)));
-      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + g + 8), m1)));
+      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + (g + 8) % attn::kHeads), m1)));
       const int dbase = 64 * w + 16 * t;
 #pragma unroll
-      for (int hh = 0; hh < 2; ++hh) {
+      for (int hh = 0; hh < attn::kHeads / 8; ++hh) {
         const float dd = hh ? d1 : d0;
         uint32_t wv[8];
 #pragma unroll
@@ -430,7 +432,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
-        uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
+        uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * attn::kHeads + g + 8 * hh) * kHead + dbase);
         dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
         dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
       }
@@ -560,7 +562,8 @@ __device__ __forceinline__ void issue_tab64(const P64Args& a, uint8_t* sm, int p
 __device__ __forceinline__ void load_q64(const P64Args& a, uint8_t* sm, const float2* tb, int r, int hg, int kg,
                                          int dg, uint32_t (&qa_reg)[kQReg64][4]) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const uint16_t* qg = a.q + (size_t)hg * a.grp_stride + (size_t)r * kHeads * kHead;
+  // A hardware group spans two rank slices at TP=8.
+  const uint16_t* qg = a.q + (size_t)hg * (kHeads / attn::kHeads) * a.grp_stride + (size_t)r * attn::kHeads * kHead;
   uint4* qhi_base = reinterpret_cast<uint4*>(sm + kOffQhi64) + ((hg * 2 + dg) * kQHi64) * 32;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -570,7 +573,7 @@ __device__ __forceinline__ void load_q64(const P64Args& a, uint8_t* sm, const fl
     for (int hh = 0; hh < 2; ++hh) {
       const int h = g + 8 * hh;
       const int c = 32 * dg + 8 * t + i, d0 = 8 * c;
-      const uint4 v = __ldg(reinterpret_cast<const uint4*>(qg + h * kHead + d0));
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(qg + (h / attn::kHeads) * a.grp_stride + (h % attn::kHeads) * kHead + d0));
       float x[8];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -878,11 +881,13 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
       const float* sk = a.sink + hg * kHeads;
       const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(sk + g), m0)));
       const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(sk + g + 8), m1)));
-      uint16_t* out_g = a.out + (size_t)hg * a.grp_stride;
       auto store_half = [&](int w_dim, const float (&oh)[8][4]) {
         const int dbase = 64 * w_dim + 16 * t;
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
+          const int head = hg * kHeads + 8 * hh + g;
+          const size_t offset = (head / attn::kHeads) * a.grp_stride +
+                                ((size_t)r * attn::kHeads + head % attn::kHeads) * kHead + dbase;
           const float dd = hh ? d1 : d0;
           uint32_t wv[8];
 #pragma unroll
@@ -911,13 +916,11 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
               asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p1) : "f"(fv[4 * i + 3] * inv), "f"(fv[4 * i + 2] * inv));
               q4[i] = (uint32_t)p0 | ((uint32_t)p1 << 16);
             }
-            uint8_t* oq_g = a.out_q + (size_t)hg * a.grp_stride;
-            uint8_t* os_g = a.out_s + (size_t)hg * (a.grp_stride >> 5);
-            *reinterpret_cast<uint4*>(oq_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase) =
+            *reinterpret_cast<uint4*>(a.out_q + offset) =
                 make_uint4(q4[0], q4[1], q4[2], q4[3]);
-            if ((t & 1) == 0) os_g[((size_t)r * kHeads + g + 8 * hh) * (kHead >> 5) + (dbase >> 5)] = (uint8_t)ex;
+            if ((t & 1) == 0) a.out_s[offset >> 5] = (uint8_t)ex;
           } else {
-            uint4* dst = reinterpret_cast<uint4*>(out_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
+            uint4* dst = reinterpret_cast<uint4*>(a.out + offset);
             dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
             dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
           }

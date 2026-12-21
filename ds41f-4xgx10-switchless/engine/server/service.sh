@@ -1,5 +1,5 @@
 #!/bin/bash
-# The engine as a service (docs/engine.md, "Launch and stop"): the four ranks in serve mode and the
+# The engine as a service (docs/engine.md, "Launch and stop"): the ranks in serve mode and the
 # front-end, dsfront, under a supervisor on rank 0 that holds the ring lock while it serves and restarts
 # what fails, with bounded backoff. No systemd unit and no system configuration: the supervisor is a
 # detached bash process, started and stopped by hand.
@@ -7,7 +7,7 @@
 #                                      # dsfront answers at once. Behind a busy ring the start waits as during a
 #                                      # lend: the engine starts once no job waits, or as soon as the job on the
 #                                      # ring ends if a request waits (it is preempted unless PREEMPT=0)
-#   engine/server/service.sh stop      # rank 0 first (it stops ranks 1-3), then the front-end; the ring is free
+#   engine/server/service.sh stop      # rank 0 first (it stops the workers), then the front-end; the ring is free
 #   engine/server/service.sh status    # exit 0 serving, 1 starting / restarting / lent / not answering, 3 not running
 #   engine/server/service.sh restart   # stop, then start (with this environment's settings, as start)
 #   engine/server/service.sh forget    # the kept sessions gone on every box, and dsfront's saved table
@@ -40,6 +40,7 @@
 #                             device memory, the most recently used first, up to this many GiB written at
 #                             the stop (0: nothing is kept). The engine runs with --disk-tag service, so
 #                             that its files are the service's alone
+# TP_RANKS=4 (default) or 8 (switch only) selects the worker count and default engine build.
 # The boxes, from the environment of every command: FLEET, the fleet file (default fleet/homelab.conf;
 # ringlock.sh): the workers (RANK<r>_SSH), the service's directory (SERVICE_DIR), each rank's files; it is
 # installed beside the frozen engine as bin/fleet.conf on every box, where the engine reads it.
@@ -52,7 +53,7 @@
 # sessions' token histories) beside rank 0's; and run/front.table, dsfront's session table (the
 # conversations' text), saved at its stop; forget removes them.
 # A test instance, from the environment of every command: DSGB10_MOCK=1 runs dsfront's mock engine in
-# place of the four ranks, on rank 0 alone, and touches no rank, worker or page cache; it needs its own
+# place of the ranks, on rank 0 alone, and touches no rank, worker or page cache; it needs its own
 # DSGB10_HOME (in place of SERVICE_DIR), DSGB10_PORT and RING_LOCK (tests/yield_test.sh).
 set -u
 NAME=dsgb10_rank
@@ -64,7 +65,15 @@ RH=${H#"$HOME"/}  # here, and on the workers (relative to their home)
 RUN=$H/run LOGS=$H/logs
 SOCK=$RUN/engine.sock ADMIN=$RUN/front.admin
 OWNERF=$RING_OWNER
-WS=("${FLEET_WORKERS[@]}")  # ranks 1-3
+export TP_RANKS="${TP_RANKS:-4}"
+WS=("${FLEET_WORKERS[@]}")  # ordered by rank, starting at rank 1
+if [[ $TP_RANKS == 8 ]]; then
+  : "${ENGINE_BUILD_DIR:=engine/build-tp8}"
+  rank_count=eight
+else
+  : "${ENGINE_BUILD_DIR:=engine/build}"
+  rank_count=four
+fi
 MOCK=${DSGB10_MOCK:-0}
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 KEEP=${KEEP:-5} LOG_MIB=${LOG_MIB:-64}
@@ -89,7 +98,7 @@ settings() {
   KEY=${DSGB10_KEY_FILE:-$HOME/dsgb10-data/dev-api-key}
   EARGS=${DSGB10_ENGINE_ARGS:---max-ctx 262144} FARGS=${DSGB10_FRONT_ARGS:-} NOTE=${DSGB10_NOTE:-}
   [ "$MOCK" = 1 ] && EARGS=${DSGB10_ENGINE_ARGS:---delay-ms 5}  # the mock engine's arguments
-  BIN=${DSGB10_BIN:-$SRC/engine/build/server/$NAME} FBIN=${DSGB10_FRONT_BIN:-$SRC/frontend/target/release/dsfront}
+  BIN=${DSGB10_BIN:-$SRC/$ENGINE_BUILD_DIR/server/$NAME} FBIN=${DSGB10_FRONT_BIN:-$SRC/frontend/target/release/dsfront}
   MIN_AVAIL_GIB=${MIN_AVAIL_GIB:-100}
   YIELD_IDLE_S=${DSGB10_YIELD_IDLE_S:-600} HOLD_S=${DSGB10_HOLD_S:-600}
   KEEP_GIB=${DSGB10_KEEP_GIB:-4}
@@ -129,8 +138,8 @@ check() {
     [ "$H" != "$(fleet_local "$FLEET_SERVICE_DIR")" ] || die "a mock instance needs its own DSGB10_HOME"
     [ "$LOCK" != "$FLEET_LOCK" ] || die "a mock instance needs its own RING_LOCK"
   else
-    [ -x "$BIN" ] || die "no engine binary $BIN (cmake --build engine/build)"
-    grep -qa -- --disk-tag "$BIN" || die "$BIN predates kept sessions (no --disk-tag), which this script passes: cmake --build engine/build"
+    [ -x "$BIN" ] || die "no engine binary $BIN (cmake --build $ENGINE_BUILD_DIR)"
+    grep -qa -- --disk-tag "$BIN" || die "$BIN predates kept sessions (no --disk-tag), which this script passes: cmake --build $ENGINE_BUILD_DIR"
   fi
   [ -x "$FBIN" ] || die "no front-end binary $FBIN (cargo build --release in frontend/)"
 }
@@ -197,9 +206,9 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
 
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
-start_engine() {  # strays out, the model files' page cache dropped, memory checked; ranks 1-3, then rank 0
+start_engine() {  # strays out, the model files' page cache dropped, memory checked; the workers, then rank 0
   local ps=() w r a low= old
-  if [ "$MOCK" = 1 ]; then  # dsfront's mock engine in place of the four ranks
+  if [ "$MOCK" = 1 ]; then  # dsfront's mock engine in place of the ranks
     rotate "$LOGS/rank.0.log"
     rm -f "$SOCK"
     "$H/bin/dsfront" mock-engine --socket "$SOCK" $EARGS >> "$LOGS/rank.0.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
@@ -248,7 +257,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   log "engine started: rank 0 pid $R0, $H/bin/$NAME $ARGS"
 }
 
-stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight, keeps the sessions (DSGB10_KEEP_GIB) and stops ranks 1-3 (kCmdStop)
+stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight, keeps the sessions (DSGB10_KEEP_GIB) and stops the workers (kCmdStop)
   local i
   if [ -n "$R0" ] && kill -0 "$R0" 2> /dev/null; then
     kill -TERM "$R0"
@@ -447,7 +456,7 @@ supervise() {
       fi
     fi
     if [ -z "$R0" ] && [ "$LENT" = 0 ] && ((now >= next_e)) && [ -z "$STOP" ]; then
-      state starting "the engine: page cache, memory check, four ranks"
+      state starting "the engine: page cache, memory check, $rank_count ranks"
       if ! freeze_boxes || ! start_engine; then
         failure "the engine did not start" || {
           why="too many failures; the last: the engine did not start"
@@ -474,7 +483,7 @@ supervise() {
       kill -9 "$R0"
       KILL_AT=$((now + 3600))
     fi
-    # every minute: ranks 1-3 still running (a worker whose process dies takes rank 0 with it at once,
+    # every minute: the workers still running (a worker whose process dies takes rank 0 with it at once,
     # but one whose box went without closing its sockets fails rank 0 only at the next request), and the logs
     if ((now - last_w >= 60)); then
       last_w=$now
@@ -617,10 +626,11 @@ cmd_forget() {
     # each box's spill directory: --disk-dir's, else the fleet's RANK<r>_SPILL ({rank}: r; its ~/ is
     # that box's)
     dd=$(source "$RUN/settings" 2> /dev/null; sed -n 's/.*--disk-dir \([^ ]*\).*/\1/p' <<< "${EARGS:-}")
-    for r in 0 1 2 3; do
+    local last=$((TP_RANKS - 1))
+    for ((r=0; r<TP_RANKS; r++)); do
       d=$(fleet_rank "${dd:-$(fleet_get "RANK${r}_SPILL")}" "$r")
       [ -n "$d" ] || continue
-      f="d=$d; rm -f \$d/rank[0-3].service.spill \$d/rank[0-3].service.index \$d/rank[0-3].service.index.new"
+      f="d=$d; rm -f \$d/rank[0-$last].service.spill \$d/rank[0-$last].service.index \$d/rank[0-$last].service.index.new"
       f="$f \$d/server.service.index \$d/server.service.index.new; ls \$d 2> /dev/null | grep -c '[.]service[.]'"
       if [ "$r" = 0 ]; then
         n=$(bash -c "$f")
@@ -675,6 +685,22 @@ cmd_status() {
   echo "  logs: $LOGS/{service,rank.0,front}.log${WS[*]:+; workers ~/$RH/logs/rank.<r>.log}"
   [ "$st" = serving ] && health_ok
 }
+
+if [[ $TP_RANKS == 8 ]]; then
+  [[ ${FABRIC_MODE:-switch} == switch ]] || die "TP=8 requires FABRIC_MODE=switch"
+  if [[ ${1:-} == start || ${1:-} == restart ]] && grep -qi placeholder "$FLEET"; then
+    die "spark8 is a placeholder in $FLEET. Configure SSH, 10.80.0.8, 10.81.0.8 and kho=off, then remove the marker."
+  fi
+  # A custom fleet may point at the legacy supervisor. Never stop or restart it as TP=8.
+  if sup_pid >/dev/null; then
+    [[ $MOCK == 1 ]] || grep -q '^RANK7_SSH=' "$H/bin/fleet.conf" ||
+      die "another TP size is running in $H"
+  elif [[ $MOCK != 1 && ( ${1:-} == start || ${1:-} == restart ) ]]; then
+    if pgrep -x "$NAME" >/dev/null || pgrep -x dsfront >/dev/null; then
+      die "another engine or frontend is running on rank 0; stop it before starting TP=8"
+    fi
+  fi
+fi
 
 case ${1:-} in
   start)

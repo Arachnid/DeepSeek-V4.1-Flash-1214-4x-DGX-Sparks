@@ -5,6 +5,9 @@
 # config the start scripts read (so a bare service.sh, run4.sh or ring.sh call reaches the same fleet
 # as ./start-switchless.sh and ./status.sh); else this project's own fleet/homelab.conf.
 if [ -z "${FLEET:-}" ]; then
+  if [[ ${TP_RANKS:-4} == 8 ]]; then
+    : "${FLEET_FILE:=$HOME/fleet-tp8.conf}"
+  fi
   _fleet_site="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../scripts" 2>/dev/null && pwd)/local.sh"
   if [ -z "${FLEET_FILE:-}" ] && [ -f "$_fleet_site" ]; then
     # shellcheck source=/dev/null
@@ -15,11 +18,15 @@ if [ -z "${FLEET:-}" ]; then
 fi
 
 # fleet_load FILE: every key as FLEET_<KEY> (FLEET_GID_INDEX, FLEET_RANK1_SSH, ...), and FLEET_WORKERS:
-# ranks 1-3's SSH addresses. 1, saying why on stderr, if FILE is not a fleet file the scripts can use.
+# the workers' SSH addresses in rank order. Return 1 with a diagnostic for an invalid fleet.
 fleet_load() {
-  local f=$1 line n=0 key val k v
+  local f=$1 line n=0 key val k v r ranks=${TP_RANKS:-4}
+  case "$ranks" in
+    4|8) ;;
+    *) echo "fleet: TP_RANKS must be 4 or 8" >&2; return 1 ;;
+  esac
   local skip='^[[:blank:]]*(#.*)?$' re='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/~:,@+%{}-]*)([[:blank:]]+(#.*)?)?$'
-  local known='^(GID_INDEX|NEXT_DEV[01]|PREV_DEV[01]|BIN_DIR|LOG_DIR|SERVICE_DIR|RING_LOCK|RANK[0-3]_(NAME|HOSTNAME|SSH|NEXT_IP[01]|PREV_IP[01]|WEIGHTS|HASHMAP|ENGRAM|ENGRAM_READ_BATCH|SPILL))$'
+  local known="^(GID_INDEX|NEXT_DEV[01]|PREV_DEV[01]|BIN_DIR|LOG_DIR|SERVICE_DIR|RING_LOCK|RANK[0-$((ranks-1))]_(NAME|HOSTNAME|SSH|NEXT_IP[01]|PREV_IP[01]|WEIGHTS|HASHMAP|ENGRAM|ENGRAM_READ_BATCH|SPILL))$"
   local -A seen=()
   if [ ! -r "$f" ] || [ -d "$f" ]; then
     echo "fleet: cannot read the fleet file $f (FLEET=FILE)" >&2
@@ -34,7 +41,9 @@ fleet_load() {
       return 1
     fi
     key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
-    if ! [[ $key =~ $known ]]; then
+    if [[ $ranks == 8 && $key == FABRIC_MODE ]]; then
+      [[ $val == switch ]] || { echo "fleet: TP=8 requires FABRIC_MODE=switch" >&2; return 1; }
+    elif ! [[ $key =~ $known ]]; then
       echo "fleet: $f:$n: unknown key $key" >&2
       return 1
     fi
@@ -45,14 +54,28 @@ fleet_load() {
     seen[$key]=$n
     printf -v "FLEET_$key" '%s' "$val"
   done < "$f"
-  for k in BIN_DIR LOG_DIR SERVICE_DIR RING_LOCK RANK1_SSH RANK2_SSH RANK3_SSH; do
+  local required=(BIN_DIR LOG_DIR SERVICE_DIR RING_LOCK)
+  for ((r=1; r<ranks; r++)); do
+    required+=("RANK${r}_SSH")
+  done
+  if [[ $ranks == 8 ]]; then
+    required+=(GID_INDEX NEXT_DEV0 NEXT_DEV1)
+    for ((r=0; r<ranks; r++)); do
+      required+=(RANK"${r}"_{NEXT_IP0,NEXT_IP1,WEIGHTS,HASHMAP,ENGRAM})
+    done
+  fi
+  for k in "${required[@]}"; do
     v="FLEET_$k"
-    if [ -z "${!v:-}" ]; then
+    if [[ -z ${seen[$k]:-} || -z ${!v:-} ]]; then
       echo "fleet: $f: no $k" >&2
       return 1
     fi
   done
-  FLEET_WORKERS=("$FLEET_RANK1_SSH" "$FLEET_RANK2_SSH" "$FLEET_RANK3_SSH")
+  FLEET_WORKERS=()
+  for ((r=1; r<ranks; r++)); do
+    v="FLEET_RANK${r}_SSH"
+    FLEET_WORKERS+=("${!v}")
+  done
 }
 
 # fleet_get KEY: a key's value as written ("" if the file has none), for keys made from a rank:
@@ -95,5 +118,5 @@ fleet_model_files() {
   e=$(fleet_rank "$(fleet_get "RANK${1}_ENGRAM")" "$1")
   [ -z "$w" ] || printf "'%s' " "$w"
   [ -z "$h" ] || printf "'%s' " "$h"
-  [ -z "$e" ] || printf "'%s' '%s' " "$e/engram-l1-r${1}of4.bin" "$e/engram-l14-r${1}of4.bin"
+  [ -z "$e" ] || printf "'%s' '%s' " "$e/engram-l1-r${1}of${TP_RANKS:-4}.bin" "$e/engram-l14-r${1}of${TP_RANKS:-4}.bin"
 }

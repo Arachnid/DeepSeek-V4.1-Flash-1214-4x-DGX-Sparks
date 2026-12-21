@@ -1,4 +1,4 @@
-// Collectives for the four-box ring: device side (see ring.h).
+// Collectives for the ring and switch mesh: device side (see ring.h).
 //
 // A collective has a producer half and a consumer half, which can live in different kernels so they
 // fuse into neighbouring work (a GEMV epilogue publishes, the next kernel's prologue reduces):
@@ -9,7 +9,7 @@
 //                                                    // (reduce-scatter: post_grid(ch, s, nbytes, kOpReduceScatter))
 //   --- (same or a later kernel; that kernel also reads s = next_seq(ch)) ---
 //   comm::wait_all(ch, s);                           // every block
-//   ... read comm::src(ch, s, k) for k = 0..3, e.g. comm::sum8_bf16 ...
+//   ... read comm::src(ch, s, k) for k = 0..kRanks-1, e.g. comm::sum8_bf16 ...
 //   comm::finish_grid(ch, s);                        // every block; the last one advances ch.seq
 //
 // Rules: collectives run in the same order on every rank; producer and consumer of one collective
@@ -91,9 +91,9 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
   }
 }
 
-// Consumer: every block waits until the four contributions to collective s are complete. In block
-// 0, lanes 0-5 of the first warp each poll one arrival flag, lane 6 polls this rank's own doorbell and
-// lane 7 checks send completion for s - kSendLag (network only). Thus
+// Consumer: every block waits until all contributions to collective s are complete. In block
+// 0 the first kNumWait lanes poll arrivals, then one lane polls this rank's own doorbell and
+// one checks send completion for s - kSendLag (network only). Thus
 // no block gets past wait_all(s) before every block of the grid has passed post_grid(s) (a grid
 // barrier, which kernels that run several collectives in a row rely on). Block 0 then passes the
 // news on through device memory, which the other blocks poll instead of host memory. Acquire loads
@@ -102,6 +102,7 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
 // the other blocks are let go, so what it leaves in device memory is there when their wait_all returns
 // (read it past L1, e.g. __ldcg): block 0 can read a piece every block needs from host memory once,
 // instead of every block reading the same lines.
+static_assert(kNumWait + 2 <= 32, "one warp must cover all flags");
 struct NoHook {
   __device__ void operator()() const {}
 };
@@ -178,7 +179,7 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
 }
 
 // Issue the independent reads together after wait_all. Keep the fold in rank order
-// ((c0 + c1) + c2) + c3 in fp32, starting with rank 0 even for signed zeros.
+// ((c0 + c1) + c2) + ... in fp32, starting with rank 0 even for signed zeros.
 __device__ __forceinline__ void load_ranks(const DevChannel& ch, uint64_t s, size_t off, uint4 (&v)[kRanks]) {
 #pragma unroll
   for (int k = 0; k < kRanks; ++k) v[k] = ld_cv16(src(ch, s, k) + off);

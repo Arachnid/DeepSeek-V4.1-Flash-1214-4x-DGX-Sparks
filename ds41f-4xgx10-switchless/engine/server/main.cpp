@@ -1,5 +1,5 @@
 // dsgb10_rank: the engine process. Every box runs it with the same arguments (engine/server/run4.sh);
-// rank 0 decides and sends commands, ranks 1-3 follow (docs/engine.md). In decode every rank drives
+// rank 0 decides and sends commands, the other ranks follow (docs/engine.md). In decode every rank drives
 // itself from the tokens each step's sampling hands to all of them.
 //
 //   dsgb10_rank [--fleet FILE] [--rank R] --mode prefill|tf|generate|bench|decode|batch [options]
@@ -308,7 +308,7 @@ struct Args {
   int weave_ms = 76;  // serve: the prefill interleave's decode steps between a read's chunks (serve.h; 0: none)
   int weave_rows = 512;  // serve: adaptive prefill chunk size while requests are decoding (0: prefill_rows)
   bool snap_all = false;
-  size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
+  size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill bulk pieces use cap / kRanks)
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
   bool head_raw = false, no_l2pf = false;
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
@@ -327,8 +327,14 @@ Args parse(int argc, char** argv) {
       if (i + 1 >= argc) die("missing value for %s", s.c_str());
       return argv[++i];
     };
-    if (s == "--rank") a.rank = std::atoi(val().c_str());
-    else if (s == "--fleet") a.fleet = comm::fleet_path(val());  // a leading ~/ is $HOME, as in the paths below
+    if (s == "--rank") {
+      const std::string v = val();
+      char* end = nullptr;
+      const long rank = std::strtol(v.c_str(), &end, 10);
+      if (v.empty() || *end || rank < 0 || rank >= comm::kRanks)
+        die("--rank %s: expected 0..%d", v.c_str(), comm::kRanks - 1);
+      a.rank = int(rank);
+    } else if (s == "--fleet") a.fleet = comm::fleet_path(val());  // a leading ~/ is $HOME, as in the paths below
     else if (s == "--mode") a.mode = val();
     else if (s == "--golden") a.golden = val();
     else if (s == "--weights") a.weights = val();
@@ -473,7 +479,7 @@ Args parse(int argc, char** argv) {
   if (a.rank < 0)
     die("cannot tell this box's rank: its hostname is no RANK<r>_HOSTNAME in the fleet file %s; pass --rank",
         fl.file.c_str());
-  if (a.rank > 3) die("--rank %d: the ring's ranks are 0-3", a.rank);
+  if (a.rank >= comm::kRanks) die("--rank %d: expected 0..%d", a.rank, comm::kRanks - 1);
   const comm::RankAddr& me = fl.rank[a.rank];
   const std::string r = std::to_string(a.rank);
   // a path flag's value, else the fleet's: {rank} is this rank, a leading ~/ this box's home (the same
@@ -488,8 +494,8 @@ Args parse(int argc, char** argv) {
     path(a.hashmap, me.hashmap, "HASHMAP", "--hashmap");
     std::string dir = me.engram;
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-    path(a.shard[0], dir.empty() ? "" : dir + "/engram-l1-r" + r + "of4.bin", "ENGRAM", "--shard1");
-    path(a.shard[1], dir.empty() ? "" : dir + "/engram-l14-r" + r + "of4.bin", "ENGRAM", "--shard14");
+    path(a.shard[0], dir.empty() ? "" : dir + "/engram-l1-r" + r + "of" + std::to_string(comm::kRanks) + ".bin", "ENGRAM", "--shard1");
+    path(a.shard[1], dir.empty() ? "" : dir + "/engram-l14-r" + r + "of" + std::to_string(comm::kRanks) + ".bin", "ENGRAM", "--shard14");
   }
   if (a.mode == "serve") path(a.disk_dir, me.spill, "SPILL", "--disk-dir");
   a.engram_read_batch = me.engram_read_batch;
@@ -579,6 +585,7 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
 // what a request computes. A start whose id differs from the stop's starts clean (a new build does).
 uint64_t run_id(const Args& a) {
   uint64_t h = keepfile::fnv("dsgb10 kept sessions", 20);
+  if constexpr (comm::kRanks == 8) h = keepfile::fnv(&comm::kRanks, sizeof comm::kRanks, h);
   const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
   if (fd < 0) die("run id: /proc/self/exe: %s", std::strerror(errno));
   std::vector<uint8_t> buf(1 << 20);
@@ -672,13 +679,20 @@ int main(int argc, char** argv) {
   mo.l2pf = !a.no_l2pf;
   model::Model m(a.rank, mo);
   m.use_slot(a.slot);
-  // 2. the ring (waits for the other three ranks)
+  // 2. the ring (waits for the other ranks)
   comm::Options ro;
   ro.fleet = a.fleet;
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
   {
+    // Stage 1 also rejects incompatible peers during transport setup.
+    const int hello[2] = {a.rank, comm::kRanks};
+    int peers[comm::kRanks][2];
+    ring.allgather_host(hello, peers, sizeof hello);
+    for (int r = 0; r < comm::kRanks; ++r)
+      if (peers[r][0] != r || peers[r][1] != comm::kRanks)
+        die("startup: expected rank %d of %d, got %d of %d", r, comm::kRanks, peers[r][0], peers[r][1]);
     const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
     model::RankConfig all_cfg[comm::kRanks] = {};
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
@@ -706,6 +720,7 @@ int main(int argc, char** argv) {
   // 3. weights (the DSpark blocks with --spec)
   dsw::WeightFile wf(a.weights, a.rank, comm::kRanks);  // refuses another rank's file
   dsw::LoadOptions lo;
+  lo.pad_experts = true;
   lo.threads = a.threads;
   lo.select = [&a](const dsw::DeviceTensor& t) {
     if (t.name.rfind("mtp.", 0) == 0) return a.spec && a.draft_weights.empty();
@@ -725,6 +740,7 @@ int main(int argc, char** argv) {
   if (a.spec && !a.draft_weights.empty()) {
     dwf = std::make_unique<dsw::WeightFile>(a.draft_weights, a.rank, comm::kRanks);
     dsw::LoadOptions dlo;
+    dlo.pad_experts = true;
     dlo.threads = a.threads;
     dlo.select = [](const dsw::DeviceTensor& t) { return t.name.rfind("mtp.", 0) == 0; };
     const dsw::LoadStats ds = dwf->load(dlo);
@@ -762,11 +778,13 @@ int main(int argc, char** argv) {
   // rank 0's log
   if (a.mode == "serve" || (a.big && a.mode != "prefill" && a.mode != "bench")) {
     const uint64_t mine = m.prefill_init(ring);
-    uint64_t all[4];
+    uint64_t all[comm::kRanks];
     ring.allgather_host(&mine, all, sizeof mine);
-    if (a.rank == 0)
-      std::printf("free device memory after the prefill buffers, ranks 0-3: %.2f %.2f %.2f %.2f GiB\n",
-                  all[0] / 1073741824.0, all[1] / 1073741824.0, all[2] / 1073741824.0, all[3] / 1073741824.0);
+    if (a.rank == 0) {
+      std::printf("free device memory after the prefill buffers, ranks 0-%d:", comm::kRanks - 1);
+      for (auto bytes : all) std::printf(" %.2f", bytes / 1073741824.0);
+      std::printf(" GiB\n");
+    }
   }
   // 6. serve: nothing takes device memory after startup (DESIGN.md's hardening list: CUDA takes only free
   // pages, and the page cache grows into them). The spec step's graphs of every context bucket first, then
@@ -799,7 +817,7 @@ int main(int argc, char** argv) {
       if (!why.empty()) std::printf("rank %d: kept sessions: none reused (%s)\n", a.rank, why.c_str());
       const uint64_t mine[3] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), gen,
                                 kbytes};
-      uint64_t all[4][3];
+      uint64_t all[comm::kRanks][3];
       ring.allgather_host(mine, all, sizeof mine);
       uint64_t bytes = mine[0];
       bool reuse = gen != 0;
@@ -807,16 +825,19 @@ int main(int argc, char** argv) {
       reuse = reuse && kbytes <= bytes;
       if (reuse) bytes = kbytes;
       if (bytes >= (1ull << 30)) m.state_disk(disk_base, bytes, 512ull << 20, reuse, id);
-      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
-                  "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
-                  m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
-                  all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
-      if (a.rank == 0)
-        std::printf("kept sessions: %s (generations of ranks 0-3: %016llx %016llx %016llx %016llx; the run id %016llx "
-                    "in %.1f ms, this rank's index checked in %.1f ms)\n",
+      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-%d:",
+                  m.state_disk_capacity() / gib, m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)",
+                  a.disk_gib, comm::kRanks - 1);
+      for (const auto& x : all) std::printf(" %.0f", x[0] / gib);
+      std::printf(" GiB)\n");
+      if (a.rank == 0) {
+        std::printf("kept sessions: %s (generations of ranks 0-%d:",
                     reuse && m.state_disk_capacity() ? "the files of the last planned stop are reused" : "none, a clean start",
-                    (unsigned long long)all[0][1], (unsigned long long)all[1][1], (unsigned long long)all[2][1],
-                    (unsigned long long)all[3][1], (unsigned long long)id, 1e3 * (tk1 - tk0), 1e3 * (tk2 - tk1));
+                    comm::kRanks - 1);
+        for (const auto& x : all) std::printf(" %016llx", (unsigned long long)x[1]);
+        std::printf("; the run id %016llx in %.1f ms, this rank's index checked in %.1f ms)\n",
+                    (unsigned long long)id, 1e3 * (tk1 - tk0), 1e3 * (tk2 - tk1));
+      }
     }
     if (!m.state_disk_capacity()) {  // no disk tier: nothing kept stays
       std::error_code ec;
@@ -836,7 +857,7 @@ int main(int argc, char** argv) {
         dfree, avail,
         std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
         attic_avail};
-    uint64_t all[4][4];
+    uint64_t all[comm::kRanks][4];
     ring.allgather_host(mine, all, sizeof mine);
     uint64_t attic_min = UINT64_MAX;
     for (const auto& r : all) attic_min = std::min(attic_min, r[3]);
@@ -870,7 +891,7 @@ int main(int argc, char** argv) {
       std::printf("session store: %.2f GiB on every rank (at most %.1f", m.state_capacity() / gib, a.session_gib);
       if (m.state_attic_capacity() > 0)
         std::printf(", including %.2f GiB from spark-attic display carveout", m.state_attic_capacity() / gib);
-      std::printf("; free device / available host memory before it, ranks 0-3:");
+      std::printf("; free device / available host memory before it, ranks 0-%d:", comm::kRanks - 1);
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
       if (a.engram_prefault)
         std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", eff_margin / gib,

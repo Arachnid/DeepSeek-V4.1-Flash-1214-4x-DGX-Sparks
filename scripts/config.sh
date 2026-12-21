@@ -1,15 +1,39 @@
 #!/usr/bin/env bash
-# Default configuration for DeepSeek-V4.1-Flash-1214 on 4x DGX Spark (TP=4).
+# Default configuration for DeepSeek-V4.1-Flash-1214 on four or eight DGX Sparks.
 # Copy scripts/local.sh.example to scripts/local.sh to override locally (gitignored).
 # Exported environment variables always take precedence over scripts/local.sh.
 
 # --- Nodes (rank 0 is this Spark) -------------------------------------------------------------------------------------
+: "${TP_RANKS:=4}"
 : "${WORKER:=spark2}"
 : "${WORKER2:=spark3}"
 : "${WORKER3:=spark4}"
+case "$TP_RANKS" in
+  4)
+    : "${FLEET_FILE:=$HOME/fleet.conf}"
+    : "${ENGINE_BUILD_DIR:=engine/build}"
+    ;;
+  8)
+    : "${WORKER4:=spark5}"
+    : "${WORKER5:=spark6}"
+    : "${WORKER6:=spark7}"
+    : "${WORKER7:=spark8}"
+    : "${FLEET_FILE:=$HOME/fleet-tp8.conf}"
+    : "${ENGINE_BUILD_DIR:=engine/build-tp8}"
+    : "${LOG_ARCHIVE_DIR:=$HOME/dsgb10/archives-tp8}"
+    : "${VISION_REMOTE_DIR:=dsgb10/vision-tp8}"
+    export WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
+    ;;
+  *) printf '[E_CONFIG] TP_RANKS must be 4 or 8 (got: %s)\n' "$TP_RANKS" >&2; exit 1 ;;
+esac
+export TP_RANKS ENGINE_BUILD_DIR
 
 # --- Fabric: switch (default, ./start.sh) or ring (./start-switchless.sh) ---------------------------------------------
 : "${FABRIC_MODE:=switch}"          # switch | ring
+if [[ "$TP_RANKS" == 8 && "$FABRIC_MODE" != switch ]]; then
+  printf '[E_CONFIG] TP=8 requires FABRIC_MODE=switch (got: %s)\n' "$FABRIC_MODE" >&2
+  exit 1
+fi
 : "${NEXT_DEV0:=rocep1s0f1}"        # switch: both rails on f1; ring: f0 -> next, f1 <- prev
 : "${NEXT_DEV1:=roceP2p1s0f1}"
 : "${PREV_DEV0:=rocep1s0f1}"
@@ -38,7 +62,9 @@ if [[ "$DERISKED" == 1 && "$CHECKPOINT_DIR" == "$HOME/models/hf/DeepSeek-V4.1-Fl
   printf '[E_CONFIG] DERISKED=1 cannot reuse the regular CHECKPOINT_DIR (%s); remove CHECKPOINT_DIR from scripts/local.sh or set a separate path.\n' "$CHECKPOINT_DIR" >&2
   exit 1
 fi
-: "${FLEET_FILE:=$HOME/fleet.conf}"
+if [[ "$TP_RANKS" == 8 && "$WEIGHTS_SUBDIR" != *-tp8 ]]; then
+  WEIGHTS_SUBDIR+="-tp8"
+fi
 
 # --- Endpoint ---------------------------------------------------------------------------------------------------------
 : "${PORT:=8888}"

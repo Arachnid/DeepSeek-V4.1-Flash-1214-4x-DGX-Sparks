@@ -114,7 +114,7 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine) {
   Cmd cmd;
   std::memcpy(&cmd, &mine, sizeof cmd);
   if (ring.try_bcast_host(&cmd, sizeof cmd)) return cmd;
-  Cmd all[4];
+  Cmd all[comm::kRanks];
   ring.allgather_host(&mine, all, sizeof(Cmd));
   return all[0];
 }
@@ -122,7 +122,7 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine) {
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
   if (ring.try_bcast_host(data, nbytes)) return;
   constexpr size_t kPiece = 65536;  // allgather_host's limit
-  std::vector<uint8_t> all(4 * kPiece), mine(kPiece);
+  std::vector<uint8_t> all(comm::kRanks * kPiece), mine(kPiece);
   for (size_t off = 0; off < nbytes; off += kPiece) {
     const size_t n = std::min(kPiece, nbytes - off);
     if (rank == 0) std::memcpy(mine.data(), static_cast<uint8_t*>(data) + off, n);
@@ -965,7 +965,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // before chose), bound by their rows' last position at most: queued ahead, every draft of the step
   // before accepted and kD more rows after them.
   // Persist deterministic aggregate rate estimates across woven resumes (keyed by active session count S).
-  // Updated identically on all 4 ranks from deterministic step counts and model::kBatchCostUsV7.
+  // Updated identically on all ranks from deterministic step counts and model::kBatchCostUsV7.
   static double g_btok[model::ops::kMaxSess + 1] = {};
   static double g_bms[model::ops::kMaxSess + 1] = {};
   auto launch = [&](bool given, bool ahead) {

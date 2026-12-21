@@ -25,6 +25,14 @@ struct DeviceTensor {
   void* data = nullptr;  // device pointer, nullptr until loaded (or not selected)
 };
 
+// Row-wise expansion from the compact DSW slice to complete device tiles.
+struct ExpertPad {
+  uint64_t rows = 0, width = 0, pitch = 0;
+  int axis = 0;
+  uint64_t bytes() const { return rows * pitch; }
+};
+ExpertPad expert_pad(const DeviceTensor& t);
+
 struct LoadOptions {
   int threads = 4;               // concurrent O_DIRECT reads
   uint64_t chunk = 64ull << 20;  // bytes per read
@@ -32,6 +40,9 @@ struct LoadOptions {
   bool verify_crc = false;       // afterwards copy every loaded tensor back and check its CRC
   // load only the tensors this accepts (in file order, packed into a smaller arena); empty = all
   std::function<bool(const DeviceTensor&)> select;
+  // Inference only. Complete the last MoE tile after CRC verification.
+  // DeviceTensor then describes the padded shape, W2 still in natural order.
+  bool pad_experts = false;
 };
 
 struct LoadStats {
@@ -44,7 +55,7 @@ class WeightFile {
  public:
   // Reads and validates the header and TOC; with rank >= 0, also that the file is rank `rank` of `world`'s
   // (dsw::rank_mismatch), dying with the path and both ranks if not.
-  explicit WeightFile(const std::string& path, int rank = -1, int world = 0);
+  explicit WeightFile(const std::string& path, int rank = -1, int world = kRanks);
   ~WeightFile();
   WeightFile(const WeightFile&) = delete;
   WeightFile& operator=(const WeightFile&) = delete;

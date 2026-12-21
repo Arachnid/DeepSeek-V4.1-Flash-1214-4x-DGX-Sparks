@@ -37,6 +37,11 @@ std::string default_file() {
 }
 
 Fleet read_fleet(const std::string& file) {
+  if constexpr (kRanks == 8) {
+    const char* mode = std::getenv("FABRIC_MODE");
+    if (mode && std::strcmp(mode, "switch"))
+      die("comm: TP=8 requires switch direct mode (FABRIC_MODE=switch), got FABRIC_MODE=%s", mode);
+  }
   std::ifstream in(file);
   if (!in)
     die("comm: cannot read the fleet file %s (dsgb10_rank --fleet FILE; run4.sh and service.sh install FLEET "
@@ -48,6 +53,8 @@ Fleet read_fleet(const std::string& file) {
   std::map<std::string, std::string*> keys = {{"GID_INDEX", &gid},      {"BIN_DIR", &unused[0]},
                                               {"LOG_DIR", &unused[1]},  {"SERVICE_DIR", &unused[2]},
                                               {"RING_LOCK", &unused[3]}};
+  std::string fabric;
+  if constexpr (kRanks == 8) keys["FABRIC_MODE"] = &fabric;
   for (int d = 0; d < kDomains; d++) {
     keys["NEXT_DEV" + std::to_string(d)] = &F.next_dev[d];
     keys["PREV_DEV" + std::to_string(d)] = &F.prev_dev[d];
@@ -95,6 +102,11 @@ Fleet read_fleet(const std::string& file) {
   auto need = [&](const std::string& key, const std::string& val) {
     if (val.empty()) die("comm: %s: no %s", file.c_str(), key.c_str());
   };
+  if constexpr (kRanks == 8) {
+    if (seen.count("FABRIC_MODE") && fabric != "switch")
+      die("comm: %s: TP=8 requires switch direct mode (FABRIC_MODE=switch), got FABRIC_MODE=%s",
+          file.c_str(), fabric.c_str());
+  }
   need("GID_INDEX", gid);
   char* end = nullptr;
   const long g = std::strtol(gid.c_str(), &end, 10);
@@ -102,14 +114,20 @@ Fleet read_fleet(const std::string& file) {
   F.gid_index = (int)g;
   for (int d = 0; d < kDomains; d++) {
     need("NEXT_DEV" + std::to_string(d), F.next_dev[d]);
-    need("PREV_DEV" + std::to_string(d), F.prev_dev[d]);
+    if constexpr (kRanks == 4) need("PREV_DEV" + std::to_string(d), F.prev_dev[d]);
   }
   for (int r = 0; r < kRanks; r++) {
     RankAddr& R = F.rank[r];
     const std::string p = "RANK" + std::to_string(r) + "_";
     for (int d = 0; d < kDomains; d++) {
       need(p + "NEXT_IP" + std::to_string(d), R.next_ip[d]);
-      need(p + "PREV_IP" + std::to_string(d), R.prev_ip[d]);
+      if constexpr (kRanks == 4) {
+        need(p + "PREV_IP" + std::to_string(d), R.prev_ip[d]);
+      } else {
+        for (int other = 0; other < r; ++other)
+          if (F.rank[other].next_ip[d] == R.next_ip[d])
+            die("comm: %s: ranks %d and %d share NEXT_IP%d=%s", file.c_str(), other, r, d, R.next_ip[d].c_str());
+      }
     }
     if (R.name.empty()) R.name = "rank " + std::to_string(r);
     if (!read_batch[r].empty()) {

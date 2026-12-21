@@ -1,5 +1,5 @@
 // Sparse attention over a row's window and its selected compressed entries (MQA: one 512-wide latent
-// per key serves all 16 local heads as both K and V). Online softmax in blocks of 64 keys as the
+// per key serves all local heads as both K and V). Online softmax in blocks of 64 keys as the
 // reference's tilelang kernel: running max from -1e30, fp32 P summed, P rounded to bf16 for PV, the
 // sink added to the denominator at the end. Keys are dequantised to bf16 in shared memory (exactly:
 // e4m3 x 2^k and e2m1 x e4m3 both fit bf16) and multiplied with bf16 mma.sync m16n8k16.
@@ -16,11 +16,14 @@ namespace attn {
 namespace {
 
 constexpr int kBlk = 64;          // keys per block
+// The hardware MMA has 16 rows. Duplicate the lower half on TP=8 and
+// publish only live heads. Global rows and split scratch stay compact.
+constexpr int kTileHeads = 16;
 constexpr int kRowS = kHead + 8;  // padded smem row (bf16 elements): 16 B shift per row, no ldmatrix conflicts
 constexpr int kPS = kBlk + 8;
 constexpr int kWinBlocks = kWindow / kBlk;
 constexpr int kWinBlocksMax = 3;     // with explicit bounds: up to 192 window keys (DSpark: 128 main + the 5 drafts)
-constexpr size_t kAttnSmem = (size_t)(kHeads + kBlk) * kRowS * 2 + kHeads * kPS * 2 + 2 * 4 * kHeads * 4 + kBlk * 4;
+constexpr size_t kAttnSmem = (size_t)(kTileHeads + kBlk) * kRowS * 2 + kTileHeads * kPS * 2 + 2 * 4 * kTileHeads * 4 + kBlk * 4;
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
@@ -118,10 +121,10 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   }
   pdl_wait();
   uint16_t* qs = reinterpret_cast<uint16_t*>(smem_raw);  // [16][kRowS]
-  uint16_t* ks = qs + kHeads * kRowS;                    // [64][kRowS]
+  uint16_t* ks = qs + kTileHeads * kRowS;                    // [64][kRowS]
   uint16_t* ps = ks + kBlk * kRowS;                      // [16][kPS]
-  float* red = reinterpret_cast<float*>(ps + kHeads * kPS);  // [2][4][16]
-  int* kvalid = reinterpret_cast<int*>(red + 2 * 4 * kHeads);
+  float* red = reinterpret_cast<float*>(ps + kTileHeads * kPS);  // [2][4][16]
+  int* kvalid = reinterpret_cast<int*>(red + 2 * 4 * kTileHeads);
   int r = blockIdx.y, split = blockIdx.x;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   int p = a.pos[r];
@@ -133,12 +136,12 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       for (int i = 0; i < 16; ++i) {
         const int d = warp * 128 + i * 8 + 2 * t;
         *reinterpret_cast<float2*>(a.po + (base + g) * kHead + d) = make_float2(0.f, 0.f);
-        *reinterpret_cast<float2*>(a.po + (base + g + 8) * kHead + d) = make_float2(0.f, 0.f);
+        if constexpr (kHeads == kTileHeads) *reinterpret_cast<float2*>(a.po + (base + g + 8) * kHead + d) = make_float2(0.f, 0.f);
       }
     }
     if (warp == 0 && t == 0) {
       *reinterpret_cast<float2*>(a.pml + (base + g) * 2) = make_float2(-1e30f, 0.f);
-      *reinterpret_cast<float2*>(a.pml + (base + g + 8) * 2) = make_float2(-1e30f, 0.f);
+      if constexpr (kHeads == kTileHeads) *reinterpret_cast<float2*>(a.pml + (base + g + 8) * 2) = make_float2(-1e30f, 0.f);
     }
     return;
   }
@@ -148,10 +151,10 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   const float2* tb = a.table + (size_t)p * 32;
   const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
 #pragma unroll
-  for (int it = 0; it < kHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
+  for (int it = 0; it < kTileHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
     int i = threadIdx.x + 128 * it;
     int h = i >> 6, c = (i & 63) * 8;
-    uint4 v = *reinterpret_cast<const uint4*>(qrow + h * kHead + c);
+    uint4 v = *reinterpret_cast<const uint4*>(qrow + (h % kHeads) * kHead + c);
     if (c >= kHead - kRope) {
       uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
@@ -276,15 +279,15 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o2));
     }
     if (t == 0) {
-      red[warp * kHeads + g] = mx0;
-      red[warp * kHeads + g + 8] = mx1;
+      red[warp * kTileHeads + g] = mx0;
+      red[warp * kTileHeads + g + 8] = mx1;
     }
     __syncthreads();
     float mn0 = m0, mn1 = m1;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      mn0 = fmaxf(mn0, red[w * kHeads + g]);
-      mn1 = fmaxf(mn1, red[w * kHeads + g + 8]);
+      mn0 = fmaxf(mn0, red[w * kTileHeads + g]);
+      mn1 = fmaxf(mn1, red[w * kTileHeads + g + 8]);
     }
     float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
@@ -303,16 +306,16 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       sum1 = __fadd_rn(sum1, __shfl_xor_sync(0xffffffffu, sum1, o2));
     }
     if (t == 0) {
-      red[4 * kHeads + warp * kHeads + g] = sum0;
-      red[4 * kHeads + warp * kHeads + g + 8] = sum1;
+      red[4 * kTileHeads + warp * kTileHeads + g] = sum0;
+      red[4 * kTileHeads + warp * kTileHeads + g + 8] = sum1;
     }
     __syncthreads();
     float al0 = expf(__fsub_rn(m0, mn0)), al1 = expf(__fsub_rn(m1, mn1));
     float bs0 = 0.f, bs1 = 0.f;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      bs0 = __fadd_rn(bs0, red[4 * kHeads + w * kHeads + g]);
-      bs1 = __fadd_rn(bs1, red[4 * kHeads + w * kHeads + g + 8]);
+      bs0 = __fadd_rn(bs0, red[4 * kTileHeads + w * kTileHeads + g]);
+      bs1 = __fadd_rn(bs1, red[4 * kTileHeads + w * kTileHeads + g + 8]);
     }
     l0 = __fadd_rn(__fmul_rn(l0, al0), bs0);
     l1 = __fadd_rn(__fmul_rn(l1, al1), bs1);
@@ -340,14 +343,14 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
     }
   }
   if (a.splits == 1) {
-    float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[g + 8], m1)));
+    float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[(g + 8) % kHeads], m1)));
     uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       int d = warp * 128 + i * 8 + 2 * t;
       *reinterpret_cast<uint32_t*>(orow + g * kHead + d) =
           finish_pair(__fdiv_rn(o[i][0], d0), __fdiv_rn(o[i][1], d0), d, tb);
-      *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) =
+      if constexpr (kHeads == kTileHeads) *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) =
           finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
     }
   } else {
@@ -356,11 +359,11 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
     for (int i = 0; i < 16; ++i) {
       int d = warp * 128 + i * 8 + 2 * t;
       *reinterpret_cast<float2*>(a.po + (base + g) * kHead + d) = make_float2(o[i][0], o[i][1]);
-      *reinterpret_cast<float2*>(a.po + (base + g + 8) * kHead + d) = make_float2(o[i][2], o[i][3]);
+      if constexpr (kHeads == kTileHeads) *reinterpret_cast<float2*>(a.po + (base + g + 8) * kHead + d) = make_float2(o[i][2], o[i][3]);
     }
     if (warp == 0 && t == 0) {
       *reinterpret_cast<float2*>(a.pml + (base + g) * 2) = make_float2(m0, l0);
-      *reinterpret_cast<float2*>(a.pml + (base + g + 8) * 2) = make_float2(m1, l1);
+      if constexpr (kHeads == kTileHeads) *reinterpret_cast<float2*>(a.pml + (base + g + 8) * 2) = make_float2(m1, l1);
     }
   }
 }

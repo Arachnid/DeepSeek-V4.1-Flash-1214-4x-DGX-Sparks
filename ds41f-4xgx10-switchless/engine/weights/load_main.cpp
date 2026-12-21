@@ -2,7 +2,7 @@
 // on the device copy.
 //
 //   dsw_load FILE [--threads 4] [--chunk-mib 64] [--limit-gib G] [--only SUBSTR] [--verify-crc] [--rank R]
-// --rank R: refuse the file unless it is rank R of 4's, as the engine does.
+// --rank R: require rank R and the compiled world size, as the engine does.
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
   if (!only.empty()) opt.select = [&](const DeviceTensor& t) { return t.name.find(only) != std::string::npos; };
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));  // context creation outside the timing
-  WeightFile wf(file, rank, 4);
+  WeightFile wf(file, rank, kRanks);
   const Header& h = wf.header();
   size_t free_b = 0, total_b = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));

@@ -1,17 +1,17 @@
 // Packs a rank's Engram shards from the checkpoint: the files the row store reads (store.cpp,
-// docs/engram.md). For each Engram layer, rank r gets its quarter of the layer's table, the rows
-// [rows*r/4, rows*(r+1)/4), as 264-byte records (the row's 256 e4m3 weight bytes, then its 8 ue8m0
+// docs/engram.md). For each Engram layer, rank r gets its share of the layer's table, the rows
+// [rows*r/kWorld, rows*(r+1)/kWorld), as 264-byte records (the row's 256 e4m3 weight bytes, then its 8 ue8m0
 // scale bytes) behind a 4096-byte header: six little-endian u64 (the magic "DSV41EN1", the layer, lo,
 // hi (exclusive), the table's rows, 264), then zeros. That is the MiaAI kit's shard layout (its
 // scripts/pack_engram.py with --tp 4), and the output is byte for byte the kit's shards.
 //
 //   engram_pack <checkpoint-dir> <out-dir> <rank> [--layer L] [--rows A:B]
 //
-// writes <out-dir>/engram-l<L>-r<rank>of4.bin for each Engram layer (1 and 14; 23.6 GiB each, 25.3 GB),
-// through a .part file renamed once complete. It reads only the rank's rows, about 51 GB of the
+// writes <out-dir>/engram-l<L>-r<rank>of<world>.bin for each Engram layer (1 and 14; 23.6 GiB each for TP=4),
+// through a .part file renamed once complete. It reads only the rank's rows, about 51 GB at TP=4 of the
 // checkpoint, and keeps little of either side in the page cache. --layer packs one layer. --rows A:B
 // writes the header and only the records [A, B) of the rank's range, to
-// engram-l<L>-r<rank>of4.rows<A>-<B>.bin: the full shard's bytes [0, 4096) and [4096 + 264 A,
+// engram-l<L>-r<rank>of<world>.rows<A>-<B>.bin: the full shard's bytes [0, 4096) and [4096 + 264 A,
 // 4096 + 264 B), to compare with a shard made elsewhere (cmp -n 4096, then
 // cmp -i 4096:$((4096 + 264 * A)) -n $((264 * (B - A)))).
 #include <fcntl.h>

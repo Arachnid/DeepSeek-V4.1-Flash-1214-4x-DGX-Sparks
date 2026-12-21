@@ -35,7 +35,7 @@ __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;
 constexpr int kArGrid = 40;
 constexpr int kArCols = kDim / kArGrid;  // 128
 // (kMixStride, ops.h: floats per row of the mix partials, after the partial sums)
-constexpr int kMaxChunks = kDim / 512;   // attn::hc_project chunks of one copy
+constexpr int kMaxChunks = kHcPart / 512;  // attn::hc_project chunks per rank
 static_assert(kDim % kArGrid == 0, "allreduce_hc columns");
 template <bool kF32, int RB>
 struct ArShape {
@@ -125,7 +125,7 @@ __global__ void __launch_bounds__((ArShape<kF32, RB>::kThreads))
     }
   }
   if constexpr (kMixes) {
-    // block 0, warp w < R: row w's partials, the four ranks' added in rank order, and attn::hc_finish's
+    // block 0, warp w < R: row w's partials, the ranks' added in rank order, and attn::hc_finish's
     // arithmetic into pre, post and comb, which the other blocks read once their wait_all returns
     comm::wait_all(ch, s, [&] {
       if (warp >= R) return;
@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(256) k_allgather_attn(comm::DevChannel ch, con
     reinterpret_cast<float*>(sb + per_rank)[gi] = v < 25 ? chunk_sum(chunks, nchunks, R, gi / kMixStride, v) : 0.f;
   }
   comm::post_grid(ch, s, per_rank + (chunks ? (uint32_t)R * kMixStride * 4 : 0));
-  // All four CTAs have to post before wait_all can complete. Keep the existing overlap
+  // All rank CTAs have to post before wait_all can complete. Keep the existing overlap
   // until a post-wait PDL trigger is tested with rank skew and concurrent streams.
   launch_dependents();
   comm::wait_all(ch, s);
@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_allreduce(comm
   comm::finish_grid(ch, s);
 }
 
-// The mixes from the four ranks' partial sums mix [kRanks][R][kMixStride], added in rank order (warp w:
+// The mixes from the ranks' partial sums mix [kRanks][R][kMixStride], added in rank order (warp w:
 // row w), with attn::hc_finish's arithmetic: allreduce_hc_mix's hook, as a kernel of its own. One block of a
 // warp per row (R <= kMaxRows).
 __global__ void __launch_bounds__(32 * kDecodeRows) k_mix_ranks(const float* mix, int R, const float* scale,
@@ -461,13 +461,13 @@ __global__ void __launch_bounds__(kThreads)
     k_allreduce_hc_rs(comm::DevChannel ch, const uint8_t* part, int R, const uint16_t* res, const float* pre,
                       const float* post, const float* comb, uint16_t* stream, uint16_t* yraw, uint16_t* sub) {
   constexpr int N = 4, kItems = kArCols / N;  // 32 items/row/block
-  static_assert(kDim % (kArGrid * N) == 0 && kDim % 16 == 0, "allreduce_hc_rs geometry");
+  static_assert(kDim % (kArGrid * N) == 0 && kDim % (N * comm::kRanks) == 0, "allreduce_hc_rs geometry");
   const int t = threadIdx.x, i = t - 32;
   const bool item = i >= 0 && i < R * kItems;
   const int r = item ? i / kItems : 0, d0 = blockIdx.x * kArCols + (item ? i % kItems : 0) * N;
   const size_t off = ((size_t)r * kDim + d0) * 4;
   const uint32_t B = (uint32_t)R * kDim * 4;
-  const uint32_t J = (uint32_t)R * (kDim / 16);  // float4 items per rank
+  const uint32_t J = (uint32_t)R * (kDim / (N * comm::kRanks));  // float4 items per rank
   wait_prev();
   const uint64_t s = comm::next_seq(ch);
   if (item) *reinterpret_cast<uint4*>(comm::send_buf(ch, s) + off) = *reinterpret_cast<const uint4*>(part + off);
@@ -518,7 +518,7 @@ __global__ void __launch_bounds__(kThreads)
                           __float2bfloat16_rn(a.w)};
     red[j] = *reinterpret_cast<const uint2*>(b);
   }
-  comm::post_grid(ch, s + 1, B / 8);
+  comm::post_grid(ch, s + 1, B / (2 * comm::kRanks));
   comm::wait_all(ch, s + 1);
   uint2 raw{};
   if (item) {
@@ -625,7 +625,7 @@ void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, int R, const 
                      const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, bool early_res,
                      cudaStream_t s) {
   const size_t bytes = (size_t)R * kDim * 4;
-  if (R < 1 || R > 28 || bytes > (size_t)(ch.cap & ~127u))
+  if (R < 1 || R > 28 || bytes > (size_t)(ch.cap & ~(32u * comm::kRanks - 1)))
     die("allreduce_hc_rs: %d rows, %zu bytes (cap %u)", R, bytes, ch.cap);
   const auto* p = static_cast<const uint8_t*>(part);
   const auto* rs = reinterpret_cast<const uint16_t*>(res);

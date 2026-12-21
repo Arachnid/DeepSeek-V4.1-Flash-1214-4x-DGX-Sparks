@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for start.sh, start-switchless.sh, stop.sh, status.sh, and scripts/prepare-weights.sh.
+# Shared helpers for start.sh, start-switchless.sh, start-tp8.sh, stop.sh, status.sh, and scripts/prepare-weights.sh.
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 ENGINE_DIR="$ROOT_DIR/ds41f-4xgx10-switchless"
@@ -13,7 +13,8 @@ fail() { printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" >&2; exit 1; }
 # then fill in defaults from scripts/config.sh.
 load_config() {
   local saved_vars=(
-    WORKER WORKER2 WORKER3 FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
+    TP_RANKS ENGINE_BUILD_DIR WORKER WORKER2 WORKER3 WORKER4 WORKER5 WORKER6 WORKER7
+    FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
     TABLE_SESSIONS TABLE_TOKENS VISION VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_MAX_ROWS_IN_FLIGHT VISION_PYTHON
@@ -39,17 +40,30 @@ load_config() {
     printf -v "$v" '%s' "${exported[$v]}"
   done
 
+  # A shared local.sh commonly pins the legacy four-rank fleet. Keep an explicit caller override.
+  if [[ ${TP_RANKS:-4} == 8 && -z ${exported[FLEET_FILE]:-} && ${FLEET_FILE:-} == "$HOME/fleet.conf" ]]; then
+    unset FLEET_FILE
+  fi
   # shellcheck source=scripts/config.sh
   source "$ROOT_DIR/scripts/config.sh"
+  SERVICE_ROOT="$HOME/dsgb10/service"
+  RANK_HOSTS=(local "$WORKER" "$WORKER2" "$WORKER3")
+  if [[ "$TP_RANKS" == 8 ]]; then
+    RANK_HOSTS+=("$WORKER4" "$WORKER5" "$WORKER6" "$WORKER7")
+  fi
 }
 
-workers() {
-  printf '%s\n' "$WORKER" "$WORKER2" "$WORKER3"
+workers_list() {
+  printf '%s\n' "${RANK_HOSTS[@]:1}"
 }
+
+workers() { workers_list; }
 
 all_ranks_ssh() {
-  # Prints "0 local", "1 $WORKER", "2 $WORKER2", "3 $WORKER3"
-  printf '0 local\n1 %s\n2 %s\n3 %s\n' "$WORKER" "$WORKER2" "$WORKER3"
+  local r
+  for ((r=0; r<TP_RANKS; r++)); do
+    printf '%s %s\n' "$r" "${RANK_HOSTS[r]}"
+  done
 }
 
 run_on_rank() {
@@ -72,52 +86,88 @@ acquire_lifecycle_lock() {
   export DSGB10_LOCK_HELD=1
 }
 
+spark8_error() {
+  fail E_SPARK8 "$1
+Configure spark8 (rank 7) with 10.80.0.8 and 10.81.0.8, passwordless SSH alias '$WORKER7' and kho=off on the kernel command line.
+Copy ds41f-4xgx10-switchless/fleet/tp8-switch.conf.example to ~/fleet-tp8.conf if needed.
+Verify RANK7_* and remove the PLACEHOLDER comment in your configured fleet file ($FLEET_FILE)."
+}
+
 check_fleet_consistency() {
-  [[ -f "$FLEET_FILE" ]] \
-    || fail E_CONFIG "Fleet file not found: $FLEET_FILE (copy ds41f-4xgx10-switchless/fleet/homelab.conf or set FLEET_FILE in scripts/local.sh)."
-  local w_arr=("$WORKER" "$WORKER2" "$WORKER3")
   local r expected got
-  for r in 1 2 3; do
-    expected="${w_arr[$((r - 1))]}"
-    got=$(awk -F= -v k="RANK${r}_SSH" '$1==k {print $2; exit}' "$FLEET_FILE")
+  if [[ "$TP_RANKS" == 8 ]]; then
+    [[ -f "$FLEET_FILE" ]] || spark8_error "TP=8 fleet file missing: $FLEET_FILE."
+    if [[ "$DRY_RUN" != 1 ]] && grep -qi 'placeholder' "$FLEET_FILE"; then
+      spark8_error "spark8 is still marked as a placeholder."
+    fi
+    FLEET="$FLEET_FILE"
+    # Use the service's strict parser before contacting any workers or preparing weights.
+    source "$ENGINE_DIR/engine/server/fleet.sh"
+    fleet_load "$FLEET_FILE" || fail E_CONFIG "Invalid TP=8 fleet: $FLEET_FILE"
+    SERVICE_ROOT=${DSGB10_HOME:-$(fleet_local "$FLEET_SERVICE_DIR")}
+  elif [[ ! -f "$FLEET_FILE" ]]; then
+    fail E_CONFIG "Fleet file not found: $FLEET_FILE (copy ds41f-4xgx10-switchless/fleet/homelab.conf or set FLEET_FILE in scripts/local.sh)."
+  fi
+  for ((r=1; r<TP_RANKS; r++)); do
+    expected="${RANK_HOSTS[r]}"
+    if [[ "$TP_RANKS" == 8 ]]; then
+      got="${FLEET_WORKERS[r-1]}"
+    else
+      got=$(awk -F= -v k="RANK${r}_SSH" '$1==k {print $2; exit}' "$FLEET_FILE")
+    fi
     [[ -n "$got" ]] || fail E_CONFIG "$FLEET_FILE is missing RANK${r}_SSH."
     [[ "$got" == "$expected" ]] \
       || fail E_CONFIG "Fleet mismatch: $FLEET_FILE has RANK${r}_SSH=$got but WORKER config has $expected."
   done
-  for r in 0 1 2 3; do
+  [[ "$TP_RANKS" != 8 ]] || return 0  # fleet_load already checked every model path
+  for ((r=0; r<TP_RANKS; r++)); do
     got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
     [[ -n "$got" ]] || fail E_CONFIG "$FLEET_FILE is missing RANK${r}_WEIGHTS."
   done
 }
 
+check_spark8() {
+  [[ "$TP_RANKS" == 8 && "$DRY_RUN" != 1 ]] || return 0
+  run_on_rank 7 "$WORKER7" "
+    grep -qw kho=off /proc/cmdline &&
+    ip -4 -o addr show | grep -qF 'inet $FLEET_RANK7_NEXT_IP0/' &&
+    ip -4 -o addr show | grep -qF 'inet $FLEET_RANK7_NEXT_IP1/'" \
+    || spark8_error "Cannot reach $WORKER7 over SSH or verify both fabric addresses and kho=off."
+}
+
 resolve_fleet_file() {
   local need_rewrite=0 r got
-  for r in 0 1 2 3; do
-    got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
-    if [[ "$got" != *"/$WEIGHTS_SUBDIR/"* ]]; then
-      need_rewrite=1
-      break
+  for ((r=0; r<TP_RANKS; r++)); do
+    if [[ "$TP_RANKS" == 8 ]]; then
+      [[ $(fleet_get "RANK${r}_WEIGHTS") == */"$WEIGHTS_SUBDIR"/* &&
+         $(fleet_get "RANK${r}_ENGRAM") == */"$WEIGHTS_SUBDIR" &&
+         $(fleet_get "RANK${r}_HASHMAP") == */"$WEIGHTS_SUBDIR"/* ]] && continue
+    else
+      got=$(awk -F= -v k="RANK${r}_WEIGHTS" '$1==k {print $2; exit}' "$FLEET_FILE")
+      [[ "$got" == *"/$WEIGHTS_SUBDIR/"* ]] && continue
     fi
+    need_rewrite=1
+    break
   done
   if [[ "$need_rewrite" == 0 ]]; then
     printf '%s\n' "$FLEET_FILE"
     return
   fi
-  local out="$HOME/dsgb10/service/fleet.${WEIGHTS_SUBDIR}.conf"
+  local out="$SERVICE_ROOT/fleet.${WEIGHTS_SUBDIR}.conf"
   if [[ "$DRY_RUN" != 1 ]]; then
     mkdir -p "$(dirname "$out")"
     awk -F= -v sub_dir="$WEIGHTS_SUBDIR" '
-      /^RANK[0-3]_WEIGHTS=/ {
+      /^RANK[0-7]_WEIGHTS=/ {
         r = substr($1, 5, 1)
         printf "RANK%s_WEIGHTS=~/dsgb10/weights/%s/rank%s.dsw\n", r, sub_dir, r
         next
       }
-      /^RANK[0-3]_HASHMAP=/ {
+      /^RANK[0-7]_HASHMAP=/ {
         r = substr($1, 5, 1)
         printf "RANK%s_HASHMAP=~/dsgb10/engram/%s/engram_hashmap.bin\n", r, sub_dir
         next
       }
-      /^RANK[0-3]_ENGRAM=/ {
+      /^RANK[0-7]_ENGRAM=/ {
         r = substr($1, 5, 1)
         printf "RANK%s_ENGRAM=~/dsgb10/engram/%s\n", r, sub_dir
         next
@@ -171,10 +221,13 @@ primary_lan_addr() {
 }
 
 ensure_built() {
-  local eng_bin="$ENGINE_DIR/engine/build/server/dsgb10_rank"
+  local eng_bin="$ENGINE_DIR/$ENGINE_BUILD_DIR/server/dsgb10_rank"
+  local cache="$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt"
   local front_bin="$ENGINE_DIR/frontend/target/release/dsfront"
   local need_eng=0 need_front=0
   if [[ "$REBUILD" == 1 || ! -x "$eng_bin" ]]; then
+    need_eng=1
+  elif [[ "$TP_RANKS" == 8 || -f "$cache" ]] && ! grep -qs "^DSGB10_RANKS:STRING=$TP_RANKS$" "$cache"; then
     need_eng=1
   elif [[ -n "$(find "$ENGINE_DIR/engine" -maxdepth 3 -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.h' -o -name 'CMakeLists.txt' \) -newer "$eng_bin" -print -quit 2>/dev/null)" ]]; then
     need_eng=1
@@ -186,7 +239,7 @@ ensure_built() {
   fi
   if [[ "$need_eng" == 1 ]]; then
     log "Building C++/CUDA engine (sm_121a)..."
-    (cd "$ENGINE_DIR" && cmake -S engine -B engine/build && cmake --build engine/build -j4)
+    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4)
   fi
   if [[ "$need_front" == 1 ]]; then
     log "Building Rust frontend (dsfront)..."
@@ -229,13 +282,13 @@ rank_manifest_ok() {
     test \"\$REPO\" = '$HF_REPO' &&
     test \"\$REVISION\" = '$HF_REVISION' &&
     test \"\$(stat -c %s ~/dsgb10/weights/$WEIGHTS_SUBDIR/rank${r}.dsw 2>/dev/null)\" = \"\$DSW_BYTES\" &&
-    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram-l1-r${r}of4.bin 2>/dev/null)\" = \"\$E1_BYTES\" &&
-    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram-l14-r${r}of4.bin 2>/dev/null)\" = \"\$E14_BYTES\" &&
+    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram-l1-r${r}of${TP_RANKS}.bin 2>/dev/null)\" = \"\$E1_BYTES\" &&
+    test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram-l14-r${r}of${TP_RANKS}.bin 2>/dev/null)\" = \"\$E14_BYTES\" &&
     test \"\$(stat -c %s ~/dsgb10/engram/$WEIGHTS_SUBDIR/engram_hashmap.bin 2>/dev/null)\" = \"\$HM_BYTES\"
   " 2>/dev/null
 }
 
-# Returns 0 if all 4 ranks have valid manifests matching HF_REPO + HF_REVISION and tokenizer exists.
+# Returns 0 if all ranks have valid manifests matching HF_REPO + HF_REVISION and tokenizer exists.
 weights_ready() {
   [[ -f "$CHECKPOINT_DIR/tokenizer.json" ]] || return 1
   local r host
@@ -331,7 +384,7 @@ check_vision_host() {
 # to VISION_HOST; the weights go only when their STAMP changed.
 stage_remote_vision() {
   local vpy="$1"
-  local stage="$HOME/dsgb10/service/vision-stage"
+  local stage="$SERVICE_ROOT/vision-stage"
   local tools="$ENGINE_DIR/tools/vision"
   "$vpy" "$tools/stage_vision_weights.py" --model "$CHECKPOINT_DIR" --out "$stage/model" \
     || fail E_VISION "Could not stage the vision weights from $CHECKPOINT_DIR."
@@ -387,8 +440,8 @@ start_vision_encoder() {
   vpy=$(detect_vision_python)
   local vscript="$ENGINE_DIR/tools/vision/vision_encoder.py"
   [[ -f "$vscript" ]] || fail E_CONFIG "Missing vision encoder script: $vscript"
-  local vdir="$HOME/dsgb10/service/run"
-  local vlog="$HOME/dsgb10/service/logs/vision.log"
+  local vdir="$SERVICE_ROOT/run"
+  local vlog="$SERVICE_ROOT/logs/vision.log"
   mkdir -p "$vdir" "$(dirname "$vlog")"
   stop_vision_encoder || true
   log "Starting vision/video side-encoder on 127.0.0.1:${VISION_PORT} (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
@@ -416,7 +469,7 @@ start_vision_encoder() {
 }
 
 stop_vision_encoder() {
-  local pidf="$HOME/dsgb10/service/run/vision.pid"
+  local pidf="$SERVICE_ROOT/run/vision.pid"
   local pid=""
   [[ -f "$pidf" ]] && pid=$(cat "$pidf" 2>/dev/null || true)
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
@@ -438,7 +491,7 @@ stop_vision_encoder() {
   fi
 }
 
-check_cluster_preflight() {
+check_nodes() {
   local r host
   while read -r r host; do
     local info
@@ -446,8 +499,8 @@ check_cluster_preflight() {
       h=$(hostname -s)
       kho=$(grep -o "kho=off" /proc/cmdline || echo "MISSING")
       w=$(test -f ~/dsgb10/weights/'"$WEIGHTS_SUBDIR"'/rank'"$r"'.dsw && echo ok || echo MISSING)
-      e1=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram-l1-r'"$r"'of4.bin && echo ok || echo MISSING)
-      e14=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram-l14-r'"$r"'of4.bin && echo ok || echo MISSING)
+      e1=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram-l1-r'"${r}of${TP_RANKS}"'.bin && echo ok || echo MISSING)
+      e14=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram-l14-r'"${r}of${TP_RANKS}"'.bin && echo ok || echo MISSING)
       hm=$(test -f ~/dsgb10/engram/'"$WEIGHTS_SUBDIR"'/engram_hashmap.bin && echo ok || echo MISSING)
       printf "%s kho=%s weights=%s engram=%s/%s hashmap=%s\n" "$h" "$kho" "$w" "$e1" "$e14" "$hm"
     ') || fail E_SSH "Cannot reach rank $r ($host) over passwordless SSH."
@@ -527,6 +580,9 @@ build_service_env() {
   local resolved_fleet
   resolved_fleet=$(resolve_fleet_file)
   export FLEET="$resolved_fleet"
+  if [[ "$TP_RANKS" == 8 || -z ${DSGB10_BIN:-} ]]; then
+    export DSGB10_BIN="$ENGINE_DIR/$ENGINE_BUILD_DIR/server/dsgb10_rank"
+  fi
   export DSGB10_ADDR="$addrs"
   export DSGB10_PORT="$PORT"
   [[ "$PORT" != 8888 ]] || export DSGB10_PROD=1

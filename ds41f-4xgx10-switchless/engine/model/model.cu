@@ -122,7 +122,7 @@ bool wide_ar2() {
 // DSGB10_AR_BULK=F[,A] (needs DSGB10_WIDE_AR): rows from which the FFN (F) and the attention (A)
 // all-reduce run as the bulk chain; unset: kDecodeRows + 1 for both (wide steps only, as before).
 // DSGB10_AR_FUSE_RS=mask: opt-in fused single-chunk FP32 RS -> BF16 AG -> hc_post/hc_pre (default 0, off).
-// Must match identically across all 4 ranks. Bit 1: narrow R=9..16; bit 2: wide R=17..28;
+// Must match identically across all ranks. Bit 1: narrow R=9..16; bit 2: wide R=17..28;
 // bit 4: reserved (narrow early_res removed due to STACK:8 spill); bit 8: wide early_res.
 int parse_strict_int_env(const char* name, int def_val) {
   const char* e = getenv(name);
@@ -340,7 +340,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   a_comb = dalloc<float>((size_t)R * kHc * kHc);
   f_post = dalloc<float>((size_t)R * kHc);
   f_comb = dalloc<float>((size_t)R * kHc * kHc);
-  hc_chunks = dalloc<float>((size_t)attn::hc_chunks(0, kDim) * R * 25);
+  hc_chunks = dalloc<float>((size_t)attn::hc_chunks(0, kHcPart) * R * 25);
   amix = dalloc<float>((size_t)kRanks * R * ops::kMixStride);
   ckvf = dalloc<float>((size_t)R * kHead);
   cscf = dalloc<float>((size_t)R * kHead);
@@ -357,8 +357,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   pml = dalloc<float>((size_t)R * kMaxSplits * kHeads * 2);
   yq = dalloc<uint8_t>((size_t)R * kDim);
   ys = dalloc<uint8_t>((size_t)R * kDim / 32);
-  oq = dalloc<uint8_t>((size_t)R * kOPart);
-  os = dalloc<uint8_t>((size_t)R * kOPart / 32);
+  // Also the quantized q_norm result feeding wq_b in wide/unfused steps.
+  constexpr int scratch_cols = std::max(kOPart, kQLora);
+  oq = dalloc<uint8_t>((size_t)R * scratch_cols);
+  os = dalloc<uint8_t>((size_t)R * scratch_cols / 32);
   pack = dalloc<uint8_t>(ops::attn_pack_bytes(R, 2));
   // the index scans' key buffers: one group of kDecodeRows rows (wide64 steps run the indexer in groups)
   keys = dalloc<uint16_t>((size_t)kDecodeRows * kstride);
@@ -525,7 +527,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     }
     {
       // replicated: all 384 router logits on every rank cost 2.9 MB more reads per layer than this
-      // rank's 96 rows, less than their all-gather on the critical path (the tiles of 8 rows concatenate)
+      // rank's gate rows, less than their all-gather on the critical path (the tiles of 8 rows concatenate)
       uint8_t* g = need(p + "ffn.gate.weight", DType::BF16, {kGatePart, kDim});
       tile8(p + "ffn.gate.weight", g, kGatePart, kDim * 2, Layout::L2);
       w.gate = dalloc<uint8_t>((size_t)kExperts * kDim * 2);
@@ -586,41 +588,41 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       dsk::MoeWeights& m = w.moe;
       m.experts = kExperts;
       const std::string e = p + "ffn.experts.";
-      uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
-      uint8_t* s1 = need(e + "w1.scale", DType::F8_E8M0, {kExperts, kInterPart, kDim / 32});
-      uint8_t* w3 = need(e + "w3.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
-      uint8_t* s3 = need(e + "w3.scale", DType::F8_E8M0, {kExperts, kInterPart, kDim / 32});
-      uint8_t* w2 = need(e + "w2.weight", DType::E2M1X2, {kExperts, kDim, kInterPart / 2});
-      uint8_t* s2 = need(e + "w2.scale", DType::F8_E8M0, {kExperts, kDim, kInterPart / 32});
-      tile4(e + "w1", w1, s1, kExperts * kInterPart, kDim);
-      tile4(e + "w3", w3, s3, kExperts * kInterPart, kDim);
-      tile4(e + "w2", w2, s2, kExperts * kDim, kInterPart);
+      uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterTile, kDim / 2});
+      uint8_t* s1 = need(e + "w1.scale", DType::F8_E8M0, {kExperts, kInterTile, kDim / 32});
+      uint8_t* w3 = need(e + "w3.weight", DType::E2M1X2, {kExperts, kInterTile, kDim / 2});
+      uint8_t* s3 = need(e + "w3.scale", DType::F8_E8M0, {kExperts, kInterTile, kDim / 32});
+      uint8_t* w2 = need(e + "w2.weight", DType::E2M1X2, {kExperts, kDim, kInterTile / 2});
+      uint8_t* s2 = need(e + "w2.scale", DType::F8_E8M0, {kExperts, kDim, kInterTile / 32});
+      tile4(e + "w1", w1, s1, kExperts * kInterTile, kDim);
+      tile4(e + "w3", w3, s3, kExperts * kInterTile, kDim);
+      tile4(e + "w2", w2, s2, kExperts * kDim, kInterTile);
       m.w1 = w1, m.s1 = s1, m.w3 = w3, m.s3 = s3, m.w2 = w2, m.s2 = s2;
       // the scales' 1-bit codes (dsk::scale_code), which the decode and prefill MoE kernels read; the codes'
       // raw groups read the scales themselves, which stay
-      const size_t n13 = dsk::scale_code_words(kExperts, kInterPart, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(kExperts, kDim, kInterPart / 32);
+      const size_t n13 = dsk::scale_code_words(kExperts, kInterTile, kDim / 32);
+      const size_t n2 = dsk::scale_code_words(kExperts, kDim, kInterTile / 32);
       uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
       int b1, b3, b2;
-      code_share += dsk::scale_code(s1, kExperts, kInterPart, kDim / 32, code, &b1, st) / 3;  // as many groups each
-      code_share += dsk::scale_code(s3, kExperts, kInterPart, kDim / 32, code + n13, &b3, st) / 3;
-      code_share += dsk::scale_code(s2, kExperts, kDim, kInterPart / 32, code + 2 * n13, &b2, st) / 3;
+      code_share += dsk::scale_code(s1, kExperts, kInterTile, kDim / 32, code, &b1, st) / 3;  // as many groups each
+      code_share += dsk::scale_code(s3, kExperts, kInterTile, kDim / 32, code + n13, &b3, st) / 3;
+      code_share += dsk::scale_code(s2, kExperts, kDim, kInterTile / 32, code + 2 * n13, &b2, st) / 3;
       m.c1 = {code, (uint32_t)b1 * 0x01010101u};
       m.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
       m.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
       code_bytes += (2 * n13 + n2) * 4;
-      f8("ffn.shared_experts.w1", kInterPart, kDim, &m.sh_w1, &m.sh_s1);
-      f8("ffn.shared_experts.w3", kInterPart, kDim, &m.sh_w3, &m.sh_s3);
-      f8("ffn.shared_experts.w2", kDim, kInterPart, &m.sh_w2, &m.sh_s2);
+      f8("ffn.shared_experts.w1", kInterTile, kDim, &m.sh_w1, &m.sh_s1);
+      f8("ffn.shared_experts.w3", kInterTile, kDim, &m.sh_w3, &m.sh_s3);
+      f8("ffn.shared_experts.w2", kDim, kInterTile, &m.sh_w2, &m.sh_s2);
     }
-    // mHC: version 1 splits hc_fn by rows (6 of 24), version 2 by columns (rank r: [5120r, +5120));
+    // mHC: version 1 splits hc_fn by rows (6 of 24), version 2 by columns (rank r: [r*kHcPart, +kHcPart));
     // either way every rank gets the whole projection.
     for (int h = 0; h < 2; ++h) {
       const std::string n = p + (h ? "hc_ffn_" : "hc_attn_");
       const dsw::DeviceTensor& t = wf[n + "fn"];
       const bool by_rows = t.shape[0] == kMix / kRanks;
       const float* local = reinterpret_cast<const float*>(
-          need(n + "fn", DType::F32, {by_rows ? kMix / kRanks : kMix, by_rows ? kHcDim : kDim}));
+          need(n + "fn", DType::F32, {by_rows ? kMix / kRanks : kMix, by_rows ? kHcDim : kHcPart}));
       w.hc_fn[h] = dalloc<float>((size_t)kMix * kHcDim);
       const size_t bytes = (size_t)kMix * kHcDim * 4 / kRanks;
       if (by_rows) {
@@ -629,8 +631,8 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
         if (!hc_local) hc_local = dalloc<float>((size_t)kMix * kHcDim);
         comm::allgather(ch, local, hc_local, bytes, st);
         for (int r = 0; r < kRanks; ++r)
-          CUDA_CHECK(cudaMemcpy2DAsync(w.hc_fn[h] + (size_t)kDim * r, (size_t)kHcDim * 4, hc_local + (size_t)kMix * kDim * r,
-                                       (size_t)kDim * 4, (size_t)kDim * 4, kMix, cudaMemcpyDeviceToDevice, st));
+          CUDA_CHECK(cudaMemcpy2DAsync(w.hc_fn[h] + (size_t)kHcPart * r, (size_t)kHcDim * 4, hc_local + (size_t)kMix * kHcPart * r,
+                                       (size_t)kHcPart * 4, (size_t)kHcPart * 4, kMix, cudaMemcpyDeviceToDevice, st));
       }
       w.hc_base[h] = reinterpret_cast<const float*>(need(n + "base", DType::F32, {kMix}));
       w.hc_scale[h] = reinterpret_cast<const float*>(need(n + "scale", DType::F32, {3}));
@@ -821,14 +823,14 @@ void Model::Impl::indexer(int L, int R, int ctx) {
 }
 
 // A sublayer's mixes, sinkhorn(hc_fn . stream), are needed only by its own hc_post (post, comb) and
-// the next sublayer's collapse (pre), both in the all-reduce ending it: each rank projects its copy of
-// the stream (columns [5120 rank, +5120)) on the side stream, and the partial sums are summed across
+// the next sublayer's collapse (pre), both in the all-reduce ending it: each rank projects its slice of
+// the stream (columns [kHcPart * rank, +kHcPart)) on the side stream, and the partial sums are summed across
 // the ranks there too, off the critical path: riding the attention's all-gather (ops::mix_ranks then
 // makes the mixes), or by a small collective of their own during the FFN (ops::mix_allreduce: the FFN
 // has no collective before its all-reduce).
 void Model::Impl::project(const bf16* stream, int L, int h, int R) {
   fork(sa);
-  attn::hc_project(U(stream), R, lw[L].hc_fn[h], kDim * rank, kDim * (rank + 1), hc_chunks, false, sa);
+  attn::hc_project(U(stream), R, lw[L].hc_fn[h], kHcPart * rank, kHcPart * (rank + 1), hc_chunks, false, sa);
 }
 
 // On entry yraw holds hc_pre(x, pre_mix) before attn_norm (the previous FFN's allreduce_hc made it).
@@ -875,7 +877,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, attn_y);
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
-  if (ncomp) {  // this rank's 128 rows of the compressor's wkv (and wgate)
+  if (ncomp) {  // this rank's kCompPart rows of the compressor's wkv (and wgate)
     const attn::CompressorWeights cw{ratio_of(L), U(w.c_wkv), U(w.c_wgate), nullptr, nullptr, nullptr};
     for (int r0 = 0; r0 < R; r0 += kDecodeRows)  // attn's rows per call (wide64: groups)
       attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
@@ -888,7 +890,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(2, L, R);
   join(sa);  // the mix partials
-  ops::allgather_attn_mix(ch, pack, R, ncomp, hc_chunks, attn::hc_chunks(0, kDim), qa, kvx, ckvf, cscf, amix, st);
+  ops::allgather_attn_mix(ch, pack, R, ncomp, hc_chunks, attn::hc_chunks(0, kHcPart), qa, kvx, ckvf, cscf, amix, st);
   fork(sa);
   ops::mix_ranks(amix, R, w.hc_scale[0], w.hc_base[0], a_pre, a_post, a_comb, sa);
   // window KV and compressed KV on the side; q_norm + wq_b (+ the indexer's wq_b) in one launch
@@ -969,7 +971,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     cb.mt = wide_mt();
     dsk::gemv_fp8_rows(oq, os, R, &bseg, 1, kOPart, cb, st);
   } else if ((wx | lx) & 2) {  // exact: wo_a and wo_b as the 16-row (wide) or 8-row (9..16 rows) step runs them, in groups
-    const size_t ostride = (size_t)(kOPart / kOGroupRows) * kWoaK;
+    const size_t ostride = (size_t)kOGroups * kWoaK;
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const int m = std::min(kDecodeRows, R - r0);
@@ -1030,10 +1032,10 @@ void Model::Impl::l2pf(int win, int L, int R) {
       {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},
       {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},
       {{w.gate}, {(size_t)kExperts * kDim * 2}},
-      // the shared expert (FP8, this rank's 576 intermediate columns); only a DSGB10_L2PF plan uses them
+      // the shared expert (FP8, this rank's intermediate columns); only a DSGB10_L2PF plan uses them
       {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},
-       {(size_t)kInterPart * kDim, s8(kInterPart, kDim), (size_t)kInterPart * kDim, s8(kInterPart, kDim)}},
-      {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterPart, s8(kDim, kInterPart)}}};
+       {(size_t)kInterTile * kDim, s8(kInterTile, kDim), (size_t)kInterTile * kDim, s8(kInterTile, kDim)}},
+      {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterTile, s8(kDim, kInterTile)}}};
   fork(sc);
   const bool coll = win != 3;  // the attention's window has no collective to stop it
   const uint8_t* sk_ix = (mh_on && idx_src(L) && (attn_elide() & 64)) ? skip_ix_ptr(ratio_of(L)) : nullptr;
@@ -1047,7 +1049,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   float* next_pm = pm[(L + 1) & 1];
   project(mid, L, 1, R);
-  ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kDim), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
+  ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kHcPart), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
                      sa);
   if (dumps) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, nullptr, nullptr, st);

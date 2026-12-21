@@ -4,6 +4,7 @@
 # and WORKER3 (scripts/local.sh).
 #
 # Enables direct one-hop RoCE collectives (DSGB10_RING_DIRECT=2, DSGB10_RING_RSBAL=1).
+# For eight Sparks on a switch, use ./start-tp8.sh.
 # For four Sparks cabled as a ring without a switch, use ./start-switchless.sh.
 #
 # Usage:
@@ -31,13 +32,24 @@ banner
 echo ""
 
 check_fleet_consistency
+check_spark8
 
 build_service_env
 
 if [[ "$DRY_RUN" == 1 ]]; then
   log "DRY_RUN=1 — no changes made."
-  if weights_ready; then
-    printf '  WEIGHTS           = ready on all 4 ranks (%s)\n' "$WEIGHTS_SUBDIR"
+  if [[ "$TP_RANKS" == 8 ]]; then
+    printf '  TP_RANKS          = %s (ranks 0..%s)\n' "$TP_RANKS" "$((TP_RANKS - 1))"
+    printf '  ENGINE_BUILD_DIR  = %s\n' "$ENGINE_BUILD_DIR"
+    printf '  DSGB10_BIN        = %s\n' "$DSGB10_BIN"
+    printf '  FLEET_FILE        = %s\n' "$FLEET_FILE"
+    printf '  WEIGHTS_SUBDIR    = %s (remote manifests unchecked in dry run)\n' "$WEIGHTS_SUBDIR"
+    for ((r=0; r<TP_RANKS; r++)); do
+      printf '  RANK%s             = %s (%s, %s)\n' "$r" "$(fleet_get "RANK${r}_NAME")" \
+        "$(fleet_get "RANK${r}_NEXT_IP0")" "$(fleet_get "RANK${r}_NEXT_IP1")"
+    done
+  elif weights_ready; then
+    printf '  WEIGHTS           = ready on all %s ranks (%s)\n' "$TP_RANKS" "$WEIGHTS_SUBDIR"
   else
     printf '  WEIGHTS           = missing (AUTO_DOWNLOAD=%s -> would run scripts/prepare-weights.sh for %s)\n' "$AUTO_DOWNLOAD" "$HF_REPO"
   fi
@@ -46,7 +58,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
   printf '  CHECKPOINT_DIR    = %s\n' "$CHECKPOINT_DIR"
   printf '  FABRIC_MODE       = %s\n' "$FABRIC_MODE"
   printf '  FLEET             = %s\n' "$FLEET"
-  printf '  WORKERS           = %s, %s, %s\n' "$WORKER" "$WORKER2" "$WORKER3"
+  printf '  WORKERS           = %s\n' "$(workers_list | paste -sd, | sed 's/,/, /g')"
   printf '  DSGB10_ADDR       = %s\n' "$DSGB10_ADDR"
   printf '  DSGB10_PORT       = %s\n' "$DSGB10_PORT"
   printf '  DSGB10_KEY_FILE   = %s\n' "$DSGB10_KEY_FILE"
@@ -69,7 +81,7 @@ acquire_lifecycle_lock
 log "Starting $MODEL_NAME (DERISKED=$DERISKED, fabric=$FABRIC_MODE, port=$PORT, auth=$API_KEY_FILE)..."
 ensure_built
 ensure_weights
-check_cluster_preflight
+check_nodes
 ensure_cfmlp
 check_vision_host
 

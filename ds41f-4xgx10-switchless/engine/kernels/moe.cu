@@ -1,5 +1,5 @@
-// MoE of one decode / verify step, per rank at TP=4: the routed MXFP4 experts (576-row slices of
-// w1/w3, 576-column slices of w2) and the FP8 shared expert, for M <= 16 rows (from 9 rows the _r16
+// MoE of one decode / verify step, per rank: the routed MXFP4 experts (local row slices of
+// w1/w3, local column slices of w2) and the FP8 shared expert, for M <= 16 rows (from 9 rows the _r16
 // kernels: the MMAs' upper half carries rows 8..15, the union holds up to 96 experts).
 //
 // Two kernels. moe_up: for every expert in the union of the rows' picks (each read once), w1 and w3
@@ -24,14 +24,14 @@ namespace dsk {
 
 namespace {
 
-constexpr int kDim = 5120, kInter = 576;  // per rank
-constexpr int kJB = kInter / 32;          // 18 blocks of 32 intermediate rows
+constexpr int kDim = model::kDim, kInter = model::kInterTile;  // per rank
+constexpr int kJB = kInter / 32;          // blocks of 32 intermediate rows
 constexpr int kKB1 = kDim / 32, kKB2 = kInter / 32;
-constexpr int kP1 = kDim / 64, kP2 = kInter / 64;  // steps of two k-blocks: 80 (w1/w3), 9 (w2)
+constexpr int kP1 = kDim / 64, kP2 = kInter / 64;  // steps of two k-blocks: 80 (w1/w3), 9 or 5 (w2)
 constexpr size_t kW13 = (size_t)kInter * kDim / 2, kS13 = (size_t)kInter * kKB1;  // bytes per expert
 constexpr size_t kW2 = (size_t)kDim * kInter / 2, kS2 = (size_t)kDim * kKB2;
-constexpr int kT13 = kInter / 16, kT2 = kDim / 16;  // 16-row tiles a matrix: 36 (w1/w3), 320 (w2)
-constexpr int kB13 = code_block_words(kP1), kB2 = code_block_words(kP2);  // scale_code's words a tile: 84, 12
+constexpr int kT13 = kInter / 16, kT2 = kDim / 16;  // 16-row tiles a matrix: 36 or 20 (w1/w3), 320 (w2)
+constexpr int kB13 = code_block_words(kP1), kB2 = code_block_words(kP2);  // scale_code's words a tile
 constexpr int kMaskWords = 16;      // expert-id bitmap: up to 512 experts
 // workspace of a call with row budget RB (8 up to 8 rows, 16 above): hq [RB * kTopK + 1][RB][kInter] (the
 // union's slots, then the shared expert's), hs [..][..][kJB]; moe_up's task counters after the larger one
@@ -241,7 +241,7 @@ __device__ __forceinline__ uint32_t code_flags_up(const uint32_t* blk, int p0) {
   return __funnelshift_r(f0 == 0 ? f.x : f0 == 1 ? f.y : f.z, f0 == 0 ? f.y : f0 == 1 ? f.z : f.w, p0 & 31);
 }
 // moe_down, a routed unit's scale loads beside its weights: x its code words (lane p: step p's; lanes past
-// 8: step 8's), and with raw flags f, y: raw group lane / 8 of the unit's (its lowest flags dropped), word
+// kP2 - 1: the last step's), and with raw flags f, y: raw group lane / 8 of the unit's (its lowest flags dropped), word
 // lane % 8, from sr, the tile's raw scales.
 __device__ __forceinline__ void code_load_down(const uint32_t* blk, const uint8_t* sr, uint32_t f, int lane,
                                                uint32_t& x, uint32_t& y) {
@@ -254,7 +254,7 @@ __device__ __forceinline__ void code_load_down(const uint32_t* blk, const uint8_
     if (f) y = ldg_stream32(sr + (__ffs(f) - 1) * 32 + (lane & 7) * 4);
   }
 }
-// moe_down: step(p, scale word) over a routed unit's 9 steps, each word rebuilt from its code word or,
+// moe_down: step(p, scale word) over a routed unit's kP2 steps, each word rebuilt from its code word or,
 // flagged in fi, its raw group: from y (the unit's first four) or loaded from sr (beyond). fi is
 // warp-uniform: most units take the first branch.
 template <class F>
@@ -278,7 +278,7 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
 // ---------------------------------------------------------------------------------------------
 // moe_up. Task = (expert, 32 intermediate rows): 4 tiles of 16 rows (w1 2jb, 2jb+1, w3 2jb, 2jb+1),
 // all of K. Warps: WN = 4/NT along the tiles, WK along K; the partials meet in shared memory.
-// Tasks 0..17 are the shared expert's (FP8, tile_fp8 layout), then 18 per routed expert. A
+// The first kJB tasks are the shared expert's (FP8), then kJB per routed expert. A
 // persistent grid walks the tasks in a fixed order. CC: the routed experts' dot products on CUDA
 // cores (fp32 FMAs) instead of tensor cores, for comparison. CS: the routed scales from their 1-bit
 __device__ __forceinline__ int moe_red_col(int m, int c) { return c ^ ((m & 3) << 3); }

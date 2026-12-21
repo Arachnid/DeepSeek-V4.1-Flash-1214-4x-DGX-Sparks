@@ -853,7 +853,7 @@ class RingComm final : public dspark::Comm {
     const int blocks = std::max(1, std::min(16, (words + 255) / 256));
     k_gather_pack<<<blocks, 256, 0, s>>>(a, send_);
     comm::allgather(ch_, send_, recv_, a.total, s);
-    k_gather_unpack<<<std::min(64, 4 * blocks), 256, 0, s>>>(a, recv_);
+    k_gather_unpack<<<std::min(64, kRanks * blocks), 256, 0, s>>>(a, recv_);
   }
   static int draft_ar_bulk_min(bool f32) {
     static int m[3] = {0, 32, 0};  // [0]=init, [1]=ffn(f32) default 32, [2]=attn(bf16) default 0 (fused hc faster)
@@ -1021,10 +1021,10 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   for (dspark::BlockW& b : dw.b) {
     for (int h = 0; h < 2; ++h) {
       float* all = dalloc<float>((size_t)kMix * kHcDim);
-      comm::allgather(ch, h ? b.ffn_fn : b.attn_fn, hc_tmp, (size_t)kMix * kDim * 4, st);  // rank r: [24][5120r, +5120)
+      comm::allgather(ch, h ? b.ffn_fn : b.attn_fn, hc_tmp, (size_t)kMix * kHcPart * 4, st);  // rank r: [24][r*kHcPart, +kHcPart)
       for (int r = 0; r < kRanks; ++r)
-        CUDA_CHECK(cudaMemcpy2DAsync(all + (size_t)kDim * r, (size_t)kHcDim * 4, hc_tmp + (size_t)kMix * kDim * r,
-                                     (size_t)kDim * 4, (size_t)kDim * 4, kMix, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpy2DAsync(all + (size_t)kHcPart * r, (size_t)kHcDim * 4, hc_tmp + (size_t)kMix * kHcPart * r,
+                                     (size_t)kHcPart * 4, (size_t)kHcPart * 4, kMix, cudaMemcpyDeviceToDevice, st));
       (h ? b.ffn_fn_all : b.attn_fn_all) = all;
       sp.whole.push_back(all);
     }
@@ -1032,14 +1032,27 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     comm::allgather(ch, b.gate, g, (size_t)dspark::kExperts / kRanks * kDim * 2, st);
     b.gate_all = g;
     sp.whole.push_back(g);
+    if constexpr (kInterTile != kInterPart) {
+      // Unlike the main model's bind(), DSpark normally consumes pre-tiled
+      // weights directly. Its two W2s were padded in natural order.
+      auto& m = b.moe;
+      const size_t n = (size_t)dspark::kExperts * kDim * kInterTile;
+      uint8_t* tmp = dalloc<uint8_t>(n / 2 + n / 32);
+      dsk::tile_fp4(m.w2, m.s2, tmp, tmp + n / 2, dspark::kExperts * kDim, kInterTile, st);
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.w2), tmp, n / 2, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.s2), tmp + n / 2, n / 32, cudaMemcpyDeviceToDevice, st));
+      dsk::tile_fp8(m.sh_w2, tmp, kDim, kInterTile, st);
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(m.sh_w2), tmp, kDim * kInterTile, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaFree(tmp));
+    }
     if (d_sc_on) {
-      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterPart, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterPart / 32);
+      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterTile, kDim / 32);
+      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterTile / 32);
       uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
       int b1, b3, b2;
-      d_code_share += dsk::scale_code(b.moe.s1, dspark::kExperts, kInterPart, kDim / 32, code, &b1, st) / 3;
-      d_code_share += dsk::scale_code(b.moe.s3, dspark::kExperts, kInterPart, kDim / 32, code + n13, &b3, st) / 3;
-      d_code_share += dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterPart / 32, code + 2 * n13, &b2, st) / 3;
+      d_code_share += dsk::scale_code(b.moe.s1, dspark::kExperts, kInterTile, kDim / 32, code, &b1, st) / 3;
+      d_code_share += dsk::scale_code(b.moe.s3, dspark::kExperts, kInterTile, kDim / 32, code + n13, &b3, st) / 3;
+      d_code_share += dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterTile / 32, code + 2 * n13, &b2, st) / 3;
       b.moe.c1 = {code, (uint32_t)b1 * 0x01010101u};
       b.moe.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
       b.moe.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
@@ -1114,7 +1127,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
             (t->layout != dsw::Layout::L1 && t->layout != dsw::Layout::Natural) ||
             ts->bytes != (uint64_t)(t->shape[0] / 32) * (t->shape[1] / 32))
           die("DSPARK_SIM: %s is not an e4m3 matrix with ue8m0 32x32 scales", nm.c_str());
-        const bool l1 = t->layout == dsw::Layout::L1;
+        // The TP=8 shared W2 was tiled in place above after loading.
+        const bool l1 = t->layout == dsw::Layout::L1 ||
+                        (kInterTile != kInterPart && nm.find(".ffn.shared_experts.w2") != std::string::npos);
         uint8_t* wp = static_cast<uint8_t*>(t->data);
         sync();
         const std::vector<uint8_t> before = e4m3_block0(wp, (int)t->shape[1], l1);
@@ -1215,7 +1230,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   }
   static_assert(kDecodeRows <= dspark::kMaxHidden, "a batch spec step's rows fit the draft module's main_hidden tap");
   sp.mh = dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK);
-  if (const char* e = getenv("DSGB10_MH_DUMP"); e && *e && rank == (getenv("DSGB10_MH_RANK") ? atoi(getenv("DSGB10_MH_RANK")) : 3))
+  if (const char* e = getenv("DSGB10_MH_DUMP"); e && *e && rank == (getenv("DSGB10_MH_RANK") ? atoi(getenv("DSGB10_MH_RANK")) : kRanks - 1))
     sp.mhd = halloc<uint16_t>((size_t)ops::kOutSlots * kMaxSessRows * dspark::kMainK);
   sp.ss = dalloc<ops::SpecState>(ops::kMaxSess);  // [0] the one-session step's; B3's entries' [k]
   sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: 16
