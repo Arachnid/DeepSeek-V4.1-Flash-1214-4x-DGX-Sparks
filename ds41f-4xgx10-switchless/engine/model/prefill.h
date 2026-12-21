@@ -27,11 +27,14 @@ struct SwaGather {
   Span spans[comm::kMaxAgSegs / 2] = {};
   int count = 0;  // zero selects the ordinary full gather
 
-  static SwaGather plan(int a, int M, int Q, const std::vector<int>& snap_pos) {
+  static SwaGather plan(int a, int M, int Q, const std::vector<int>& snap_pos, bool allow_ragged = false) {
     static_assert(attn::kRing >= attn::kWindow && attn::kRing >= kSnapRows);
     SwaGather g;
-    if (Q <= attn::kRing || M != kRanks * Q) return g;
-    g.spans[g.count++] = {Q - attn::kRing, Q};
+    if (Q <= attn::kRing || M > kRanks * Q) return g;
+    if (!allow_ragged && M != kRanks * Q) return g;
+    const int n_last = M - (kRanks - 1) * Q;
+    if (n_last < attn::kRing) return g;
+    g.spans[g.count++] = {n_last - attn::kRing, Q};
     for (int pos : snap_pos) {
       // A window crossing an owner boundary already has its prefix in the
       // preceding tail (or the previous chunk's ring for owner zero).

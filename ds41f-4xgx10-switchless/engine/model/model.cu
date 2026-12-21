@@ -151,11 +151,11 @@ bool wide_ar2() {
 
 // DSGB10_AR_FUSE_RS=mask: fused single-chunk RS -> BF16 AG -> hc_post/hc_pre. Must match across all ranks.
 // Bit 1: FFN R=9..16; bit 2: FFN R=17..28; bit 4: reserved; bit 8: FFN R=17..28 early_res (needs bit 2);
-// TP=8 only: bit 16: FFN R=2..8; bit 32: FFN R=29..64; bit 64: Attention BF16 R=2..64; bit 128: DSpark R=2..64.
+// Bit 16: FFN R=3..8; bit 32: FFN R=29..64; bit 64: Attention BF16 R=4..64; bit 128: DSpark R=2..64.
 int ar_fuse_rs() {
   static const int m = [] {
     constexpr int kDef = comm::kRanks == 8 ? 243 : 2;
-    constexpr int kAllowed = comm::kRanks == 8 ? 251 : 11;
+    constexpr int kAllowed = 251;
     const int v = parse_strict_int_env("DSGB10_AR_FUSE_RS", kDef);
     if ((v & ~kAllowed) != 0 || ((v & 8) != 0 && (v & 2) == 0))
       die("DSGB10_AR_FUSE_RS=%d: invalid mask (allowed mask 0x%x; bit 4 reserved; bit 8 requires bit 2)", v, kAllowed);
@@ -1032,7 +1032,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   join(sa);
   const int attn_fuse_rs = ar_fuse_rs();
   const size_t attn_cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
-  const bool attn_rs_elig = comm::kRanks == 8 && (attn_fuse_rs & 64) != 0 && wide_ar2() && R >= 4 && R <= kMaxRows &&
+  const bool attn_rs_elig = (attn_fuse_rs & 64) != 0 && wide_ar2() && R >= 4 && R <= kMaxRows &&
                             (size_t)R * kDim * 2 <= attn_cap_rs;
   if (attn_rs_elig) {
     ops::allreduce_hc_rs(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, false, st);
@@ -2105,15 +2105,14 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
                       (pf_wo_k0_enc << 16) | (uint32_t(pf_ab_4k()) << 20) |
                       (uint32_t(pf_woa_fp8) << 21) | (uint32_t(pf_woa_pq) << 22) |
                       (uint32_t(pf_attn64) << 23) | (uint32_t(pf_sum4_fuse) << 24) |
-                      (uint32_t(pf_ab_wob3) << 25) | (uint32_t(pf_ab_wo) << 26);
+                      (uint32_t(pf_ab_wob3) << 25) | (uint32_t(pf_ab_wo) << 26) |
+                      (uint32_t(pf_ab_ragged()) << 27) | (uint32_t(tp4_pf_m16()) << 28);
   const uint32_t ag_cap =
       getenv("DSGB10_AG_PIECE") ? (uint32_t)strtoul(getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
   const uint32_t piece = std::min<uint32_t>(channel_cap, ag_cap ? ag_cap : channel_cap) & ~63u;
   c.ag_piece = piece ? piece : (channel_cap & ~63u);
   c.v17_flags = v17_config_flags();
-#if DSGB10_RANKS == 8
   dsk::moe_init();
-#endif
   c.v18_flags = v18_config_flags();
   return c;
 }

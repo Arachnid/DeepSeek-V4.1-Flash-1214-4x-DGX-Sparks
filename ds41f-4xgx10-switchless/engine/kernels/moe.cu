@@ -2902,14 +2902,15 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact56(Par
     a.y[(size_t)m * kDim + 16 * tile0 + col] = x;
   }
 }
+#endif  // DSGB10_RANKS == 8 (compact56)
 
-// TP=8 v18 Bet 2: Unified single-wave (46-CTA) compact ordered W2 reduction through M=64.
+// Single-wave (46-CTA) compact ordered W2 reduction through M=64 (TP=8 kP2=5 uint8_t sfl; TP=4 kP2=9 bit-packed 9th bit).
 //   - Target (DraftTop3=false, RegShared=true): 6 routed slots in dynamic smem (87,552 B at M=64) +
-//     UnionW64 (7,440 B) + uint8_t sfl (2,688 B) = 97,680 B explicit (<= 101,376 B opt-in), with
+//     UnionW64 (7,440 B) + sfl (2,688 B on TP=8 / 3,024 B on TP=4) <= 98,016 B explicit (<= 101,376 B opt-in), with
 //     shared expert computed in a post-sync register epilogue (preserving exact BF16 round-trip & fold order).
 //   - DraftTop3 (DraftTop3=true): physical pick stride stays kTopK=6 (matching router3_kernel), skipping
-//     slots 3..5; supports both 4-slot stored-shared (RegShared=false, 67,152 B explicit) and 3-slot
-//     register-shared (RegShared=true, 52,560 B explicit). 0-ULP bit-identical to k_moe_down_rg.
+//     slots 3..5; supports both 4-slot stored-shared (RegShared=false) and 3-slot register-shared (RegShared=true).
+//     0-ULP bit-identical to k_moe_down_rg.
 struct UnionW64 {
   int n;
   uint32_t bad[2];
@@ -3005,7 +3006,8 @@ __device__ void build_union_w64(UnionW64& U, const Params& a, int M) {
 
 template <bool CS, bool DraftTop3, bool RegShared, int W = 8, int R = 7, int MinBlocks = 1>
 __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Params a) {
-  static_assert(W > 0 && kP2 <= 8, "compact64 uint8_t sfl requires kP2 <= 8");
+  static_assert(W > 0 && kP2 <= 9, "compact64 sfl supports kP2 <= 9");
+  constexpr bool kSfl9 = (kP2 > 8);
   constexpr int RB = kMaxRows, K = DraftTop3 ? 3 : kTopK;
   constexpr int kSlots = RegShared ? K : (K + 1);
   constexpr int kCols = 16 * R, kStride = kCols + 2;
@@ -3024,12 +3026,31 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
   build_union_w64<DraftTop3>(U, a, M);
   const int nr = U.n * R;
   __shared__ uint8_t sfl[CS ? kMaxU * R : 1];
+  __shared__ uint32_t sfl_hi[(CS && kSfl9) ? ((kMaxU * R + 31) / 32) : 1];
   if constexpr (CS) {
+    if constexpr (!kSfl9) {
 #pragma unroll 1
-    for (int q = warp + W * lane; q < nr; q += 32 * W)
-      sfl[q] = (uint8_t)__ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
-    __syncwarp();
+      for (int q = warp + W * lane; q < nr; q += 32 * W)
+        sfl[q] = (uint8_t)__ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+      __syncwarp();
+    } else {
+      const int nw = (nr + 31) >> 5;
+#pragma unroll 1
+      for (int w = warp; w < nw; w += W) {
+        const int q = (w << 5) + lane;
+        const uint32_t f = (q < nr) ? __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2) : 0u;
+        if (q < nr) sfl[q] = (uint8_t)f;
+        const uint32_t hi = __ballot_sync(0xffffffffu, (q < nr) && ((f >> 8) & 1u));
+        if (lane == 0) sfl_hi[w] = hi;
+      }
+      __syncthreads();
+    }
   }
+  auto sfl_get = [&](int q) -> uint32_t {
+    if constexpr (!CS) return 0u;
+    else if constexpr (!kSfl9) return (uint32_t)sfl[q];
+    else return (uint32_t)sfl[q] | (((sfl_hi[q >> 5] >> (q & 31)) & 1u) << 8);
+  };
 
   // Lexical scope keeps routed ping-pong registers dead before the register-shared epilogue.
   {
@@ -3065,7 +3086,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
         const int u = q / R, tile = tile0 + q % R;
         const size_t e = U.id[u];
         code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32),
-                       (uint32_t)sfl[CS ? q : 0], lane, x, y);
+                       sfl_get(q), lane, x, y);
       } else {
         const int tile = tile0 + (q - nr) / 2;
         x = __ldg(reinterpret_cast<const uint16_t*>(a.w.sh_s2 + (size_t)(tile / 2) * kKB2) + min(lane, kP2 - 1));
@@ -3139,7 +3160,7 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
     auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q) {
       comp(b, q,
            [&](auto&& step) {
-             code_steps_down((uint32_t)sfl[CS ? q : 0], x, y, g, a.w.c2.base4,
+             code_steps_down(sfl_get(q), x, y, g, a.w.c2.base4,
                              a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), step);
            },
            [&](int p) { return __shfl_sync(~0u, x, p); });
@@ -3250,7 +3271,6 @@ __global__ void __launch_bounds__(32 * W, MinBlocks) k_moe_down_rg_compact64(Par
     }
   }
 }
-#endif  // DSGB10_RANKS == 8
 
 // TP=8 native-288 packed routed W2 tiler: natural w [N][144] (K_nat=288) and padded s [N][10] (KB=10) ->
 // wt [N/16][2304 B] (4 x 512 B uint4 panels + 1 x 256 B uint2 tail panel) and st [N/16][5][8][4 B].
@@ -3660,10 +3680,10 @@ size_t moe_rows_workspace_bytes() { return (size_t)(kWPicks + kWRows) * (kInter 
 
 #if DSGB10_RANKS == 8
 static bool g_compact56_ok[16] = {};
+#endif
 static bool g_compact64_ok[16] = {};
 static bool g_draft_compact64_ok[16] = {};
 static bool g_draft_compact64_reg_ok[16] = {};
-#endif
 
 template <bool DraftTop3>
 static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream_t st, int gq) {
@@ -3700,9 +3720,9 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
     if (csd) launch_pdl(k_moe_down_rg_compact32<true, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
     else launch_pdl(k_moe_down_rg_compact32<false, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   } else {
-#if DSGB10_RANKS == 8
-    if constexpr (!DraftTop3 && kP2 <= 8) {
+    if constexpr (!DraftTop3 && kP2 <= 9) {
       if (down_rg32 && down_geom().wide == 1) {
+#if DSGB10_RANKS == 8
         if (M <= kWRows56 && model::tp8_down_rg56()) {
           moe_init();
           int dev = 0;
@@ -3717,7 +3737,8 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
             return;
           }
         }
-        if (M <= kWRows && model::tp8_down_rg64_req()) {
+#endif
+        if (M <= kWRows && model::down_rg64_req()) {
           moe_init();
           int dev = 0;
           CUDA_CHECK(cudaGetDevice(&dev));
@@ -3732,14 +3753,14 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
           }
         }
       }
-    } else if constexpr (DraftTop3 && kP2 <= 8) {
-      if (down_rg32 && M <= kWRows && model::tp8_draft_rg64_req()) {
+    } else if constexpr (DraftTop3 && kP2 <= 9) {
+      if (down_rg32 && M <= kWRows && model::draft_rg64_req()) {
         moe_init();
         int dev = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
         if (dev >= 0 && dev < 16) {
           constexpr int kGrid = (kT2 + 7 - 1) / 7;
-          if (model::tp8_draft_rg64_reg_req() && g_draft_compact64_reg_ok[dev]) {
+          if (model::draft_rg64_reg_req() && g_draft_compact64_reg_ok[dev]) {
             const size_t smem = (size_t)M * 3 * (16 * 7 + 2) * sizeof(__nv_bfloat16);
             if (csd)
               launch_pdl(k_moe_down_rg_compact64<true, true, true, 8, 7, 1>, dim3(kGrid), dim3(256), smem, st, true, p);
@@ -3758,7 +3779,6 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
         }
       }
     }
-#endif
     if (csd) launch_pdl(k_moe_down_rg<true, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
     else launch_pdl(k_moe_down_rg<false, DraftTop3>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   }
@@ -3775,8 +3795,7 @@ void moe_init() {
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
       CUDA_CHECK(cudaFuncSetAttribute(k_moe_down_rg_compact32<true, false, 8, 7, 1>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem));
-#if DSGB10_RANKS == 8
-      if constexpr (kP2 <= 8) {
+      if constexpr (kP2 <= 9) {
         int optin = 0;
         const bool have_optin =
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess;
@@ -3797,17 +3816,19 @@ void moe_init() {
                  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ1, f1, 256, max_smem) == cudaSuccess &&
                  occ0 > 0 && occ1 > 0;
         };
+#if DSGB10_RANKS == 8
         if (model::tp8_down_rg56()) {
           constexpr size_t kSmem56 = (size_t)kWRows56 * (kTopK + 1) * (16 * 7 + 2) * sizeof(__nv_bfloat16);
           g_compact56_ok[dev] = qualify_pair(k_moe_down_rg_compact56<false, 8, 7, 1>,
                                              k_moe_down_rg_compact56<true, 8, 7, 1>, kSmem56);
         }
-        if (model::tp8_down_rg64_req()) {
+#endif
+        if (model::down_rg64_req()) {
           constexpr size_t kSmem64T = (size_t)kWRows * kTopK * (16 * 7 + 2) * sizeof(__nv_bfloat16);
           g_compact64_ok[dev] = qualify_pair(k_moe_down_rg_compact64<false, false, true, 8, 7, 1>,
                                              k_moe_down_rg_compact64<true, false, true, 8, 7, 1>, kSmem64T);
         }
-        if (model::tp8_draft_rg64_req()) {
+        if (model::draft_rg64_req()) {
           constexpr size_t kSmem64D4 = (size_t)kWRows * 4 * (16 * 7 + 2) * sizeof(__nv_bfloat16);
           g_draft_compact64_ok[dev] = qualify_pair(k_moe_down_rg_compact64<false, true, false, 8, 7, 1>,
                                                    k_moe_down_rg_compact64<true, true, false, 8, 7, 1>, kSmem64D4);
@@ -3819,7 +3840,6 @@ void moe_init() {
         // Consume any expected capability-probe error so it never leaks to an unrelated cudaGetLastError().
         (void)cudaGetLastError();
       }
-#endif
     });
   }
 }

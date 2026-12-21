@@ -902,7 +902,7 @@ class RingComm final : public dspark::Comm {
                      const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) override {
     if (rows < 1 || rows > model::kMaxRows) return false;
     const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4u : 2u);
-    if (comm::kRanks == 8 && (model::ar_fuse_rs() & 128) != 0 && model::wide_ar2() && rows >= 2 &&
+    if ((model::ar_fuse_rs() & 128) != 0 && model::wide_ar2() && rows >= 2 &&
         bytes <= (size_t)(ch_.cap & ~(32u * comm::kRanks - 1))) {
       ops::allreduce_hc_rs(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
                            reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), false, s);

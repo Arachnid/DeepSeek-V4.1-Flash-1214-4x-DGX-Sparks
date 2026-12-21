@@ -297,7 +297,7 @@ int main() {
       }
     } else {
       check(sizeof(RankConfig) == 68, "v18: TP=4 RankConfig is 68 bytes", 0);
-      constexpr uint32_t kTp8OnlyV18Mask = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14);
+      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14);
       check((v18_config_flags() & kTp8OnlyV18Mask) == 0u, "v18: TP=4 clears TP=8-only v18_flags bits", 0);
       if (!std::getenv("DSGB10_V18")) {
         if (!std::getenv("DSGB10_PF_CED_A2A"))
@@ -314,6 +314,13 @@ int main() {
           check((v18_config_flags() & (1u << 5)) != 0u, "v18: TP=4 enables LOCAL_WOB256 bit 5 by default", 0);
         if (!std::getenv("DSGB10_PF_DMR_DISCARD"))
           check((v18_config_flags() & (1u << 10)) != 0u, "v18: TP=4 enables DMR_DISCARD bit 10 by default", 0);
+      }
+      // Verify ragged SWA boundary gather spans on TP=4 (e.g., M=9502, Q=2376 -> n_last=2374).
+      {
+        const auto g = model::detail::SwaGather::plan(0, 9502, 2376, {1024, 2048, 4096, 8192}, true);
+        check(g.count > 0, "swa: TP=4 ragged M=9502 plans boundary gather", 9502);
+        const auto g_off = model::detail::SwaGather::plan(0, 9502, 2376, {1024, 2048, 4096, 8192}, false);
+        check(g_off.count == 0, "swa: TP=4 ragged disabled falls back to full gather", 9502);
       }
       check(!tp8_cost_v18(), "v18: TP=4 cost_v18 always false", 0);
       check(!batch_tp8_cost_on(), "batch_cost: TP=4 retains V7 table", 0);
