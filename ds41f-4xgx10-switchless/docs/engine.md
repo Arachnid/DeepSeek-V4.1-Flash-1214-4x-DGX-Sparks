@@ -380,6 +380,20 @@ descriptors, two 256-byte blocks for the tile count and counters, and 73,728 for
 The total is 12,721,920 bytes. This avoids writing and rereading standalone P24A's 240 MiB
 FP32 output and 30 MiB owner sum. The allocation remains available for fallback.
 
+For TP=8 token-owner attention in layers 0–19, `DSGB10_PF_SWA_BOUNDARY_AG=1` (default)
+keeps each rank's packed window KV local and gathers the final 256 rows of each owner.
+That covers the preceding 127 keys needed by its neighbour and the entire 256-row ring
+writeback. Every rank also sends the offsets needed by the command's 128-row snapshots,
+merging overlapping ranges. The existing gather writes directly to those rows at the
+original q-row stride. Query, compressed KV and index segments stay unchanged.
+
+At q=1,536 the KV contribution per rank drops from 1,536 × 528 = 811,008 bytes to
+256 × 528 = 135,168 bytes without interior snapshots. With snapshots at each multiple
+of 1,024 from the chunk start, the extra offsets ending at 512 and 1,024 bring it to
+270,336 bytes when the ranges fit. A layer uses the full gather if the segments exceed
+the ten-segment limit, the chunk has padding, q ≤ 256, or any rank votes off with
+`DSGB10_PF_SWA_BOUNDARY_AG=0`. The switch needs no extra device allocation.
+
 `sparse_attn_p` stages each row's RoPE table row with its q, and reads the positions a row ahead
 (a4d174d, 2026-10-11). Before that, the q RoPE read the table from global memory inside the q load,
 an L2 round trip per dependent group, and the window's prefetch waited on the position. bench_pattn

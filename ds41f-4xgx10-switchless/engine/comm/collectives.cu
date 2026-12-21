@@ -350,7 +350,7 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChanne
 struct AgArgs {
   const uint8_t* in[kMaxAgSegs];
   uint8_t* out[kMaxAgSegs];
-  size_t bytes[kMaxAgSegs];
+  size_t out_stride[kMaxAgSegs];
   size_t off[kMaxAgSegs + 1];  // stream offset of each segment; off[nseg] = total
   int nseg;
 };
@@ -389,7 +389,7 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
         const size_t x = j * chunk + (size_t)i * 16;
         const int g = seg_of(x);
         auto* dst = reinterpret_cast<uint4*>(a.out[g] + (x - a.off[g]));
-        gather_word(ch, s, i, dst, a.bytes[g] / 16);
+        gather_word(ch, s, i, dst, a.out_stride[g] / 16);
       }
     } else {
       for (int k = 0; k < kRanks; k++) {
@@ -397,7 +397,7 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
         for (uint32_t i = t0; i < units; i += stride) {
           const size_t x = j * chunk + (size_t)i * 16;
           const int g = seg_of(x);
-          *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+          *(uint4*)(a.out[g] + k * a.out_stride[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
         }
       }
     }
@@ -725,7 +725,10 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
   a.nseg = nseg;
   for (int g = 0; g < nseg; ++g) {
     if (segs[g].bytes % 16 || !segs[g].bytes) die("comm: all-gather segment of %zu bytes (a multiple of 16)", segs[g].bytes);
-    a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
+    a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out;
+    a.out_stride[g] = segs[g].out_stride ? segs[g].out_stride : segs[g].bytes;
+    if (a.out_stride[g] < segs[g].bytes || a.out_stride[g] % 16)
+      die("comm: invalid all-gather stride %zu for %zu bytes", a.out_stride[g], segs[g].bytes);
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;

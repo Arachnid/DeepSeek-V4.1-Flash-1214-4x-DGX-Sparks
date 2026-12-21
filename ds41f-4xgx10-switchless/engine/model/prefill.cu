@@ -200,6 +200,12 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   static const bool want_toa = !std::getenv("DSGB10_PF_TOA") || std::atoi(std::getenv("DSGB10_PF_TOA")) != 0;
   if (want_toa && opt.n_layers >= 20) {
     uint64_t f_loc[2] = {(uint64_t)free1, 0};
+    // Reuse the spare word in the TOA vote. A disabled or older rank votes
+    // zero, so all ranks keep the full KV gather in that case.
+    if constexpr (kRanks == 8) {
+      const char* v = std::getenv("DSGB10_PF_SWA_BOUNDARY_AG");
+      f_loc[1] = !v || std::atoi(v) != 0;
+    }
     uint64_t f_all[kRanks][2] = {};
     CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, f_loc, 16, cudaMemcpyHostToDevice, st));
     comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
@@ -231,6 +237,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       }
       sync();
       p.toa = true;
+      if constexpr (kRanks == 8) {
+        p.swa_boundary = true;
+        for (const auto& vote : f_all) p.swa_boundary &= vote[1] == 1;
+      }
       size_t free2 = 0;
       CUDA_CHECK(cudaMemGetInfo(&free2, &total));
       if (rank == 0)
@@ -763,8 +773,15 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       ag[nag++] = {p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora};
       ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
     }
-    ag[nag++] = {lk0 + (size_t)r0 * kHead, lk0, (size_t)Q * kHead};
-    ag[nag++] = {ls0 + (size_t)r0 * (kHead / 32), ls0, (size_t)Q * (kHead / 32)};
+    const int reserved = (local_pair ? 4 : ncomp) + int(fuse_wpf);
+    const int nswa = kRanks == 8 && toa
+        ? p.swa.segments(ag + nag, comm::kMaxAgSegs - nag - reserved, lk0, ls0, r0, Q) : 0;
+    if (nswa) {
+      nag += nswa;
+    } else {
+      ag[nag++] = {lk0 + (size_t)r0 * kHead, lk0, (size_t)Q * kHead};
+      ag[nag++] = {ls0 + (size_t)r0 * (kHead / 32), ls0, (size_t)Q * (kHead / 32)};
+    }
   } else {
     ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
     ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
@@ -1479,6 +1496,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
     }
     p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    // Use the common command, never the rank-local subset with allocated buffers.
+    if (p.swa_boundary) p.swa = SwaGather::plan(a, M, p.rq, snap_pos);
     if (!last_slice) {
       p.sl_active = true;
       p.sl_ced = ced;

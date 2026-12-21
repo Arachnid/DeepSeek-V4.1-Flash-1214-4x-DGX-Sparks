@@ -18,6 +18,56 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // rows past M are padding.
 inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
 
+// In TOA, queries read this owner's keys and at most kWindow-1 preceding rows.
+// Replicate each owner's tail for those reads and the full ring writeback.
+// Replicate interior snapshot windows at the same offsets in every owner.
+struct SwaGather {
+  struct Span { int lo, hi; };
+  Span spans[comm::kMaxAgSegs / 2] = {};
+  int count = 0;  // zero selects the ordinary full gather
+
+  static SwaGather plan(int a, int M, int Q, const std::vector<int>& snap_pos) {
+    static_assert(attn::kRing >= attn::kWindow && attn::kRing >= kSnapRows);
+    SwaGather g;
+    if (kRanks != 8 || Q <= attn::kRing || M != kRanks * Q) return g;
+    g.spans[g.count++] = {Q - attn::kRing, Q};
+    for (int pos : snap_pos) {
+      // A window crossing an owner boundary already has its prefix in the
+      // preceding tail (or the previous chunk's ring for owner zero).
+      const int end = (pos - a - 1) % Q + 1;
+      Span s{std::max(0, end - kSnapRows), end};
+      for (int i = 0; i < g.count;) {
+        const Span t = g.spans[i];
+        if (t.hi < s.lo || t.lo > s.hi) {
+          ++i;
+          continue;
+        }
+        s = {std::min(s.lo, t.lo), std::max(s.hi, t.hi)};
+        g.spans[i] = g.spans[--g.count];
+      }
+      if (g.count == comm::kMaxAgSegs / 2 || s.hi - s.lo == Q) return {};
+      g.spans[g.count++] = s;
+    }
+    return g;
+  }
+
+  // Each span contributes one code and one scale segment. Keep both in place
+  // with the original Q-row pitch, including when the gather spans pieces.
+  int segments(comm::AgSeg* dst, int available, uint8_t* kv, uint8_t* sc, int r0, int Q) const {
+    if (2 * count > available) return 0;
+    int n = 0;
+    for (int i = 0; i < count; ++i) {
+      const Span s = spans[i];
+      auto add = [&](uint8_t* buf, size_t row) {
+        dst[n++] = {buf + (r0 + s.lo) * row, buf + s.lo * row, (s.hi - s.lo) * row, Q * row};
+      };
+      add(kv, kHead);
+      add(sc, kHead / 32);
+    }
+    return n;
+  }
+};
+
 // CED (docs/ced.md): the decoder replays the last kReplay positions. Its input is layer 20's input as
 // the encoder left it, kept per position (slot = position mod kReplay) in records of kCedRow bytes: the
 // stream x, the normed input y with its act_quant (yq, ys) and layer 20's attention mixes.
@@ -50,6 +100,8 @@ struct Prefill {
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
   bool toa = false;           // token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20)
+  bool swa_boundary = false;  // unanimous TOA startup vote
+  SwaGather swa;              // computed once per chunk and retained across layer slices
   // this rank's rows (row 0 = the chunk's row r0)
   bf16 *x, *mid, *y, *yraw, *sub;
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
