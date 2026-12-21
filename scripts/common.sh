@@ -239,7 +239,7 @@ ensure_built() {
   fi
   if [[ "$need_eng" == 1 ]]; then
     log "Building C++/CUDA engine (sm_121a)..."
-    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4)
+    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify)
   fi
   if [[ "$need_front" == 1 ]]; then
     log "Building Rust frontend (dsfront)..."
