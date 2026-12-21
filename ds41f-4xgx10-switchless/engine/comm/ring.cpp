@@ -179,6 +179,12 @@ constexpr int kSendWr = 2048, kCqEntries = 4096, kChainWr = 4;
 static_assert(kChainWr * kSlots + 2 * 2 <= kSendWr && kSendWr <= kCqEntries);
 
 // ---------------------------------------------------------------- TCP bootstrap
+void startup_timeout(int fd, int seconds) {
+  timeval t{seconds, 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t) ||
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t))
+    die("comm: setting startup socket timeout: %s", strerror(errno));
+}
 
 int tcp_listen(const char* ip, int port) {
   int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -831,16 +837,10 @@ const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_
 void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].next_ip[0].c_str(), opt.port);
   if (const char* v = std::getenv("DSGB10_TP8_SINGLE_RAIL")) single_rail = std::atoi(v) != 0;
-  const mesh::Hello hello{uint32_t(rank), uint32_t(L.cap), uint8_t(opt.direct), mesh::features(host_bcast, single_rail)};
+  const mesh::Hello hello{uint32_t(rank), uint32_t(L.cap), uint8_t(opt.direct),
+                          mesh::features(host_bcast, single_rail, opt.server_config)};
   auto exchange = [&](int fd, int expected) {
-    // Bound a silent or misconfigured peer during setup only. An idle proxy
-    // must never interpret elapsed time as a peer death.
-    auto timeout = [&](int seconds) {
-      timeval t{seconds, 0};
-      if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t))
-        die("comm: setting mesh hello timeout: %s", strerror(errno));
-    };
-    timeout(opt.bootstrap_timeout_s);
+    startup_timeout(fd, opt.bootstrap_timeout_s);
     auto swap_info = [&]<class T>(const T& mine, T& theirs) {
       if (expected >= 0) send_all(fd, &mine, sizeof mine);
       recv_all(fd, &theirs, sizeof theirs);
@@ -848,6 +848,9 @@ void Ring::Impl::bootstrap() {
     };
     mesh::Hello got{};
     swap_info(hello, got);
+    if ((got.features >> 2) != (hello.features >> 2))
+      die("comm: server protocol mismatch with rank %u (got %d, expected %d)",
+          got.rank, got.features >> 2, hello.features >> 2);
     if (!hello.agrees(got))
       die("comm: TP=8 mesh hello mismatch with rank %u (ranks=%d slots=%d direct=%d features=%d cap=%u, "
           "expected %d/%d/%d/%d/%u)", got.rank, got.ranks, got.slots, got.direct, got.features, got.cap,
@@ -863,7 +866,7 @@ void Ring::Impl::bootstrap() {
       if (gid_text(l.peer.gid) != F->rank[peer].next_ip[d])
         die("comm: TP=8 rank %d rail %d GID disagrees with the fleet", peer, d);
     }
-    timeout(0);
+    if (!opt.server_config) startup_timeout(fd, 0);
   };
   for (int i = 0; i < rank; ++i) exchange(tcp_accept(sock_listen, opt.bootstrap_timeout_s), -1);
   for (int p = rank + 1; p < kRanks; ++p)
@@ -876,13 +879,17 @@ void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].prev_ip[0].c_str(), opt.port);
   sock_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
   sock_prev = tcp_accept(sock_listen, opt.bootstrap_timeout_s);
+  if (opt.server_config) {
+    startup_timeout(sock_next, opt.bootstrap_timeout_s);
+    startup_timeout(sock_prev, opt.bootstrap_timeout_s);
+  }
   PeerInfo mine_next[kDomains], mine_prev[kDomains], theirs_next[kDomains], theirs_prev[kDomains];
   for (int d = 0; d < kDomains; d++) {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
   // Keep the original hello size and fail closed with an old binary.
-  const int mode = (kSlots << 8) | (direct ? 1 : 0) | (host_bcast ? 2 : 0);
+  const int mode = (kSlots << 8) | hello_flags(direct, host_bcast, opt.server_config);
   int32_t hello[3] = {rank, (int32_t)L.cap, mode}, got_n[3], got_p[3];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
@@ -892,6 +899,9 @@ void Ring::Impl::bootstrap() {
   if (got_n[1] != (int32_t)L.cap || got_p[1] != (int32_t)L.cap) die("comm: ranks disagree on cap");
   if ((got_n[2] >> 8) != kSlots || (got_p[2] >> 8) != kSlots)
     die("comm: ring slot count mismatch (local %d, next %d, prev %d; zero means legacy)", kSlots, got_n[2] >> 8, got_p[2] >> 8);
+  if (((got_n[2] ^ mode) | (got_p[2] ^ mode)) & 0xfc)
+    die("comm: server protocol mismatch (local %d, next %d, prev %d)",
+        (mode & 0xff) >> 2, (got_n[2] & 0xff) >> 2, (got_p[2] & 0xff) >> 2);
   if (got_n[2] != hello[2] || got_p[2] != hello[2]) die("comm: ranks disagree on DSGB10_RING_DIRECT or DSGB10_RING_BCAST");
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
@@ -915,6 +925,14 @@ void Ring::Impl::bootstrap() {
 }
 
 #endif
+
+void Ring::finish_config() {
+  Impl& I = *impl_;
+  if (I.opt.mode != Options::kRing || !I.opt.server_config) return;
+  for (int p = 0; p < kRanks; ++p)
+    if (kRanks == 8 ? p != I.rank : p == I.next || p == I.prev)
+      startup_timeout(I.socket_for(p), 0);
+}
 
 // The main thread's writes and reads once the ring is up:
 // barrier, broadcast and allgather. A neighbour that has gone ends them as it ends the proxy's look (peers::lost:

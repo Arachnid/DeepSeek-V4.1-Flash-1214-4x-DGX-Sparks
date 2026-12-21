@@ -2189,11 +2189,15 @@ __device__ __forceinline__ void st_rel_gpu_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 __device__ __forceinline__ void fence_acq_rel_gpu() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
+__device__ __forceinline__ void fence_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
 __device__ __forceinline__ float4 ldg_cg_f4(const float4* p, uint64_t pol) {
   float4 r;
   asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
                : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-               : "l"(p), "l"(pol));
+               : "l"(p), "l"(pol)
+               : "memory");
   return r;
 }
 __device__ __forceinline__ void stg_cg_f4(float4* p, float4 v, uint64_t pol) {
@@ -2380,6 +2384,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if (tid == 0) {
 #pragma unroll
       for (int s = 0; s < ST; ++s) mbar_init(&tma_mbar[s], 1u);
+      fence_async_shared();  // Publish initialized barriers to the TMA proxy.
     }
     __syncthreads();
   }
@@ -2547,6 +2552,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           if (tid == 0) mbar_wait(&tma_mbar[nxt], (tma_ph >> nxt) & 1u);
           tma_ph ^= (1u << nxt);
         }
+        // Every reader must order its smB loads before thread 0 refills this stage.
+        if (p + ST < NS) fence_async_shared();
       }
       __syncthreads();
     }
@@ -2578,6 +2585,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         stg128<H>(a.dout + (size_t)(base + r) * kDimP + col_global + (c8 << 3),
                   *reinterpret_cast<const uint4*>(&sO[r * N_TILE + (sw << 3)]), pol_ef);
       }
+      if constexpr (TMA) fence_async_shared();
       __syncthreads();
       continue;
     }
@@ -2637,6 +2645,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           else if (empty_sweeps > 2) __nanosleep(32u);
           continue;
         }
+        // The ballot shares readiness. Order every lane's band loads after the ticket acquires.
+        __syncwarp();
         empty_sweeps = 0;
         rem_mask &= ~ready_mask;
         uint32_t rel_mask = 0u;
@@ -2725,6 +2735,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
         }
       }
     }
+    // sO aliases smB. Finish all generic accesses before the next tile's TMA writes.
+    if constexpr (TMA) fence_async_shared();
     __syncthreads();
     if constexpr (DMR) {
       if (tid == 0) {
@@ -3363,6 +3375,20 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   // block (P x (256 + 576) B) fit L2 comfortably: up to M ~ 2.5k (saves ~0.7 ms at M = 2048); beyond,
   // the re-read h rows thrash L2 and a separate combine over outputs in DRAM is faster.
   const bool fused = moe_prefill_fuses(M);
+  // The bucket pass can run separately, so select stable scatter independently of W2 phases.
+  float *band_y = nullptr, *band_sum = nullptr;
+  const bool banded = comm::kRanks == 8 && !cfg.hq_perm &&
+      moe_p24a_out_ptrs(ws, M, E, ((M + 63) / 64) * 8, &band_y, &band_sum);
+  const int pf_w2_p24a = standalone_p24a();
+  const bool eligible = comm::kRanks == 4 ? pf_w2_p24a != 0 && !fused && M >= 1024
+                                          : banded && y == band_y;
+  const bool use_p24a = eligible && (cfg.phases & 8) && (pf_w2_p24a < 0 || (cfg.phases & 16)) &&
+                        cb0 >= 0 && ncb > 0 && cb0 % 2 == 0 && ncb % 2 == 0;
+  // Ordinary down + combine needs the entire BF16 dout alive until combine completes.
+  const bool in_dout = uintptr_t(y) - uintptr_t(b.dout) < (size_t)P * kDimP * sizeof(*b.dout);
+  if (in_dout && (cfg.phases & (8 | 16)) && (!use_p24a || pf_w2_p24a < 0))
+    die("moe_prefill: y inside dout requires P24A down + combine (phases %d, columns %d +%d)",
+        cfg.phases, cfg.col0, cfg.cols);
   // The shared expert (compute-bound) can run on a side stream while the routed experts stream
   // their weights; the combine joins both.
   static thread_local cudaEvent_t ev[2] = {nullptr, nullptr};
@@ -3380,11 +3406,6 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
     gemm_fp8_p(b.shq, b.shs, M, &sh2, 1, kInterP, s2);
     if (fork) CUDA_CHECK(cudaEventRecord(ev[1], cfg.side));
   }
-  // Share the workspace predicate with the caller. Only the standalone
-  // path using these two disjoint outputs may replace down + combine.
-  float *band_y = nullptr, *band_sum = nullptr;
-  const bool banded = comm::kRanks == 8 && !cfg.hq_perm &&
-      moe_p24a_out_ptrs(ws, M, E, ((M + 63) / 64) * 8, &band_y, &band_sum);
   if (cfg.phases & 1) {
     launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles,
                b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder);
@@ -3408,11 +3429,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
                  dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
   }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
-  const int pf_w2_p24a = standalone_p24a();
-  const bool eligible = comm::kRanks == 4 ? pf_w2_p24a != 0 && !fused && M >= 1024
-                                          : banded && y == band_y && a.cb0 >= 0 && a.ncb > 0;
-  const bool use_p24a = eligible && (cfg.phases & 8) && (a.cb0 % 2 == 0) && (a.ncb % 2 == 0);
-  if (use_p24a && (pf_w2_p24a < 0 || (cfg.phases & 16))) {
+  if (use_p24a) {
     launch_down_p24a(a, b, M, E, pf_w2_p24a, h, cs2, st);
     if (pf_w2_p24a > 0) return;
     if (cfg.phases & 16)

@@ -219,7 +219,7 @@ struct Store::Impl {
   static void read_exact(int fd, const char* path, void* dst, size_t bytes, off_t off) {
     auto* p = static_cast<uint8_t*>(dst);
     while (bytes) {
-      const ssize_t n = pread(fd, p, std::min<size_t>(bytes, 8u << 20), off);
+      const ssize_t n = pread(fd, p, bytes, off);
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) die("engram: %s at %lld: %s", path, (long long)off, n ? strerror(errno) : "unexpected EOF");
       p += n;
@@ -242,7 +242,15 @@ struct Store::Impl {
       if (data == MAP_FAILED) die("engram: mmap %s: %s", path, strerror(errno));
       madvise(data, bytes, MADV_WILLNEED);
       posix_fadvise(fd, s.base, bytes, POSIX_FADV_SEQUENTIAL);
-      read_exact(fd, path, data, bytes, s.base);  // faults in every page, including the partial last page
+      // Release each copied range promptly on unified memory, even after short reads.
+      for (size_t pos = 0; pos < bytes;) {
+        const size_t chunk = std::min<size_t>(bytes - pos, 8u << 20);
+        const off_t off = s.base + pos;
+        read_exact(fd, path, data + pos, chunk, off);
+        posix_fadvise(fd, off, chunk, POSIX_FADV_DONTNEED);
+        pos += chunk;
+      }
+      posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // header and any partial pages at EOF
       if (mprotect(data, bytes, PROT_READ)) die("engram: mprotect %s: %s", path, strerror(errno));
       struct rlimit lim{};
       if (!getrlimit(RLIMIT_MEMLOCK, &lim) && lim.rlim_cur < bytes)

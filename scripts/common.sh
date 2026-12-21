@@ -520,6 +520,14 @@ check_nodes() {
 }
 
 build_service_env() {
+  if [[ "$TP_RANKS" == 8 ]]; then
+    [[ "$SLOTS" =~ ^[0-9]+$ && "$BIG_SLOTS" =~ ^[0-9]+$ ]] || fail E_CONFIG "SLOTS and BIG_SLOTS must be whole numbers."
+    local slots=$((10#$SLOTS)) big=$((10#$BIG_SLOTS))
+    (( slots >= 1 && slots <= 16 )) || fail E_CONFIG "SLOTS must be between 1 and 16."
+    if (( big > 0 && big < slots && slots + 7 * big > 64 )); then
+      fail E_CONFIG "SLOTS=$slots BIG_SLOTS=$big exceeds 64 units. Use at most $(((64 - slots) / 7)) big slots in a mixed pool or set BIG_SLOTS=$slots for all full-sized slots."
+    fi
+  fi
   local addrs
   addrs=$(detect_listen_addrs)
 
@@ -529,6 +537,7 @@ build_service_env() {
   fi
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
   [[ "$ENGRAM_RAM" != 1 ]] || eargs+=" --engram-ram"
+  [[ -z ${DSGB10_ENGRAM_RAM:-} ]] || eargs+=" --setenv DSGB10_ENGRAM_RAM=$DSGB10_ENGRAM_RAM"
   eargs+=" --setenv DSGB10_BUDGET=1"
   if [[ "$OEA" != off && -n "$OEA" ]]; then
     eargs+=" --setenv DSGB10_OEA=$OEA"
@@ -559,7 +568,7 @@ build_service_env() {
     eargs+=" --setenv DSGB10_AR_FUSE_RS=${DSGB10_AR_FUSE_RS:-3}"
     # Carry caller overrides to every rank, including SSH workers.
     local knob
-    for knob in DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM; do
+    for knob in DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL; do
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
   fi

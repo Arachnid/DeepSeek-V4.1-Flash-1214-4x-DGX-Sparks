@@ -687,13 +687,13 @@ int main(int argc, char** argv) {
   comm::Options ro;
   ro.fleet = a.fleet;
   ro.rank = a.rank;
+  ro.server_config = true;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
   {
-    // Stage 1 also rejects incompatible peers during transport setup.
-    const int hello[] = {a.rank, comm::kRanks,
+    // Bump comm::kServerProtocol when changing the startup exchanges.
+    const int hello[] = {a.rank, comm::kRanks, a.no_engram ? -1 : int(a.engram_ram),
 #if DSGB10_RANKS == 8
-                         a.no_engram ? -1 : int(a.engram_ram),
                          !std::getenv("DSGB10_PF_W2_P24A") || std::atoi(std::getenv("DSGB10_PF_W2_P24A")) == 1,
                          !std::getenv("DSGB10_TP8_MOE9") || std::atoi(std::getenv("DSGB10_TP8_MOE9")) != 0,
 #endif
@@ -724,11 +724,13 @@ int main(int argc, char** argv) {
     }
   }
   check_copy_config(ring, a);
+  ring.finish_config();
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
     r2.port = ro.port + 1, r2.proxy_cpu = 6;
     ring2 = std::make_unique<comm::Ring>(r2);
+    ring2->finish_config();
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
   // 3. weights (the DSpark blocks with --spec)
@@ -868,24 +870,24 @@ int main(int argc, char** argv) {
     const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
     std::string attic_why;
     const uint64_t attic_avail = model::attic::probe_largest(&attic_why);
-    const uint64_t mine[4] = {
-        dfree, avail,
-        std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
-        attic_avail};
-    uint64_t all[comm::kRanks][4];
-    ring.allgather_host(mine, all, sizeof mine);
-    uint64_t attic_min = UINT64_MAX;
-    for (const auto& r : all) attic_min = std::min(attic_min, r[3]);
-    attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
-    auto sys_for = [&](uint64_t m) {
-      uint64_t sm = UINT64_MAX;
-      for (const auto& r : all) {
-        const uint64_t d = r[0] > m ? r[0] - m : 0;
-        const uint64_t h = r[1] > m + cache ? r[1] - m - cache : 0;
-        sm = std::min(sm, std::min(d, h));
-      }
-      return sm;
+    // Deduct only this rank's uncommitted SSD cache. Reduce before subtracting
+    // the common margin so a relaxed margin uses the same offers on every rank.
+    struct Offer {
+      uint64_t device, host, usable, attic, margin, limit;
     };
+    const Offer mine{dfree, avail, std::min(dfree, avail > cache ? avail - cache : 0),
+                     attic_avail, margin, uint64_t(a.session_gib * gib)};
+    Offer all[comm::kRanks];
+    ring.allgather_host(&mine, all, sizeof mine);
+    uint64_t attic_min = UINT64_MAX, usable_min = UINT64_MAX;
+    for (const auto& r : all) {
+      if (r.margin != mine.margin || r.limit != mine.limit)
+        die("session store: ranks disagree on --session-margin-gib or --session-gib");
+      attic_min = std::min(attic_min, r.attic);
+      usable_min = std::min(usable_min, r.usable);
+    }
+    attic_min = attic_min / model::attic::kSlice * model::attic::kSlice;
+    auto sys_for = [&](uint64_t m) { return usable_min > m ? usable_min - m : 0; };
     uint64_t eff_margin = margin;
     uint64_t sys_min = sys_for(eff_margin);
     const uint64_t floor_margin = (uint64_t)(2.0 * gib);
@@ -898,7 +900,7 @@ int main(int argc, char** argv) {
         std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
                     margin / gib, eff_margin / gib);
     }
-    uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min + attic_min);
+    uint64_t pool = std::min(mine.limit, sys_min + attic_min);
     uint64_t attic_use = std::min(attic_min, pool) / model::attic::kSlice * model::attic::kSlice;
     if (attic_use > 0) pool = pool / model::attic::kSlice * model::attic::kSlice;
     m.state_reserve(pool, attic_use);
@@ -907,7 +909,7 @@ int main(int argc, char** argv) {
       if (m.state_attic_capacity() > 0)
         std::printf(", including %.2f GiB from spark-attic display carveout", m.state_attic_capacity() / gib);
       std::printf("; free device / available host memory before it, ranks 0-%d:", comm::kRanks - 1);
-      for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
+      for (const auto& r : all) std::printf(" %.2f / %.2f", r.device / gib, r.host / gib);
       if (a.engram_ram && !a.no_engram)
         std::printf(" GiB, less a margin of %.1f; Engram shards already allocated)\n", eff_margin / gib);
       else if (a.engram_prefault)

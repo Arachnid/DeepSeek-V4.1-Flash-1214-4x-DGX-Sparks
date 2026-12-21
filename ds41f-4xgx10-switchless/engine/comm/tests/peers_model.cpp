@@ -391,6 +391,12 @@ namespace {
 using namespace comm;
 
 bool check_mesh_hello() {
+  for (bool single_rail : {false, true}) {
+    const mesh::Hello server{0, 4096, 1, mesh::features(true, single_rail, true)};
+    const mesh::Hello legacy{1, 4096, 1, mesh::features(true, single_rail)};
+    if (server.agrees(legacy) || legacy.agrees(server) ||
+        !server.agrees({1, 4096, 1, mesh::features(true, single_rail, true)})) return false;
+  }
   const mesh::Hello me{0, 4096, 1, 1};
   const mesh::Hello paired{1, 4096, 1, mesh::features(true, true)};
   if (me.agrees(paired) || paired.agrees(me) || !paired.agrees({0, 4096, 1, mesh::features(true, true)}) ||

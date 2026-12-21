@@ -49,14 +49,22 @@ constexpr int kSlots = 6;
 static_assert(kDmrDepth >= 2 && kSlots >= 2 * kDmrDepth);
 constexpr int kSendLag = kSlots - kDmrDepth;  // wait_all(s) also retires local sends of s - kSendLag
 
+// Both 12-byte hellos reserve bits 2..7 of the flags byte for the server's
+// startup protocol. Zero denotes legacy peers and transport-only tools.
+constexpr uint8_t kServerProtocol = 1;
+static_assert(kServerProtocol > 0 && kServerProtocol < 64);
+constexpr uint8_t hello_flags(bool bit0, bool bit1, bool server) {
+  return uint8_t(bit0) | (bit1 ? 2 : 0) | (server ? kServerProtocol << 2 : 0);
+}
+
 #if DSGB10_RANKS == 8
 namespace mesh {
 // Same 12-byte prefix as the ring. On GB10 (little-endian) the high
 // byte of the old slot field now carries the rank count.
 // Bit 0 retains the broadcast setting. Bit 1 negotiates the fixed 1 KiB
 // paired-flag protocol, so a split-only peer rejects it at bootstrap.
-constexpr uint8_t features(bool broadcast, bool single_rail) {
-  return uint8_t(broadcast) | (single_rail ? 2 : 0);
+constexpr uint8_t features(bool broadcast, bool single_rail, bool server = false) {
+  return hello_flags(broadcast, single_rail, server);
 }
 struct Hello {
   uint32_t rank, cap;
@@ -188,6 +196,7 @@ struct Options {
   // Proxy-side statistics per (op, size class), printed to stderr every stats_s seconds while there is traffic
   // (diagnostics: every data chain is then signalled). -1: from the environment (DSGB10_COMM_STATS), 0 = off.
   int stats_s = -1;
+  bool server_config = false;  // version the hello and keep socket timeouts until finish_config()
 };
 
 // Proxy-side timeline of one collective, CLOCK_MONOTONIC_RAW ns on this box (0: not seen).
@@ -220,6 +229,7 @@ class Ring {
   std::string describe() const;        // proxy and flag state, for diagnosing a hang
 
   // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
+  void finish_config();  // remove startup timeouts before normal service
   void barrier();
   bool try_bcast_host(void* data, size_t n);  // rank 0 -> all, false for legacy allgather or loopback
   void allgather_host(const void* mine, void* all, size_t n);  // all = kRanks × n bytes, rank order
