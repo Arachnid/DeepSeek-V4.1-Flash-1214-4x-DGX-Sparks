@@ -65,7 +65,34 @@ struct Params {
   const RouteUnion* u = nullptr;  // precomputed union from router_topk_union (PreUnion=true)
   const float* bias_bos = nullptr;  // DSGB10_NON_BOS_GUARD: unmasked bias for pos == 0 (BOS) rows
   const int32_t* pos = nullptr;
+#if DSGB10_RANKS == 8
+  int up_jobs = kJB;
+#else
+  static constexpr int up_jobs = kJB;
+#endif
 };
+
+void select_up_jobs(Params& p) {
+#if DSGB10_RANKS == 8
+  static_assert(model::kInterPart == 288 && kInter == 320);
+  static const bool nine = [] {
+    const char* v = std::getenv("DSGB10_TP8_MOE9");
+    return !v || std::atoi(v) != 0;
+  }();
+  if (nine && p.M >= 2) p.up_jobs = model::kInterPart / 32;
+#endif
+}
+
+// Job zero owns the omitted K32, including its ordinary all-zero quantization
+// scale. W2 still executes both MMAs in its last K64 panel after pdl_wait().
+__device__ __forceinline__ void clear_up_tail(const Params& a, int jb, int row, int lane) {
+  if constexpr (model::kRanks == 8) {
+    if (a.up_jobs < kJB && jb == 0) {
+      a.hq[row * kInter + model::kInterPart + lane] = 0;
+      if (lane == 0) a.hs[row * kJB + kJB - 1] = (uint8_t)act_scale_byte(0.f);
+    }
+  }
+}
 
 // A missing pick is represented by bad, never by an out-of-range union
 // entry. Reject corrupt device metadata before indexing workspace or weights.
@@ -278,7 +305,7 @@ __device__ __forceinline__ void code_steps_down(uint32_t fi, uint32_t x, uint32_
 // ---------------------------------------------------------------------------------------------
 // moe_up. Task = (expert, 32 intermediate rows): 4 tiles of 16 rows (w1 2jb, 2jb+1, w3 2jb, 2jb+1),
 // all of K. Warps: WN = 4/NT along the tiles, WK along K; the partials meet in shared memory.
-// The first kJB tasks are the shared expert's (FP8), then kJB per routed expert. A
+// The first up_jobs tasks are the shared expert's (FP8), then up_jobs per routed expert. A
 // persistent grid walks the tasks in a fixed order. CC: the routed experts' dot products on CUDA
 // cores (fp32 FMAs) instead of tensor cores, for comparison. CS: the routed scales from their 1-bit
 __device__ __forceinline__ int moe_red_col(int m, int c) { return c ^ ((m & 3) << 3); }
@@ -360,7 +387,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  bool pre = task < a.up_jobs;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -374,7 +401,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
     }
   }
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + u_n());
+  const int ntask = a.up_jobs * (1 + u_n());
 
   // The first wave is static (CTA b: task b, so the shared expert's tasks can load before the wait);
   // then each CTA claims the next task in order when it starts one, so a CTA that starts late (its SM
@@ -391,8 +418,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 #pragma unroll
         for (int m = 0; m < kMaxRows; ++m) acc[i][h][m] = 0.f;
       }
-    const bool sh = task < kJB;
-    const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool sh = task < a.up_jobs;
+    const int u = sh ? 0 : task / a.up_jobs - 1, jb = task % a.up_jobs;
     const bool live_u = (Pred > 0 && !sh) ? (live && (((u_rows(u) >> g) & 1u) != 0)) : live;
     if (sh) {
       if (!pre) {
@@ -599,6 +626,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
         }
     }
     __syncthreads();
+    // Noncompact down also loads unpicked rows of a live expert.
+    if (warp < M) clear_up_tail(a, jb, (sh ? kSlotSh : u) * kMaxRows + warp, lane);
     if (warp < M && (sh || (u_rows(u) >> warp & 1))) {
       const int m = warp;
       const int c0 = moe_red_col(m, lane), c1 = moe_red_col(m, 32 + lane);
@@ -706,7 +735,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  bool pre = task < a.up_jobs;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -720,7 +749,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     }
   }
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + u_n());
+  const int ntask = a.up_jobs * (1 + u_n());
 
   __shared__ int s_next[2];  // k_moe_up's schedule
 #pragma unroll 1
@@ -730,8 +759,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     for (int i = 0; i < NT; ++i)
 #pragma unroll
       for (int h = 0; h < 2; ++h) c[i][h][0] = c[i][h][1] = c[i][h][2] = c[i][h][3] = 0.f;
-    const bool sh = task < kJB;
-    const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool sh = task < a.up_jobs;
+    const int u = sh ? 0 : task / a.up_jobs - 1, jb = task % a.up_jobs;
     const uint32_t rm_u = (Pred > 0 && !sh) ? u_rows(u) : 0xffffu;
     const bool live_u = (Pred > 0 && !sh) ? (live && (((rm_u >> g) & 1u) != 0)) : live;
     const bool live2_u = (Pred > 0 && !sh) ? (live2 && (((rm_u >> (g + 8)) & 1u) != 0)) : live2;
@@ -874,6 +903,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       }
     __syncthreads();
     for (int m = warp; m < M; m += WN * WK) {
+      clear_up_tail(a, jb, (sh ? RB * kTopK : u) * RB + m, lane);
       if (!sh && !(u_rows(u) >> m & 1)) continue;
       const int c0 = moe_red_col(m, lane), c1 = moe_red_col(m, 32 + lane);
       float gs = 0.f, us = 0.f;
@@ -1885,11 +1915,11 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   pdl_wait();
   build_union_w<DraftTop3>(U, a, M);
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
+  const int ntask = a.up_jobs * (1 + U.n);
 #pragma unroll 1
   for (int task = blockIdx.x; task < ntask; task += (int)gridDim.x) {
-    const bool sh = task < kJB;
-    const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool sh = task < a.up_jobs;
+    const int u = sh ? 0 : task / a.up_jobs - 1, jb = task % a.up_jobs;
     const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
 #pragma unroll 1
     for (int s0 = 0; s0 < cnt; s0 += GQ * RB) {
@@ -2093,6 +2123,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
           }
           h = __bfloat162float(__float2bfloat16_rn(h));
           const uint32_t e = act_scale_byte(warp_max(fabsf(h)));
+          clear_up_tail(a, jb, slot, lane);
           a.hq[(size_t)slot * kInter + 32 * jb + lane] = (uint8_t)quant_e4m3(h, e);
           if (lane == 0) a.hs[(size_t)slot * kJB + jb] = (uint8_t)e;
         }
@@ -2741,7 +2772,7 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
   const int res = pu ? (cs ? resident_cs_pu : resident_pu)
                      : nr ? (up_pred > 0 ? (cs ? resident_cs_nr_p1 : resident_nr_p1) : (cs ? resident_cs_nr : resident_nr))
                           : (cs ? resident_cs : resident);
-  const int max_tasks = kJB * (1 + kTopK * p.M);
+  const int max_tasks = p.up_jobs * (1 + kTopK * p.M);
   int grid = cfg.up_grid > 0 ? cfg.up_grid : res;
   grid = grid < max_tasks ? grid : max_tasks;
   launch_pdl(fn, dim3(grid), dim3(threads), 0, st, cfg.pdl, p);
@@ -2942,6 +2973,7 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
   Params p{xq, xs, idx, wts, M, w, hq, hq + moe_hs_offset(M), y, nullptr, nullptr, w.experts};
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
   p.u = cfg.route_u;
+  select_up_jobs(p);
   run_moe(p, cfg, st);
 }
 
@@ -2957,7 +2989,7 @@ static void run_moe_rows(const Params& p, int M, const MoeWeights& w, cudaStream
                              resident_ctas(k_moe_up_rg<4, false, DraftTop3>, 256, 0),
                              resident_ctas(k_moe_up_rg<2, true, DraftTop3>, 256, 0),
                              resident_ctas(k_moe_up_rg<4, true, DraftTop3>, 256, 0)};
-  const int max_tasks = kJB * (1 + (DraftTop3 ? 3 : kTopK) * M);
+  const int max_tasks = p.up_jobs * (1 + (DraftTop3 ? 3 : kTopK) * M);
   const int grid = std::min(res[(gq == 4) + 2 * csu], max_tasks);
   switch ((gq == 4) + 2 * csu) {
     case 0: launch_pdl(k_moe_up_rg<2, false, DraftTop3>, dim3(grid), dim3(256), 0, st, true, p); break;
@@ -3010,6 +3042,7 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   if (M < 1 || M > kWRows || w.experts < 1 || w.experts > 512) die("moe_rows: M=%d E=%d", M, w.experts);
   uint8_t* hq = static_cast<uint8_t*>(ws);
   Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y, nullptr, nullptr, w.experts};
+  select_up_jobs(p);
   if (top3) run_moe_rows<true>(p, M, w, st, gq);
   else run_moe_rows<false>(p, M, w, st, gq);
 }
@@ -3042,6 +3075,7 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   p.oea_k0 = oea[0], p.oea_kp = oea[1], p.oea_min = oea[2];
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
   p.bias_bos = bias_bos, p.pos = pos;
+  select_up_jobs(p);
   run_moe(p, cfg, st);
 }
 
