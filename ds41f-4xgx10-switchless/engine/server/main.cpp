@@ -132,6 +132,7 @@
 #include "model/model.h"
 #include "model/spec_batch.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 #include "server/cmd.h"
 #include "server/copy.h"
 #include "server/golden.h"
@@ -636,7 +637,21 @@ void check_copy_config(comm::Ring& ring, const Args& a) {
       {"CERT_REUSE_HFIN", (double)(integer("DSGB10_CERT_REUSE_HFIN", 1) != 0)},
       {"head_raw", (double)(a.head_raw ? 1 : 0)},
       {"DOWN_RG32", (double)(integer("DSGB10_DOWN_RG32", 1) != 0)},
-      {"V17_FLAGS", (double)model::v17_config_flags()}};
+      {"V17_FLAGS", (double)model::v17_config_flags()},
+#if DSGB10_RANKS == 8
+      {"V18_FLAGS", (double)model::v18_config_flags()},
+      {"PREFILL_CAP", (double)std::max(a.prefill_rows, 128)},
+      {"WAVE_PROBE_LO", (double)(uint32_t)((uint64_t)a.wave_probe & 0xffffffffull)},
+      {"WAVE_PROBE_HI", (double)(uint32_t)((uint64_t)a.wave_probe >> 32)},
+      {"WAVE_PROBE_AT", (double)a.wave_probe_at},
+      {"FEAT_DUMP_ON", (double)(std::getenv("DSGB10_FEAT_DUMP") && *std::getenv("DSGB10_FEAT_DUMP") ? 1 : 0)},
+      {"ROUTE_DUMP_ON", (double)(std::getenv("DSGB10_ROUTE_DUMP") && *std::getenv("DSGB10_ROUTE_DUMP") ? 1 : 0)},
+      {"DRAFT1_RG", (double)integer("DSGB10_DRAFT1_RG", 1)},
+#endif
+  };
+#if DSGB10_RANKS != 8
+  static_assert(std::size(fields) == 73, "TP=4 check_copy_config wire format must stay 73 fields (protocol 5)");
+#endif
   double mine[std::size(fields)], all[comm::kRanks][std::size(fields)];
   for (size_t i = 0; i < std::size(fields); ++i) mine[i] = fields[i].second;
   ring.allgather_host(mine, all, sizeof mine);
@@ -779,6 +794,19 @@ int main(int argc, char** argv) {
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
     for (int r = 1; r < comm::kRanks; ++r) {
       if (std::memcmp(&all_cfg[0], &all_cfg[r], sizeof my_cfg) != 0)
+#if DSGB10_RANKS == 8
+        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x v18=0x%x; "
+            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x v18=0x%x)",
+            a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
+            all_cfg[0].fuse_mask, all_cfg[0].attn_elide, all_cfg[0].draft_bulk_ffn, all_cfg[0].draft_bulk_attn,
+            all_cfg[0].pf_toa, all_cfg[0].wide_rows, all_cfg[0].channel_cap, all_cfg[0].pf_segment,
+            all_cfg[0].verified_publish, all_cfg[0].pf_layout_flags, all_cfg[0].ag_piece, all_cfg[0].v17_flags,
+            all_cfg[0].v18_flags, r, all_cfg[r].wide_ar, all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn,
+            all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask, all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn,
+            all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa, all_cfg[r].wide_rows, all_cfg[r].channel_cap,
+            all_cfg[r].pf_segment, all_cfg[r].verified_publish, all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece,
+            all_cfg[r].v17_flags, all_cfg[r].v18_flags);
+#else
         die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x; "
             "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u v17=0x%x)",
             a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
@@ -789,6 +817,7 @@ int main(int argc, char** argv) {
             all_cfg[r].fuse_mask, all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn, all_cfg[r].draft_bulk_attn,
             all_cfg[r].pf_toa, all_cfg[r].wide_rows, all_cfg[r].channel_cap, all_cfg[r].pf_segment,
             all_cfg[r].verified_publish, all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece, all_cfg[r].v17_flags);
+#endif
     }
   }
   check_copy_config(ring, a);

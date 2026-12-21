@@ -15,6 +15,7 @@
 #include "attn/launch.h"
 #include "model/impl.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 #include "model/prefill.h"
 #include "model/spec.h"
 #include "model/state.h"
@@ -2110,6 +2111,10 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   const uint32_t piece = std::min<uint32_t>(channel_cap, ag_cap ? ag_cap : channel_cap) & ~63u;
   c.ag_piece = piece ? piece : (channel_cap & ~63u);
   c.v17_flags = v17_config_flags();
+#if DSGB10_RANKS == 8
+  dsk::moe_init();
+  c.v18_flags = v18_config_flags();
+#endif
   return c;
 }
 

@@ -37,6 +37,7 @@
 #include "dspark/dspark.h"
 #include "model/nvtx.h"
 #include "model/state.h"
+#include "model/v18_flags.h"
 
 namespace model {
 
@@ -935,8 +936,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       CUDA_CHECK(cudaMemcpyAsync(snap_kv(sn.second, L), p.lin_kv + off * kHead, kSnapKv, cudaMemcpyDeviceToDevice, p.cs));
       CUDA_CHECK(cudaMemcpyAsync(snap_sc(sn.second, L), p.lin_sc + off * (kHead / 32), kSnapSc, cudaMemcpyDeviceToDevice, p.cs));
     }
-    const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wave_probe(opt.wave_probe, L),
-                                             false);
+    const bool has_wp = has_wave_probe(opt.wave_probe, L);
+    const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
+    const bool local_toa_wo = (kRanks == 8) && tp8_pf_toa_xpose() && toa && pf_attn64 &&
+                              (M == 64 || M == 128) && M == kRanks * Q && kRanks * Q <= p.cap &&
+                              !plan.ab && !plan.legacy_wo && !has_wp;
     if (n > 0) {
       const int kmax = L < 2 ? 0 : kIdxTopk;
       const int* tk_r0 = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))] + (size_t)r0 * kIdxTopk;
@@ -962,6 +966,16 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::sparse_attn_p64(U(p.q), (size_t)n * kQ, p.pos + r0, n, tab, win, ckv, tk_r0, kmax, g.sink, U(p.o), st, 0,
                              attn_fp8 ? oq_all : nullptr, attn_fp8 ? os_all : nullptr);
         if (prof) pev_rec(3, st);
+        if (local_toa_wo) {
+          if (n != Q || attn_fp8) die("prefill: local_toa_wo invariant violated (n=%d Q=%d fp8=%d)", n, Q, (int)attn_fp8);
+          constexpr size_t rb = (size_t)kQ * sizeof(bf16);  // 8192 B/row
+          const comm::A2aSeg seg{p.o, rb, p.q, rb, rb};
+          rs_join(p, st);
+          comm::alltoall_rows(ch, &seg, 1, Q, st, kRsBlocks);
+          dsk::gemm_woa_p(p.q, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+          local_wob_rs_p(L, M, false, prof);
+          return;
+        }
         if (!plan.legacy_wo) {
           if (plan.grouped_pq) {
             for (int k = 0; k < plan.k0; ++k) {
@@ -1053,6 +1067,17 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   // the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic. Then the
   // boundary on this rank's rows: mid and the FFN's input
   dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+  {
+    const bool has_wp = has_wave_probe(opt.wave_probe, L);
+    const PfWoPlan non_toa_plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
+    const int wob_lim = tp8_pf_local_wob256() ? 256 : 128;
+    if constexpr (kRanks == 8) {
+      if (tp8_pf_local_wob() && M >= 1 && M <= wob_lim && !non_toa_plan.ab && !has_wp) {
+        local_wob_rs_p(L, M, true, false);
+        return;
+      }
+    }
+  }
   cs_after(p, st, 1);
   const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                               {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
@@ -1134,6 +1159,17 @@ void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
   ring_copy(L, 0, M0, 0, false, p.cs, ring_kv0[L] + u0 * kRingKvBytes, ring_sc0[L] + u0 * kRingScBytes, 0);
   ring_copy(L, 0, M1, 0, false, p.cs, ring_kv0[L] + u1 * kRingKvBytes, ring_sc0[L] + u1 * kRingScBytes, M0);
   dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+  {
+    const bool has_wp = has_wave_probe(opt.wave_probe, L);
+    const PfWoPlan pair_plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wp, true);
+    const int wob_lim = tp8_pf_local_wob256() ? 256 : 128;
+    if constexpr (kRanks == 8) {
+      if (tp8_pf_local_wob() && M >= 1 && M <= wob_lim && !pair_plan.ab && !has_wp) {
+        local_wob_rs_p(L, M, true, false);
+        return;
+      }
+    }
+  }
   cs_after(p, st, 1);
   const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                               {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
@@ -1171,8 +1207,32 @@ static const int* pf_rsb() {
   return b;
 }
 
-void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
+void Model::Impl::local_wob_rs_p(int L, int M, bool do_rs_join, bool prof) {
+  Prefill& p = *pf;
+  const LayerW& w = lw[L];
+  const int Q = p.rq, n = p.n;
+  const dsk::Fp8Seg bseg{w.wob, w.sob, p.part, kDim};
+  dsk::gemm_fp8_p(p.oq, p.os, M, &bseg, 1, kOPart, st);
+  if (M < kRanks * Q) {
+    CUDA_CHECK(cudaMemsetAsync(p.part + (size_t)M * kDim, 0,
+                               (size_t)(kRanks * Q - M) * kDim * sizeof(bf16), st));
+  }
+  if (do_rs_join) rs_join(p, st);
+  comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
+  if (prof) pev_rec(4, st);
+  if (n > 0)
+    boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+}
+
+bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int* term_rows, int term_n) {
   NVTX_RANGE("ffn L%02d", L);
+  if constexpr (kRanks == 8) {
+    if (term_n == 0 && L == kLayers - 1 && tp8_pf_skip39() && feat_dir().empty() &&
+        !has_wave_probe(opt.wave_probe, L)) {
+      const char* rd = std::getenv("DSGB10_ROUTE_DUMP");
+      if (!(rd && *rd)) return false;
+    }
+  }
   const bool prof = pf_prof_on(rank, L, M);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
@@ -1181,6 +1241,17 @@ void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
   mc.dmr = dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
   const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wave_probe(opt.wave_probe, L),
                                            bos2 >= 0);
+  bool do_last39 = false;
+  if constexpr (kRanks == 8) {
+    if (tp8_pf_last39() && L == kLayers - 1 && term_rows && term_n >= 1 && term_n <= 2 &&
+        M > term_n && M <= 256 && !plan.ab && !mc.dmr && feat_dir().empty() &&
+        !has_wave_probe(opt.wave_probe, L) && dsk::moe_prefill_fuses(M) && dsk::moe_prefill_fuses(term_n) &&
+        term_n <= Q) {
+      static const int pf_sm_chk = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
+      const char* rd = std::getenv("DSGB10_ROUTE_DUMP");
+      do_last39 = (pf_sm_chk != 0) && !(rd && *rd);
+    }
+  }
   if (plan.ab) {
     const int Qh = Q / 2, Mh = kRanks * Qh;
     auto run_abnd_gate = [&](int h) {
@@ -1342,7 +1413,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
                    L, M, dt(0, 1), dt(1, 2), dt(2, 3), dt(3, 4), dt(4, 5), dt(5, 6), dt(6, 7), dt(7, 8), dt(8, 9),
                    dt(9, 10), dt(0, 10));
     }
-    return;
+    return false;
   }
   // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st.
   if (prof) pev_rec(5, st);
@@ -1371,7 +1442,8 @@ void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
   rs_join(p, st);
   static const bool pf_sh_ov =
       std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
-  if (pf_sh_ov) {
+  const bool run_sh_ov = pf_sh_ov && !do_last39;
+  if (run_sh_ov) {
     // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
     mc.phases = 2;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);
@@ -1384,11 +1456,46 @@ void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
 #endif
+  if (do_last39) {
+    // Bet 1C: terminal layer-39 compaction — run MoE + exact FP32 allreduce + terminal collapse ONLY on selected rows.
+    for (int j = 0; j < term_n; ++j) {
+      const int g = term_rows[j];
+      if (g < j || g >= M || (j > 0 && g <= term_rows[j - 1]))
+        die("prefill: bad last39 selected row %d at j=%d (M=%d)", g, j, M);
+      if (g == j) continue;
+      CUDA_CHECK(cudaMemcpyAsync(p.yq + (size_t)j * kDim, p.yq + (size_t)g * kDim, kDim, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.ys + (size_t)j * (kDim / 32), p.ys + (size_t)g * (kDim / 32), kDim / 32,
+                                 cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.ridx + (size_t)j * kTopK, p.ridx + (size_t)g * kTopK, (size_t)kTopK * sizeof(int),
+                                 cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.rwts + (size_t)j * kTopK, p.rwts + (size_t)g * kTopK, (size_t)kTopK * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, st));
+    }
+    dsk::MoePCfg cmc{};
+    dsk::moe_prefill(p.yq, p.ys, term_n, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, cmc);
+    comm::allreduce_f32(ch, p.ymoe, p.ysum, (size_t)term_n * kDim, st);
+    ops::f32_to_bf16(p.ysum, p.sub, term_n * kDim, st);
+    for (int j = 0; j < term_n; ++j) {
+      const int g = term_rows[j];
+      const int owner = g / Q, loc = g % Q;
+      if (rank == owner) {
+        dsk::HcBoundary b{};
+        b.sub = U(p.sub + (size_t)j * kDim);
+        b.res = U(p.mid + (size_t)loc * kHcDim);
+        b.post = p.f_post + (size_t)loc * 4;
+        b.comb = p.f_comb + (size_t)loc * 16;
+        b.pre = p.pm + (size_t)loc * 4;
+        b.x_out = U(p.yraw + (size_t)loc * kDim);
+        dsk::hc_boundary_p(b, 1, st);
+      }
+    }
+    return true;
+  }
   // the MoE (bucketing, shared expert overlapped on p.cs, up), then down in column groups. Each group's combine and its
   // reduce-scatter by rows (fp32 sums in rank order, rounded to bf16) run as one kernel on the comm
   // stream under the next group's down; for chunks whose combine runs inside the down kernel
   // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
-  if (pf_sh_ov) {
+  if (run_sh_ov) {
     mc.phases = 1 | 4;
     mc.side = nullptr;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
@@ -1441,7 +1548,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
     rs_join(p, st);
   }
   if (prof) pev_rec(8, st);
-  if (n == 0) return;
+  if (n == 0) return false;
   if (fuses) ops::f32_to_bf16(ysum_use, p.sub, n * kDim, st);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
@@ -1457,6 +1564,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
                  "ffn_ag=%.2f sh+bkt+up=%.2f down+rs=%.2f fbnd=%.2f TOTAL=%.2f ms\n",
                  L, M, dt(0, 1), dt(1, 2), dt(2, 3), dt(3, 4), dt(4, 5), dt(5, 6), dt(6, 7), dt(7, 8), dt(8, 9), dt(0, 9));
   }
+  return false;
 }
 
 // ---- CED -------------------------------------------------------------------------------------------
@@ -1585,20 +1693,27 @@ void Model::Impl::ced_gather_replay(int s, int P) {
 
 // The decoder replay: layers 20-39 over [P - 128, P) as a chunk of 128 rows (this rank's rows from the
 // records of the ranks that ran them), the window truncated at P - 128, the decoder rings rewritten.
-void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps) {
+bool Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps) {
   NVTX_RANGE("replay P=%d", P);
   const int s = P - kReplay, M = kReplay;
 #ifdef DSGB10_NVTX
   g_dump_a = s;
 #endif
   ced_gather_replay(s, P);
+  bool last39 = false;
   for (int L = 20; L < kLayers; ++L) {
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
     attention_p(L, s, M, snaps, s);
-    ffn_p(L, M);
+    if (L == kLayers - 1) {
+      const int tr = M - 1;
+      last39 = ffn_p(L, M, -1, true, &tr, 1);
+    } else {
+      ffn_p(L, M);
+    }
   }
+  return last39;
 }
 
 // ---- a chunk ---------------------------------------------------------------------------------------
@@ -1691,6 +1806,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
 #ifdef DSGB10_NVTX
   g_dump_a = a;
 #endif
+  bool last39 = false;
   for (int L = l0; L < l1; ++L) {
     NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
     bool fresh = L == 0;
@@ -1704,7 +1820,16 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);  // drafter2: feature dump
     attention_p(L, a, M, snaps);
     if (has_wave_probe(opt.wave_probe, L) && a == opt.wave_probe_at) wave_probe(L, a, M);
-    ffn_p(L, M, -1, L + 1 < l1);
+    if (L == kLayers - 1) {
+      if (sp) {
+        const int tr = M - 1;
+        last39 = ffn_p(L, M, -1, false, &tr, 1);
+      } else {
+        ffn_p(L, M, -1, false, nullptr, 0);
+      }
+    } else {
+      ffn_p(L, M, -1, L + 1 < l1);
+    }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!last_slice) {
@@ -1727,7 +1852,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       std::vector<std::pair<int, uint8_t*>> at_end;
       for (const auto& sn : snaps)
         if (sn.first == a + M) at_end.push_back(sn);
-      ced_replay(a + M, at_end);
+      last39 = ced_replay(a + M, at_end);
     }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
@@ -1736,8 +1861,11 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (sp) {  // the last row through the head and the sampling, as a step of one row
     NVTX_RANGE("head");
     // the last row's collapsed stream, from the rank that owns it
-    comm::allgather(ch, p.yraw + (size_t)std::max(p.n - 1, 0) * kDim, p.gath, (size_t)kDim * 2, st);
-    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
+    const int owner = (Mh - 1) / p.rq, loc = (Mh - 1) % p.rq;
+    const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim)
+                                           : (last39 ? p.sub : p.yraw + (size_t)std::max(p.n - 1, 0) * kDim);
+    comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
+    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
     n = n_steps;
     if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
     const int32_t t = hist[a + M - 1] < 0 ? 129264 : hist[a + M - 1];  // vision: -1 marks an image position
@@ -1821,6 +1949,7 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
     p.sl_next_L = l1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
+  bool last39 = false;
   for (int L = l0; L < l1; ++L) {
     bool fresh = (L == 0);
     if (engram_layer(L) && store) {
@@ -1831,7 +1960,14 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
     if (spec) spec_prefill_hidden_pair(L, M0, M1);
     attention_p_pair(L, u0, M0, u1, M1);
-    ffn_p(L, M, M0);
+    if (L == kLayers - 1) {
+      int tr[2], tn = 0;
+      if (sp0) tr[tn++] = M0 - 1;
+      if (sp1) tr[tn++] = M0 + M1 - 1;
+      last39 = ffn_p(L, M, M0, true, tn ? tr : nullptr, tn);
+    } else {
+      ffn_p(L, M, M0);
+    }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!last_slice) {
@@ -1853,7 +1989,7 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
     if (!sps[seg]) continue;
     const int g_last = (seg == 0) ? (M0 - 1) : (M0 + M1 - 1);
     const int owner = g_last / p.rq, loc = g_last % p.rq;
-    const bf16* send_row = p.yraw + (size_t)(rank == owner ? loc : 0) * kDim;
+    const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
     comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
     const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
     const uint64_t n = n_steps;
@@ -1933,11 +2069,17 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
 #endif
     ced_gather_replay(s, P);
   }
+  bool last39 = false;
   for (int L = l0; L < l1; ++L) {
     NVTX_RANGE("rep L%02d", L);
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
     attention_p(L, s, M, at_end, s);
-    ffn_p(L, M, -1, L + 1 < l1);
+    if (L == kLayers - 1) {
+      const int tr = M - 1;
+      last39 = ffn_p(L, M, -1, false, &tr, 1);
+    } else {
+      ffn_p(L, M, -1, L + 1 < l1);
+    }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
   if (!last_slice) {
@@ -1954,8 +2096,11 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   {
     NVTX_RANGE("head");
-    comm::allgather(ch, p.yraw + (size_t)std::max(p.n - 1, 0) * kDim, p.gath, (size_t)kDim * 2, st);
-    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
+    const int owner = (Mh - 1) / p.rq, loc = (Mh - 1) % p.rq;
+    const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim)
+                                           : (last39 ? p.sub : p.yraw + (size_t)std::max(p.n - 1, 0) * kDim);
+    comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
+    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
     const int32_t t = hist[P - 1] < 0 ? 129264 : hist[P - 1];
     next_in(n, 1, P - 1, &t, sp);
     ops::step_in(in_h, in_ctr, fb, in_d, st);

@@ -20,6 +20,7 @@
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 
 #include <cuda.h>
 #include <sys/stat.h>
@@ -2440,7 +2441,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     const __grid_constant__ CUtensorMap tmW2,
     const __grid_constant__ CUtensorMap tmW2_tail,
     comm::DevChannel ch = {}, uint32_t* __restrict__ band_done = nullptr,
-    const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0) {
+    const uint32_t* __restrict__ rs_consumed = nullptr, int rq = 0, int ab_remap = 0, int dmr_flags = 0) {
   constexpr int M_TILE = 128, N_TILE = kBandCols, NS = kP2P, ST = 3;
   uint64_t s0_dmr = 0;
   __shared__ bool sm_last_tile;
@@ -2797,7 +2798,8 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
               a1 = v1;
             }
           } else {
-            const uint64_t rpol = (slot == 5u && is_last_grp) ? pol_ef : pol_el;
+            const bool ef5 = DMR && (comm::kRanks == 8) && (B == 1) && ((dmr_flags & 2) != 0);
+            const uint64_t rpol = (slot == 5u && (is_last_grp || ef5)) ? pol_ef : pol_el;
             a0 = ldg_cg_f4(acc_f4 + lane, rpol);
             a1 = ldg_cg_f4(acc_f4 + lane + 32, rpol);
             a0.x = __fadd_rn(a0.x, v0.x); a0.y = __fadd_rn(a0.y, v0.y);
@@ -2837,9 +2839,12 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
                                  : reinterpret_cast<float4*>(a.y + (size_t)tok * kDimP + col_global);
             stg_cg_f4(out_f4 + lane, a0, pol_ef);
             stg_cg_f4(out_f4 + lane + 32, a1, pol_ef);
-            if (is_last_grp) {
+            const bool discard_all = DMR && (comm::kRanks == 8) && (B == 1) && ((dmr_flags & 1) != 0);
+            if (is_last_grp || discard_all) {
               __syncwarp();
               if (lane < 8) asm volatile("discard.global.L2 [%0], 128;" ::"l"(acc_f4 + lane * 8) : "memory");
+            }
+            if (is_last_grp) {
               if (lane == 0) tickets[(size_t)tok * B + loc] = 0u;
             } else {
               rel_mask |= (1u << rs);
@@ -3634,7 +3639,7 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
                                          get_l3_tmap(a.w.w2, E, 320, kP2P, 2u, 16u, tmW2_tail, 18))
                                       : get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2));
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
-                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int, int);
   static const K ks[2][2][2] = {
       {{k_moe_down_p24a<false, false, false, false>, k_moe_down_p24a<false, true, false, false>},
        {k_moe_down_p24a<true, false, false, false>, k_moe_down_p24a<true, true, false, false>}},
@@ -3669,7 +3674,7 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
     cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
   }
   fn<<<48, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, cb256_0, ncb256, B,
-                                     tmW2, tmW2_tail, comm::DevChannel{}, nullptr, nullptr, 0, 0);
+                                     tmW2, tmW2_tail, comm::DevChannel{}, nullptr, nullptr, 0, 0, 0);
   CUDA_CHECK(cudaGetLastError());
   if (B > 0 && max_persist > 0) {
     attr.accessPolicyWindow.num_bytes = 0;
@@ -3724,6 +3729,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
   // Only real rows need accumulators. The last CTA zeroes padding directly in the MR.
   const size_t band_bytes = (size_t)M * kBandCols * sizeof(float);
   float* band = reinterpret_cast<float*>(take(band_bytes));
+  if (((uintptr_t)band & 127u) != 0u) die("moe_down_p24a_dmr: band %p not 128B aligned", (void*)band);
   uint32_t* tickets = reinterpret_cast<uint32_t*>(take((size_t)M * 4));
   int4* tiles128 = reinterpret_cast<int4*>(take(maxt128 * 16));
   int* ntiles128 = reinterpret_cast<int*>(take(4));
@@ -3754,7 +3760,9 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
                                          get_l3_tmap(a.w.w2, E, 320, kP2P, 2u, 16u, tmW2_tail, 18))
                                       : get_l3_tmap(a.w.w2, E, 320, kP2P, 4u, 16u, tmW2));
   using K = void (*)(MoePArgs, const int4*, const int*, uint32_t*, const uint8_t*, float*, uint32_t*, int, int, int,
-                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int);
+                     CUtensorMap, CUtensorMap, comm::DevChannel, uint32_t*, const uint32_t*, int, int, int);
+  const int dmr_flags =
+      (comm::kRanks == 8) ? ((model::tp8_dmr_discard() ? 1 : 0) | (model::tp8_dmr_ef5() ? 2 : 0)) : 0;
   static const K ks[2][2][2][2] = {
       {{{k_moe_down_p24a<false, false, true, false, false>, k_moe_down_p24a<false, true, true, false, false>},
         {k_moe_down_p24a<true, false, true, false, false>, k_moe_down_p24a<true, true, true, false, false>}},
@@ -3810,7 +3818,7 @@ bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int r
 
   // One persistent W2 grid. The next band's GEMM can overlap the previous reduction.
   fn<<<w2_ctas, 512, kDownP24aSmem, st>>>(a, tiles128, ntiles128, work_ctr, perm_slot, band, tickets, 0, kNBands, 1,
-                                          tmW2, tmW2_tail, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0);
+                                          tmW2, tmW2_tail, ch, band_done, rs_consumed, rq, ab_remap ? 1 : 0, dmr_flags);
   CUDA_CHECK(cudaGetLastError());
 
   if (max_persist > 0) {

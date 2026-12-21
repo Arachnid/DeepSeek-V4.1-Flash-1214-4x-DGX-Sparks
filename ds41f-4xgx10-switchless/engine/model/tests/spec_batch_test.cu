@@ -8,8 +8,10 @@
 #include <cstdio>
 
 #include "model/batch_cost.h"
+#include "model/model.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
+#include "model/v18_flags.h"
 #include "server/copy.h"
 
 using namespace model;
@@ -270,7 +272,37 @@ int main() {
       const uint32_t m16 = batch_allowed_mask(16, kMaxRows, batch_max_step_us(16));
       check(((m16 >> (spec_body(32) + 1)) & 1u) != 0, "batch_cost: TP=8 unlocks Rb=32 at S=16", 16);
       check(((m16 >> (spec_body(40) + 1)) & 1u) != 0, "batch_cost: TP=8 unlocks Rb=40 at S=16", 16);
+      // v18 dynamic qualification check: before moe_init() publishes target64 cap, tp8_cost_v18 is inactive;
+      // after publishing target64=true (when wide_exact selects moe_rows), Rb=64 unlocks cleanly at S=16.
+      check(sizeof(RankConfig) == 68, "v18: TP=8 RankConfig is 68 bytes", 0);
+      if (!std::getenv("DSGB10_V18") && !std::getenv("DSGB10_V17") && !std::getenv("DSGB10_TP8_COST_V18") &&
+          !std::getenv("DSGB10_TP8_COST_V17") && !std::getenv("DSGB10_TP8_DOWN_RG64") &&
+          !std::getenv("DSGB10_TP8_DOWN_RG56") && !std::getenv("DSGB10_DOWN_RG32") &&
+          !std::getenv("DSGB10_DOWN_GEOM")) {
+        check(!tp8_cost_v18(), "v18: cost_v18 inactive before compact64 cap publish", 0);
+        const uint32_t fp_before = batch_cost_fingerprint();
+        tp8_v18_publish_moe_caps(true, true, true);
+        if (tp8_wide_exact_moe_rows()) {
+          check(tp8_cost_v18(), "v18: cost_v18 active after compact64 cap publish + wide_exact=95", 0);
+          check((v18_config_flags() & (1u << 9)) != 0, "v18: v18_flags bit 9 set after cap publish", 0);
+          check(batch_cost_fingerprint() != fp_before, "v18: fingerprint changes when Rb=64 refit activates", 0);
+          const uint32_t m16_v18 = batch_allowed_mask(16, kMaxRows, batch_max_step_us(16));
+          check(((m16_v18 >> (spec_body(64) + 1)) & 1u) != 0, "v18: TP=8 unlocks Rb=64 at S=16", 16);
+          for (int S = 1; S <= kMaxSess; ++S) {
+            const uint32_t* row = batch_cost_row(S);
+            for (int b = 2; b < kBatchCostBuckets; ++b)
+              check(row[b] >= row[b - 1] && row[b] > 0, "v18: monotonic positive row", S * 100 + b);
+          }
+        } else {
+          check(!tp8_cost_v18(), "v18: cost_v18 stays inactive when wide_exact does not select moe_rows", 0);
+          check((v18_config_flags() & (1u << 6)) != 0, "v18: target64 bit 6 set after cap publish", 0);
+        }
+        tp8_v18_cap_bits().store(0u, std::memory_order_release);
+      }
     } else {
+      check(sizeof(RankConfig) == 64, "v18: TP=4 RankConfig stays 64 bytes", 0);
+      check(v18_config_flags() == 0u, "v18: TP=4 v18_config_flags == 0", 0);
+      check(!tp8_cost_v18(), "v18: TP=4 cost_v18 always false", 0);
       check(!batch_tp8_cost_on(), "batch_cost: TP=4 retains V7 table", 0);
       check(batch_wide_min_sessions() == 6, "batch_cost: TP=4 default WIDE_S == 6", 0);
     }
