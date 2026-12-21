@@ -200,6 +200,12 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   static const bool want_toa = !std::getenv("DSGB10_PF_TOA") || std::atoi(std::getenv("DSGB10_PF_TOA")) != 0;
   if (want_toa && opt.n_layers >= 20) {
     uint64_t f_loc[2] = {(uint64_t)free1, 0};
+    // Reuse the spare word in the TOA vote. A disabled or older rank votes
+    // zero, so all ranks keep the full KV gather in that case.
+    if constexpr (kRanks == 8) {
+      const char* v = std::getenv("DSGB10_PF_SWA_BOUNDARY_AG");
+      f_loc[1] = !v || std::atoi(v) != 0;
+    }
     uint64_t f_all[kRanks][2] = {};
     CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, f_loc, 16, cudaMemcpyHostToDevice, st));
     comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
@@ -231,6 +237,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       }
       sync();
       p.toa = true;
+      if constexpr (kRanks == 8) {
+        p.swa_boundary = true;
+        for (const auto& vote : f_all) p.swa_boundary &= vote[1] == 1;
+      }
       size_t free2 = 0;
       CUDA_CHECK(cudaMemGetInfo(&free2, &total));
       if (rank == 0)
@@ -671,8 +681,15 @@ static void rs_join(Prefill& p, cudaStream_t st) {
 
 static bool ab_ffn_on(int M, int Q, size_t ch_cap) {
   static const int on = std::getenv("DSGB10_PF_AB_FFN") ? std::atoi(std::getenv("DSGB10_PF_AB_FFN")) : 1;
-  static const int dmr_on = std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
-  return kRanks == 4 && on && dmr_on && M == kRanks * Q && Q >= 2048 && (Q % 2) == 0 && (size_t)kRanks * Q * 256 * 4 <= ch_cap;
+  static const int dmr_on = [] {
+    const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");
+    if (lb && std::atoi(lb) != 0) return 0;
+    const char* mc = std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
+    if (mc && std::atoi(mc) == 1) return 0;
+    return std::getenv("DSGB10_PF_W2_DMR") ? std::atoi(std::getenv("DSGB10_PF_W2_DMR")) : 1;
+  }();
+  return on && dmr_on && M == kRanks * Q && M >= 8192 && (Q % 2) == 0 && !dsk::moe_prefill_fuses(M) &&
+         (size_t)kRanks * Q * 256 * 4 <= ch_cap;
 }
 
 static bool ab_wob3_on(bool p_toa, int L, int M, int Q, size_t ch_cap, int cap, bool has_wp) {
@@ -761,8 +778,15 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       ag[nag++] = {p.qq + (size_t)r0 * kQLora, p.qq, (size_t)Q * kQLora};
       ag[nag++] = {p.qs + (size_t)r0 * (kQLora / 32), p.qs, (size_t)Q * (kQLora / 32)};
     }
-    ag[nag++] = {lk0 + (size_t)r0 * kHead, lk0, (size_t)Q * kHead};
-    ag[nag++] = {ls0 + (size_t)r0 * (kHead / 32), ls0, (size_t)Q * (kHead / 32)};
+    const int reserved = (local_pair ? 4 : ncomp) + int(fuse_wpf);
+    const int nswa = kRanks == 8 && toa
+        ? p.swa.segments(ag + nag, comm::kMaxAgSegs - nag - reserved, lk0, ls0, r0, Q) : 0;
+    if (nswa) {
+      nag += nswa;
+    } else {
+      ag[nag++] = {lk0 + (size_t)r0 * kHead, lk0, (size_t)Q * kHead};
+      ag[nag++] = {ls0 + (size_t)r0 * (kHead / 32), ls0, (size_t)Q * (kHead / 32)};
+    }
   } else {
     ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
     ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
@@ -1077,12 +1101,14 @@ static const int* pf_rsb() {
   return b;
 }
 
-void Model::Impl::ffn_p(int L, int M, int bos2) {
+void Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram) {
   NVTX_RANGE("ffn L%02d", L);
   const bool prof = pf_prof_on(rank, L, M);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
+  dsk::MoePCfg mc;
+  mc.dmr = dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
   if (ab_ffn_on(M, Q, ch.cap)) {
     const int Qh = Q / 2, Mh = kRanks * Qh;
     auto run_abnd_gate = [&](int h) {
@@ -1115,6 +1141,12 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
       if (w.gate_bias_non_bos && p.a_cur + r0 + off == 0 && Qh > 0)
         dsk::router_topk(p.gl + (size_t)off * kExperts, w.gate_bias, 1, kExperts, ridx_h + (size_t)rank * Qh * kTopK,
                          rwts_h + (size_t)rank * Qh * kTopK, kRouteScale, st);
+      if (w.gate_bias_non_bos && bos2 >= r0 + off && bos2 < r0 + off + Qh) {
+        const int j = bos2 - (r0 + off);
+        dsk::router_topk(p.gl + (size_t)(off + j) * kExperts, w.gate_bias, 1, kExperts,
+                         ridx_h + (size_t)(rank * Qh + j) * kTopK, rwts_h + (size_t)(rank * Qh + j) * kTopK,
+                         kRouteScale, st);
+      }
       if (!img_span.empty() && gb_vl)
         img_runs(p.a_cur + r0 + off, Qh, [&](size_t, int i0, int i1) {
           dsk::router_topk(p.gl + (size_t)(off + i0) * kExperts, gb_vl, i1 - i0, kExperts,
@@ -1186,29 +1218,24 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
     // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)
     cs_after(p, st, 2);
     dsk::moe_shared_slice(p.yq, p.ys, M, Mh, Mh, kExperts, w.moe, p.moe_ws, p.cs);
-    static const bool pf_ldsm_a =
-        !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
-    const bool hq_perm = pf_ldsm_a && dsk::moe_down_p24a_dmr_can(ch, M, Q);
-    dsk::MoePCfg mc;
     mc.phases = 1 | 4;
     mc.side = nullptr;
-    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     rs_join(p, st);  // sh(B) finished long ago during up(M)!
     if (prof) pev_rec(8, st);
     // 4. ONE single FULL-M 1-launch Direct-MR W2 + RS with 4-op ab_remap!
     if (!dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], true,
-                                hq_perm))
+                                mc.hq_perm))
       die("ab_ffn: dmr(M) unexpectedly declined");
     if (prof) pev_rec(9, st);
-    const bool next_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
-    if (next_engram) {
+    const bool next_is_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
+    if (allow_pre_engram && next_is_engram) {
       const int ne = engram_index(L + 1);
       ops::wait_seq(&p.e_done[2 * p.e_last + ne], &p.e_wait[2 * p.e_last + ne], p.cs);
       comm::allgather(ch, p.e_send[p.e_last][ne], p.e_gath, p.e_seg[p.e_last][ne], p.cs);
       p.e_ag_prepped = L + 1;
     }
-    const int nL = L + 1 < kLayers && !next_engram ? L + 1 : -1;
+    const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;
     boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
                p.a_comb);
     if (prof) {
@@ -1224,6 +1251,7 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
     return;
   }
   // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st.
+  if (prof) pev_rec(5, st);
   cs_after(p, st, 0);
   const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
                                {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
@@ -1249,7 +1277,6 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   rs_join(p, st);
   static const bool pf_sh_ov =
       std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
-  dsk::MoePCfg mc;
   if (pf_sh_ov) {
     // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
     mc.phases = 2;
@@ -1267,29 +1294,25 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
   // reduce-scatter by rows (fp32 sums in rank order, rounded to bf16) run as one kernel on the comm
   // stream under the next group's down; for chunks whose combine runs inside the down kernel
   // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
-  static const bool pf_ldsm_a =
-      !std::getenv("DSGB10_PF_LDSM_A") || std::atoi(std::getenv("DSGB10_PF_LDSM_A")) != 0;
-  const bool hq_perm = pf_ldsm_a && dsk::moe_down_p24a_dmr_can(ch, M, Q);
   if (pf_sh_ov) {
     mc.phases = 1 | 4;
     mc.side = nullptr;
-    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     rs_join(p, st);
   } else {
     mc.phases = 1 | 2 | 4;
     mc.side = p.cs;
-    mc.hq_perm = hq_perm;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
     mc.side = nullptr;
   }
   if (prof) pev_rec(7, st);
-  const bool dmr =
-      dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, hq_perm);
+  const bool dmr = mc.dmr &&
+      dsk::moe_down_p24a_dmr(ch, p.moe_ws, M, kExperts, Q, w.moe, p.sub, kDim, st, p.cs, pf_rsb()[1], false, mc.hq_perm);
+  if (mc.hq_perm && !dmr) die("ffn_p: dmr unexpectedly declined after permuted HQ");
   float *p24_ymoe = nullptr, *p24_ysum = nullptr;
   // Standalone TP8 consumes ordinary HQ and emits full FP32 rows. Retain
   // the same ordered RS and final BF16 conversion as the fused path.
-  const bool p24a = !dmr && (kRanks == 4 || !hq_perm) &&
+  const bool p24a = !dmr && (kRanks == 4 || !mc.hq_perm) &&
                     dsk::moe_p24a_out_ptrs(p.moe_ws, M, kExperts, Q, &p24_ymoe, &p24_ysum);
   const bool fuses = !dmr && (dsk::moe_prefill_fuses(M) || p24a);
   float* const ymoe_use = p24a ? p24_ymoe : p.ymoe;
@@ -1336,9 +1359,9 @@ void Model::Impl::ffn_p(int L, int M, int bos2) {
     CUDA_CHECK(cudaEventSynchronize(g_pev[9]));
     auto dt = [&](int a, int b) { float ms = 0; cudaEventElapsedTime(&ms, g_pev[a], g_pev[b]); return ms; };
     std::fprintf(stderr,
-                 "pf_prof L10 M=%d: qkv+ag+idx=%.2f wqb=%.2f attn64=%.2f woa+wob+sum4=%.2f abnd=%.2f "
+                 "pf_prof L%02d M=%d: qkv+ag+idx=%.2f wqb=%.2f attn64=%.2f woa+wob+sum4=%.2f abnd=%.2f "
                  "ffn_ag=%.2f sh+bkt+up=%.2f down+rs=%.2f fbnd=%.2f TOTAL=%.2f ms\n",
-                 M, dt(0, 1), dt(1, 2), dt(2, 3), dt(3, 4), dt(4, 5), dt(5, 6), dt(6, 7), dt(7, 8), dt(8, 9), dt(0, 9));
+                 L, M, dt(0, 1), dt(1, 2), dt(2, 3), dt(3, 4), dt(4, 5), dt(5, 6), dt(6, 7), dt(7, 8), dt(8, 9), dt(0, 9));
   }
 }
 
@@ -1486,6 +1509,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
     }
     p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    // Use the common command, never the rank-local subset with allocated buffers.
+    if (p.swa_boundary) p.swa = SwaGather::plan(a, M, p.rq, snap_pos);
     if (!last_slice) {
       p.sl_active = true;
       p.sl_ced = ced;
@@ -1547,7 +1572,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);  // drafter2: feature dump
     attention_p(L, a, M, snaps);
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
-    ffn_p(L, M);
+    ffn_p(L, M, -1, L + 1 < l1);
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!last_slice) {
@@ -1792,7 +1817,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
     NVTX_RANGE("rep L%02d", L);
     if (spec) spec_prefill_hidden(L, s, M, {});  // DSpark: main_hidden of the replay's rows
     attention_p(L, s, M, at_end, s);
-    ffn_p(L, M);
+    ffn_p(L, M, -1, L + 1 < l1);
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
   if (!last_slice) {

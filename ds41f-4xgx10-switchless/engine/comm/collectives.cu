@@ -12,6 +12,62 @@ namespace {
 constexpr uint32_t kScatterAlign = 16 * kRanks;
 constexpr int kThreads = 1024;  // one 16-byte chunk per thread up to 16 KiB in a single block
 
+// Adapted from knapcio/ds41-fast v0.9.0 (MIT), ds41_ring_copy_vec16_wide.
+// Select at launch (also during graph capture). Neither path changes the wire protocol.
+bool wide_copy() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("DSGB10_RING_WIDE_COPY");
+    return !v || !*v || std::atoi(v) != 0;
+  }();
+  return enabled;
+}
+
+// Preserve the grid-stride owner of every word, including in a short last piece.
+template <bool Wide>
+__device__ __forceinline__ void stage_vectors(uint4* dst, const uint4* in, uint32_t n, uint32_t t, uint32_t stride) {
+  if constexpr (Wide) {
+    for (; t + 3 * stride < n; t += 4 * stride) {
+      uint4 v[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] = in[t + i * stride];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst[t + i * stride] = v[i];
+    }
+  }
+  for (; t < n; t += stride) dst[t] = in[t];
+}
+
+// A small gather often has just one vector per thread per rank. Issue independent
+// cache-volatile reads across ranks after wait_all, then store in the same rank layout.
+// The rounded fp32 -> bf16 gather retains its original 8-byte units.
+template <class Vec>
+__device__ __forceinline__ void gather_word(const DevChannel& ch, uint64_t s, uint32_t i, Vec* dst, size_t pitch) {
+  // Limit live vectors on TP=8 to avoid spilling in the 1024-thread bulk all-reduce.
+  constexpr int width = 4;
+  static_assert(kRanks % width == 0);
+#pragma unroll 1
+  for (int base = 0; base < kRanks; base += width) {
+    Vec v[width];
+#pragma unroll
+    for (int k = 0; k < width; ++k) v[k] = __ldcv(reinterpret_cast<const Vec*>(src(ch, s, base + k)) + i);
+#pragma unroll
+    for (int k = 0; k < width; ++k) dst[(base + k) * pitch] = v[k];
+  }
+}
+
+template <bool Wide, class Vec>
+__device__ __forceinline__ void gather_vectors(const DevChannel& ch, uint64_t s, Vec* dst, size_t pitch,
+                                               uint32_t n, uint32_t t, uint32_t stride) {
+  if constexpr (Wide) {
+    for (uint32_t i = t; i < n; i += stride) gather_word(ch, s, i, dst + i, pitch);
+  } else {
+    for (int k = 0; k < kRanks; ++k) {
+      const Vec* p = reinterpret_cast<const Vec*>(src(ch, s, k));
+      for (uint32_t i = t; i < n; i += stride) dst[k * pitch + i] = __ldcv(p + i);
+    }
+  }
+}
+
 #ifdef DSGB10_COMM_TEST_HOOKS
 // Test only: compiled into ring_test's copy of this library (dsgb10_comm_test) and out of every other build. One
 // block of a pipelined reduce-scatter, all-to-all or multi-buffer all-gather stalls for ns after posting piece
@@ -90,7 +146,7 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_kernel(DevChannel ch,
 // posted as soon as chunk i's all-gather has arrived, and chunk i is copied out while it travels.
 // That posts s + 2 before s + 1 is consumed, which three or more buffer sets allow (ring.h). wait_all's
 // grid barrier keeps blocks in step, so no block overwrites a buffer another block still reads.
-template <bool kBf16>
+template <bool kBf16, bool Wide>
 __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch, const uint4* in, uint4* out, size_t nbytes,
                                                                   uint32_t chunk) {
   static_assert(kSlots >= 3, "the pipelined bulk all-reduce needs three buffer sets");
@@ -103,7 +159,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch,
     const uint32_t chunks = len(i) / 16;
     const uint4* cin = in + i * (chunk / 16);
     uint4* sb = (uint4*)send_buf(ch, s);
-    for (uint32_t j = t0; j < chunks; j += stride) sb[j] = cin[j];
+    stage_vectors<Wide>(sb, cin, chunks, t0, stride);
     post_grid(ch, s, len(i), kOpReduceScatter);
   };
   // reduce this rank's slice of chunk i's reduce-scatter s and post it as all-gather s + 1
@@ -119,10 +175,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch,
   auto gather = [&](size_t i, uint64_t s) {
     const uint32_t qchunks = len(i) / kScatterAlign;
     uint4* cout = out + i * (chunk / 16);
-    for (int k = 0; k < kRanks; k++) {
-      const uint8_t* p = src(ch, s + 1, k);
-      for (uint32_t j = t0; j < qchunks; j += stride) cout[(size_t)k * qchunks + j] = ld_cv16(p + (size_t)j * 16);
-    }
+    gather_vectors<Wide>(ch, s + 1, cout, qchunks, qchunks, t0, stride);
   };
   scatter(0, s0);
   reduce(0, s0);
@@ -138,6 +191,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch,
 
 // allreduce_bulk_kernel<false> with the reduced slice rounded to bf16 before its all-gather (collectives.h:
 // allreduce_bulk_f32_bf16). A 16-byte unit of the fp32 chunk becomes an 8-byte unit of the all-gather and of out.
+template <bool Wide>
 __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevChannel ch, const uint4* in, uint2* out,
                                                                            size_t nbytes, uint32_t chunk) {
   const uint64_t s0 = next_seq(ch);
@@ -148,7 +202,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevCh
     const uint32_t chunks = len(i) / 16;
     const uint4* cin = in + i * (chunk / 16);
     uint4* sb = (uint4*)send_buf(ch, s);
-    for (uint32_t j = t0; j < chunks; j += stride) sb[j] = cin[j];
+    stage_vectors<Wide>(sb, cin, chunks, t0, stride);
     post_grid(ch, s, len(i), kOpReduceScatter);
   };
   auto reduce = [&](size_t i, uint64_t s) {
@@ -167,10 +221,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevCh
   auto gather = [&](size_t i, uint64_t s) {
     const uint32_t qchunks = len(i) / kScatterAlign;
     uint2* cout = out + i * (chunk / 16);
-    for (int k = 0; k < kRanks; k++) {
-      const uint2* p = (const uint2*)src(ch, s + 1, k);
-      for (uint32_t j = t0; j < qchunks; j += stride) cout[(size_t)k * qchunks + j] = __ldcv(p + j);
-    }
+    gather_vectors<Wide>(ch, s + 1, cout, qchunks, qchunks, t0, stride);
   };
   scatter(0, s0);
   reduce(0, s0);
@@ -184,24 +235,23 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevCh
   finish_grid(ch, s0 + 2 * nchunks - 1);
 }
 
+template <bool Wide>
 __global__ void __launch_bounds__(kThreads) allgather_kernel(DevChannel ch, const uint4* in, uint4* out, uint32_t nbytes) {
   const uint64_t s = next_seq(ch);
   uint4* sb = (uint4*)send_buf(ch, s);
   const uint32_t chunks = nbytes / 16;
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
-  for (uint32_t c = t0; c < chunks; c += stride) sb[c] = in[c];
+  stage_vectors<Wide>(sb, in, chunks, t0, stride);
   post_grid(ch, s, nbytes);
   wait_all(ch, s);
-  for (int k = 0; k < kRanks; k++) {
-    const uint8_t* p = src(ch, s, k);
-    for (uint32_t c = t0; c < chunks; c += stride) out[(size_t)k * chunks + c] = ld_cv16(p + (size_t)c * 16);
-  }
+  gather_vectors<Wide>(ch, s, out, chunks, chunks, t0, stride);
   finish_grid(ch, s);
 }
 
 // All-gather of more than cap bytes per rank: chunks of up to cap bytes, pipelined one deep like
 // the bulk all-reduce (chunk j + 1 is posted as soon as chunk j has arrived, and chunk j is copied
 // out while j + 1 travels).
+template <bool Wide>
 __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch, const uint4* in, uint4* out, size_t nbytes,
                                                                   uint32_t chunk) {
   const uint64_t s0 = next_seq(ch);
@@ -212,7 +262,7 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
     const uint32_t chunks = len(j) / 16;
     const uint4* cin = in + j * (chunk / 16);
     uint4* sb = (uint4*)send_buf(ch, s);
-    for (uint32_t i = t0; i < chunks; i += stride) sb[i] = cin[i];
+    stage_vectors<Wide>(sb, cin, chunks, t0, stride);
     post_grid(ch, s, len(j));
   };
   send(0, s0);
@@ -221,11 +271,7 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
     wait_all(ch, s);
     if (j + 1 < nchunks) send(j + 1, s + 1);
     const uint32_t chunks = len(j) / 16;
-    for (int k = 0; k < kRanks; k++) {
-      const uint8_t* p = src(ch, s, k);
-      uint4* o = out + ((size_t)k * nbytes + j * chunk) / 16;
-      for (uint32_t i = t0; i < chunks; i += stride) o[i] = ld_cv16(p + (size_t)i * 16);
-    }
+    gather_vectors<Wide>(ch, s, out + j * (chunk / 16), nbytes / 16, chunks, t0, stride);
   }
   finish_grid(ch, s0 + nchunks - 1);
 }
@@ -304,11 +350,12 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChanne
 struct AgArgs {
   const uint8_t* in[kMaxAgSegs];
   uint8_t* out[kMaxAgSegs];
-  size_t bytes[kMaxAgSegs];
+  size_t out_stride[kMaxAgSegs];
   size_t off[kMaxAgSegs + 1];  // stream offset of each segment; off[nseg] = total
   int nseg;
 };
 
+template <bool Wide>
 __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch, AgArgs a, uint32_t chunk) {
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
@@ -337,12 +384,21 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
     if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
     TEST_STALL(j, nchunks);
     const uint32_t units = len(j) / 16;
-    for (int k = 0; k < kRanks; k++) {
-      const uint8_t* p = src(ch, s, k);
+    if constexpr (Wide) {
       for (uint32_t i = t0; i < units; i += stride) {
         const size_t x = j * chunk + (size_t)i * 16;
         const int g = seg_of(x);
-        *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+        auto* dst = reinterpret_cast<uint4*>(a.out[g] + (x - a.off[g]));
+        gather_word(ch, s, i, dst, a.out_stride[g] / 16);
+      }
+    } else {
+      for (int k = 0; k < kRanks; k++) {
+        const uint8_t* p = src(ch, s, k);
+        for (uint32_t i = t0; i < units; i += stride) {
+          const size_t x = j * chunk + (size_t)i * 16;
+          const int g = seg_of(x);
+          *(uint4*)(a.out[g] + k * a.out_stride[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
+        }
       }
     }
     if (j + 2 < nchunks) copy(j + 2, s + 2);
@@ -545,7 +601,8 @@ void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStr
     die("comm: bulk all-reduce of %zu bytes (a multiple of %u)", bytes, kScatterAlign);
   const uint32_t chunk = ch.cap & ~(kScatterAlign - 1);
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  allreduce_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
+  auto kernel = wide_copy() ? allreduce_bulk_kernel<kBf16, true> : allreduce_bulk_kernel<kBf16, false>;
+  kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -592,10 +649,12 @@ void allreduce_f32(const DevChannel& ch, const float* in, float* out, size_t n, 
 void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, cudaStream_t st) {
   if (nbytes > ch.cap) {
     if (nbytes % 16) die("comm: all-gather of %zu bytes (a multiple of 16)", nbytes);
-    allgather_bulk_kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
+    auto kernel = wide_copy() ? allgather_bulk_kernel<true> : allgather_bulk_kernel<false>;
+    kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
   } else {
     check_size(ch, nbytes);
-    allgather_kernel<<<grid_for(nbytes), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
+    auto kernel = wide_copy() ? allgather_kernel<true> : allgather_kernel<false>;
+    kernel<<<grid_for(nbytes), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -630,7 +689,8 @@ void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat1
   if (bytes % align || !bytes) die("comm: bulk all-reduce to bf16 of %zu bytes (a multiple of %u)", bytes, align);
   const uint32_t chunk = ch.cap & ~(align - 1);
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  allreduce_bulk_f32_bf16_kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
+  auto kernel = wide_copy() ? allreduce_bulk_f32_bf16_kernel<true> : allreduce_bulk_f32_bf16_kernel<false>;
+  kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -665,14 +725,18 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
   a.nseg = nseg;
   for (int g = 0; g < nseg; ++g) {
     if (segs[g].bytes % 16 || !segs[g].bytes) die("comm: all-gather segment of %zu bytes (a multiple of 16)", segs[g].bytes);
-    a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
+    a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out;
+    a.out_stride[g] = segs[g].out_stride ? segs[g].out_stride : segs[g].bytes;
+    if (a.out_stride[g] < segs[g].bytes || a.out_stride[g] % 16)
+      die("comm: invalid all-gather stride %zu for %zu bytes", a.out_stride[g], segs[g].bytes);
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   static const uint32_t ag_cap =
       std::getenv("DSGB10_AG_PIECE") ? (uint32_t)std::strtoul(std::getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
   const uint32_t piece = std::min<uint32_t>(ch.cap, ag_cap ? ag_cap : ch.cap) & ~63u;
-  allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, piece ? piece : (ch.cap & ~63u));
+  auto kernel = wide_copy() ? allgather_multi_kernel<true> : allgather_multi_kernel<false>;
+  kernel<<<blocks, kThreads, 0, st>>>(ch, a, piece ? piece : (ch.cap & ~63u));
   CUDA_CHECK(cudaGetLastError());
 }
 

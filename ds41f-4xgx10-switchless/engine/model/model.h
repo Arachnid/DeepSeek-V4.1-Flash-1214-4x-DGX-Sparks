@@ -53,10 +53,14 @@ struct RankConfig {
   uint32_t channel_cap = 0;
   int32_t pf_segment = 0;
   int32_t verified_publish = 0;
+  uint32_t pf_layout_flags = 0;
+  uint32_t ag_piece = 0;
 };
-static_assert(sizeof(RankConfig) == 52, "RankConfig must have no padding");
+static_assert(sizeof(RankConfig) == 60, "RankConfig must have no padding");
 static_assert(offsetof(RankConfig, pf_segment) == 44, "RankConfig::pf_segment offset");
 static_assert(offsetof(RankConfig, verified_publish) == 48, "RankConfig::verified_publish offset");
+static_assert(offsetof(RankConfig, pf_layout_flags) == 52, "RankConfig::pf_layout_flags offset");
+static_assert(offsetof(RankConfig, ag_piece) == 56, "RankConfig::ag_piece offset");
 RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows);
 int pf_segment();
 int verified_publish();

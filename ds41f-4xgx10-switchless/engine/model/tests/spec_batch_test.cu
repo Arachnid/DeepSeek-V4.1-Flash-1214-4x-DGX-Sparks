@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "model/prefill.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
 
@@ -83,9 +84,66 @@ void check_copy() {
   }
 }
 
+// Exercise the actual in-place gather descriptors without launching a collective.
+// Every remote window read, snapshot and ring writeback must see the same rows
+// as a full gather. Deliberately include positions straddling owner boundaries.
+void check_swa() {
+  using detail::SwaGather;
+  constexpr int a = 137, M = 12288, Q = M / kRanks;
+  if constexpr (kRanks == 4) {
+    check(!SwaGather::plan(a, M, Q, {}).count, "SWA: TP4 unchanged", 0);
+    return;
+  }
+  check(!SwaGather::plan(a, M - 1, Q, {}).count, "SWA: padded tail", 0);
+  check(!SwaGather::plan(a, kRanks * 256, 256, {}).count, "SWA: short owners", 0);
+  check(!SwaGather::plan(a, M, Q, {a + 150, a + 350, a + 550, a + 750, a + 950}).count,
+        "SWA: too many spans", 0);
+  std::vector<uint8_t> kv(M * kHead), sc(M * kHead / 32);
+  auto verify = [&](const std::vector<int>& snaps, int rows) {
+    const auto plan = SwaGather::plan(a, M, Q, snaps);
+    comm::AgSeg ag[comm::kMaxAgSegs];
+    check(plan.count > 0, "SWA: active", rows);
+    check(!plan.segments(ag, 2 * plan.count - 1, kv.data(), sc.data(), 0, Q), "SWA: segment limit", rows);
+    std::vector<bool> seen(M);
+    for (int r = 0; r < kRanks; ++r) {
+      const int n = plan.segments(ag, comm::kMaxAgSegs, kv.data(), sc.data(), r * Q, Q);
+      int sent = 0;
+      for (int i = 0; i < n; i += 2) {
+        const int lo = (static_cast<uint8_t*>(ag[i].out) - kv.data()) / kHead;
+        const int len = ag[i].bytes / kHead;
+        check(lo >= 0 && len > 0 && lo + len <= Q, "SWA: extent", r);
+        if (lo < 0 || len <= 0 || lo + len > Q) return;
+        for (int j = 0; j < 2; ++j) {
+          const auto& seg = ag[i + j];
+          uint8_t* base = j ? sc.data() : kv.data();
+          const size_t width = j ? kHead / 32 : kHead;
+          check(seg.in == base + (r * Q + lo) * width && seg.out == base + lo * width &&
+                seg.bytes == len * width && seg.out_stride == Q * width, "SWA: in-place pitch", r);
+        }
+        for (int t = r * Q + lo; t < r * Q + lo + len; ++t) {
+          check(!seen[t], "SWA: disjoint writes", t);
+          seen[t] = true;
+        }
+        sent += len;
+      }
+      check(sent == rows, "SWA: sent rows", r);
+    }
+    for (int end = Q; end <= M; end += Q)
+      for (int i = end - attn::kRing; i < end; ++i) check(seen[i], "SWA: owner tail", i);
+    for (int pos : snaps)
+      for (int i = std::max(0, pos - a - detail::kSnapRows); i < pos - a; ++i)
+        check(seen[i], "SWA: snapshot", i);
+  };
+  verify({}, 256);
+  verify({a + Q, a + M}, 256);
+  verify({a + 1, a + Q + 50, a + 2 * Q + 130}, 386);
+  verify({a + 1024, a + 2048, a + 3072, a + 4096}, 512);
+}
+
 }  // namespace
 
 int main() {
+  check_swa();
   check_copy();
   constexpr int kIters = 20000;
   for (int it = 0; it < kIters; ++it) {

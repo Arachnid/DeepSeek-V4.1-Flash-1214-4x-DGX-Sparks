@@ -394,7 +394,8 @@ bool check_mesh_hello() {
   for (bool single_rail : {false, true}) {
     const mesh::Hello server{0, 4096, 1, mesh::features(true, single_rail, true)};
     const mesh::Hello legacy{1, 4096, 1, mesh::features(true, single_rail)};
-    if (server.agrees(legacy) || legacy.agrees(server) ||
+    const mesh::Hello v1{1, 4096, 1, uint8_t(legacy.features | (1u << 2))};
+    if (server.agrees(legacy) || legacy.agrees(server) || server.agrees(v1) ||
         !server.agrees({1, 4096, 1, mesh::features(true, single_rail, true)})) return false;
   }
   const mesh::Hello me{0, 4096, 1, 1};
@@ -445,7 +446,9 @@ bool check_mesh_chains() {
   static_assert(sizeof(Flag) == 64 && offsetof(Flag, pad) == 16);
   for (bool enabled : {false, true})
     for (Op op : {kOpAllExchange, kOpReduceScatter})
-      for (uint32_t len : {0u, 1u, 2u, 255u, 256u, 257u, 923u, 924u, 925u, 1023u, 1024u, 1025u, 1u << 20}) {
+      // Include the 1.5 and 2 MiB owner slices of 12 and 16 MiB W2 bands.
+      for (uint32_t len : {0u, 1u, 2u, 255u, 256u, 257u, 923u, 924u, 925u, 1023u, 1024u, 1025u,
+                           1u << 20, 1536u * 256 * 4, 2048u * 256 * 4}) {
         const auto plan = mesh::plan(op, op == kOpReduceScatter ? kRanks * len : len, enabled);
         const bool pair = enabled && len <= 1024;
         const int tails = pair ? 7 : 14;

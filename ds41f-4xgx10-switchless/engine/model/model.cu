@@ -1954,6 +1954,27 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   c.channel_cap = channel_cap;
   c.pf_segment = pf_segment();
   c.verified_publish = verified_publish();
+  auto env_on = [](const char* name) { return !getenv(name) || atoi(getenv(name)) != 0; };
+  const bool cuda_serial = (getenv("CUDA_LAUNCH_BLOCKING") && atoi(getenv("CUDA_LAUNCH_BLOCKING")) != 0) ||
+                           (getenv("CUDA_DEVICE_MAX_CONNECTIONS") && atoi(getenv("CUDA_DEVICE_MAX_CONNECTIONS")) == 1);
+  const bool pf_dmr = !cuda_serial && env_on("DSGB10_PF_W2_DMR");
+  const bool pf_ab_ffn = env_on("DSGB10_PF_AB_FFN");
+  const bool pf_local_pair = env_on("DSGB10_PF_LOCAL_PAIR");
+  const bool pf_idx_stride = env_on("DSGB10_PF_IDX_STRIDE");
+  const bool pf_wpf_fuse = env_on("DSGB10_PF_WPF_FUSE");
+  const bool pf_swa_boundary = comm::kRanks == 8 && env_on("DSGB10_PF_SWA_BOUNDARY_AG");
+  const bool pf_pack_qkv = env_on("DSGB10_PF_PACK_QKV");
+  const bool pf_small = env_on("DSGB10_PF_SMALL");
+  int pf_cgroups = getenv("DSGB10_PF_CGROUPS") ? atoi(getenv("DSGB10_PF_CGROUPS")) : 4;
+  if (pf_cgroups < 1 || kDim % pf_cgroups != 0 || (kDim / pf_cgroups) % 128 != 0) pf_cgroups = 4;
+  c.pf_layout_flags = (uint32_t(pf_dmr) << 0) | (uint32_t(pf_ab_ffn) << 1) | (uint32_t(pf_local_pair) << 2) |
+                      (uint32_t(pf_idx_stride) << 3) | (uint32_t(pf_wpf_fuse) << 4) |
+                      (uint32_t(pf_swa_boundary) << 5) | (uint32_t(pf_pack_qkv) << 6) |
+                      (uint32_t(pf_small) << 7) | (uint32_t(pf_cgroups & 0xff) << 8);
+  const uint32_t ag_cap =
+      getenv("DSGB10_AG_PIECE") ? (uint32_t)strtoul(getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
+  const uint32_t piece = std::min<uint32_t>(channel_cap, ag_cap ? ag_cap : channel_cap) & ~63u;
+  c.ag_piece = piece ? piece : (channel_cap & ~63u);
   return c;
 }
 

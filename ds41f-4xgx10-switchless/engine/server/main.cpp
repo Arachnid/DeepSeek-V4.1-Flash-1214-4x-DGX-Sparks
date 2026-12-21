@@ -696,6 +696,7 @@ int main(int argc, char** argv) {
 #if DSGB10_RANKS == 8
                          !std::getenv("DSGB10_PF_W2_P24A") || std::atoi(std::getenv("DSGB10_PF_W2_P24A")) == 1,
                          !std::getenv("DSGB10_TP8_MOE9") || std::atoi(std::getenv("DSGB10_TP8_MOE9")) != 0,
+                         !std::getenv("DSGB10_PF_W2_DMR") || std::atoi(std::getenv("DSGB10_PF_W2_DMR")) != 0,
 #endif
     };
     int peers[comm::kRanks][std::size(hello)];
@@ -706,21 +707,22 @@ int main(int argc, char** argv) {
     for (int r = 1; r < comm::kRanks; ++r)
       for (size_t i = 2; i < std::size(hello); ++i)
         if (peers[r][i] != peers[0][i]) die("startup: %s configuration mismatch on rank %d",
-                                            i == 2 ? "Engram" : i == 3 ? "P24A" : "MoE9", r);
+                                            i == 2 ? "Engram" : i == 3 ? "P24A" : i == 4 ? "MoE9" : "W2 DMR", r);
     const model::RankConfig my_cfg = model::rank_config(ring.dev().cap, m.spec_batch_rows());
     model::RankConfig all_cfg[comm::kRanks] = {};
     ring.allgather_host(&my_cfg, all_cfg, sizeof my_cfg);
     for (int r = 1; r < comm::kRanks; ++r) {
       if (std::memcmp(&all_cfg[0], &all_cfg[r], sizeof my_cfg) != 0)
-        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d; "
-            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d)",
+        die("rank %d: startup config mismatch vs rank 0 (r0: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u; "
+            "r%d: wide_ar=%d/%d bulk=%d,%d fuse=%d elide=%d dbulk=%d,%d toa=%d wide=%d cap=%u pf_seg=%d vpub=%d pf_flags=0x%x ag_piece=%u)",
             a.rank, all_cfg[0].wide_ar, all_cfg[0].wide_ar2, all_cfg[0].bulk_min_ffn, all_cfg[0].bulk_min_attn,
             all_cfg[0].fuse_mask, all_cfg[0].attn_elide, all_cfg[0].draft_bulk_ffn, all_cfg[0].draft_bulk_attn,
             all_cfg[0].pf_toa, all_cfg[0].wide_rows, all_cfg[0].channel_cap, all_cfg[0].pf_segment,
-            all_cfg[0].verified_publish, r, all_cfg[r].wide_ar, all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn,
-            all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask, all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn,
-            all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa, all_cfg[r].wide_rows, all_cfg[r].channel_cap,
-            all_cfg[r].pf_segment, all_cfg[r].verified_publish);
+            all_cfg[0].verified_publish, all_cfg[0].pf_layout_flags, all_cfg[0].ag_piece, r, all_cfg[r].wide_ar,
+            all_cfg[r].wide_ar2, all_cfg[r].bulk_min_ffn, all_cfg[r].bulk_min_attn, all_cfg[r].fuse_mask,
+            all_cfg[r].attn_elide, all_cfg[r].draft_bulk_ffn, all_cfg[r].draft_bulk_attn, all_cfg[r].pf_toa,
+            all_cfg[r].wide_rows, all_cfg[r].channel_cap, all_cfg[r].pf_segment, all_cfg[r].verified_publish,
+            all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece);
     }
   }
   check_copy_config(ring, a);
