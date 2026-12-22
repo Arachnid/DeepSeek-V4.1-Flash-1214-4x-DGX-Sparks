@@ -127,9 +127,20 @@ For three Sparks connected directly with three 200G QSFP56 cables in a full-mesh
 ```bash
 cp ds41f-3xgx10-switchless/fleet/k3-example.conf ~/fleet-tp3.conf
 # Edit ~/fleet-tp3.conf for your three Sparks, convert 3-way weights + Engram shards, then:
-./start-tp3.sh dry-run
-./start-tp3.sh                  # start | restart | status | stop [--forget] | forget
+./start-tp3.sh dry-run           # preview plan (falls back to k3-example.conf if ~/fleet-tp3.conf is absent)
+./start-tp3.sh                   # build if needed, check 3 ranks, start K3 + Vision + smoke test
+./start-tp3.sh restart           # restart with current settings
+./start-tp3.sh status            # check K3 service status
+./start-tp3.sh stop [--forget]   # stop Vision + all 3 ranks (optionally clear kept sessions)
+./start-tp3.sh forget            # clear kept sessions while stopped
 ```
+
+What `./start-tp3.sh` handles automatically:
+
+- Defaults `FLEET_FILE` to `~/fleet-tp3.conf` (ignoring a TP=4 `~/fleet.conf` in `scripts/local.sh`) and rejects unedited example placeholders before launch.
+- Auto-builds `ds41f-3xgx10-switchless/engine/build/server/dsgb10_rank` and the shared Rust `dsfront` binary if missing or `REBUILD=1`.
+- Verifies `kho=off`, `rank{0..2}.dsw`, `engram-l{1,14}-r{0..2}of3.bin`, and `engram_hashmap.bin` across all three nodes.
+- Configures the verified K3 defaults (`--max-ctx 1048576 --slots 16 --kv-blocks 32 --session-gib 0.5 --weave-rows 7680 --ring-cap 8 --engram-cache 512 --disk-gib 32 --setenv DSGB10_DRAFT1=4 --setenv DSGB10_COMPACT_SCALES=1`, all overridable via environment variables such as `KV_BLOCKS`, `SLOTS`, `SESSION_GIB`, `WEAVE_ROWS`, `ENGINE_EXTRA_ARGS`), starts/stops Vision when `VISION=1`, and runs the OpenAI/Anthropic/`/metrics` smoke test.
 
 ## Using with Claude Code
 
