@@ -2,6 +2,24 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.7 (2026-12-23)
+
+- **Multi-topology cluster support (TP=8 & TP=3):**
+  - Added native 8-Spark switched TP=8 engine (`DSGB10_RANKS=8`, dual-rail switch mesh, `start-tp8.sh`, 16 full slots, RAM-preloaded Engram shards, rank-sized Direct-MR W2, TMA `PF_UP96`, `AB_FFN`/`AB_WOB3` overlap, and automatic TP=4/TP=8 detection in `stop.sh`).
+  - Added native 3-Spark full-mesh TP=3 engine under `ds41f-3xgx10-switchless/` (PR #44, `@aleka07`).
+- **Strictly lossless performance (TP=8 & TP=4 v16–v19 + `ds41-fast` v0.9.0 ports):**
+  - TP=8 & TP=4 lossless optimizations: generalized fused RS, wide AR race fix, exact sampling recovery, packed-288 / compact56 / unified compact64 W2 (`Target+DraftTop3`) + `Rb=64` refit, CED A2A, small-M `up9` & local `WO_B`, TOA transpose, L39 compaction, DMR all-band L2 discard, P95 Gumbel MLP, `m16` small-M MoE, `PF_AB_4K` + `WO_K0=1` + `DMR_RSB=4`, ragged `AB`/`SWA`, sort4 384-expert router, and 4-vector ring staging pipeline.
+  - Strictly lossless Phase 1/2 engine wins: pipelined 2-hop host broadcasts, inline RC verbs with thread-domain proxy chains, exact E2M1 half-pair sparse attention decode, fused long-prefill scans, solo Engram prefetching, opt-in per-session self-copy, and dead BF16 attention store skipping.
+- **Reliability, Direct-MR, Vision, & frontend fixes:**
+  - Restored 3-band Direct-MR prefill with 6 ring slots (`kSlots = 6 >= 2 * kDmrDepth`), explicit NIC CQE completion tracking, and `peers_model` verification, fixing the 120 s step-watchdog hangs across TP=4 and TP=8.
+  - Fixed `pending_replay_serial_` CED replay livelock (PR #57), `whole()` concurrent-image prefill slowdown (PR #53), odd local-pair `Session::clo` rewinds (PR #48), and scaled CED `weave::slice_end()` boundaries (PR #47).
+  - Fixed cold-vs-warm prefill divergence under `DSGB10_REUSE_EXACT >= 2` by defaulting `DSGB10_PF_WOA_FP8` off and hashing both flags into `run_id()` (Issue #42).
+  - Added `Session::img_spans` image-prefix hash clamping & `DSGB10S2` restart persistence (upstream PR #52), `state_unspill()` page-for-snapshot exchange under memory pressure (upstream PR #21), remote `VISION_HOST` SSH detach fix (Issue #41), and Vision encoder startup warm-up + listen queue 64 (PR #18, Issue #33).
+  - Fixed `LoopGuard` false tool-call aborts and raw DSML leaks (`check_in_tool()` + explicit error on incomplete tool abort, upstream Issue #35), added omitted `string=` DSML parameter inference, and attached trailing `<system-reminder>` blocks to `tool_result` on Anthropic `/v1/messages` (PR #22).
+- **Opt-in memory, power, scheduling, & tooling features:**
+  - Added opt-in `DSGB10_PF_SCRATCH=1` prefill `ScratchArena` (~1.37 GiB/rank saved, PR #46), opt-in `--kv-pool` shared KV reservations (PR #51), opt-in `LOW_POWER_WAITS=1` WFET host waits (PR #26), opt-in `DSGB10_WHOLE_EXACT_ROWS` (PR #59), and opt-in `DSGB10_FQ_RENORM` (PR #23).
+  - Added host-only `dsw_patch` overlay tool + test suite (upstream PR #60), `model.safetensors.index.json` `weight_map` overlay support (upstream PR #58), per-rank `RANK<r>_NEXT_DEV`/`PREV_DEV` RDMA overrides (upstream PR #57), `fleet-doctor.py` subshell `local.sh` worker resolution (PR #31), and ring scheduling docs (PR #58).
+
 ## v1.6 (2026-12-18)
 
 - **Lossless multi-concurrency decode speed, TTFT reduction, & `C=16` streaming smoothness (`0a1a656`..`e6f8d01`, 5 unattended rounds):**
