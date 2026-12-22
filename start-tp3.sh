@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# Serve DeepSeek-V4.1-Flash-1214 on three DGX Sparks / GB10s connected in a direct 200G
+# ConnectX-7 full-mesh triangle (TP=3, K3 — zero switch, zero 2-hop relay).
+#
+# Uses the native TP=3 engine in ds41f-3xgx10-switchless/ and shares the Rust frontend
+# (dsfront) and Vision side-encoder from ds41f-4xgx10-switchless/.
+#
+# Setup:
+#   1. Copy ds41f-3xgx10-switchless/fleet/k3-example.conf to ~/fleet-tp3.conf and edit
+#      RANK0..RANK2 hostnames, SSH targets, RDMA devices, link IPs, and weight paths.
+#   2. Convert the checkpoint into 3 rank files (rank0.dsw..rank2.dsw) + 3-way Engram shards.
+#   3. Run ./start-tp3.sh (stop TP=4/TP=8 first if sharing hardware).
+#
+# Usage:
+#   DRY_RUN=1 ./start-tp3.sh         Preview the plan (uses k3-example.conf if ~/fleet-tp3.conf is absent)
+#   ./start-tp3.sh dry-run
+#   ./start-tp3.sh [start|restart]   Build if needed, verify 3 ranks, and start the K3 service
+#   ./start-tp3.sh status            Show K3 service status
+#   ./start-tp3.sh stop [--forget]   Stop all 3 ranks (and optionally clear kept sessions)
+#   ./start-tp3.sh forget            Clear kept sessions while stopped
+set -euo pipefail
+case "${1:-}" in
+  help|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+  dry-run|--dry-run) export DRY_RUN=1; shift ;;
+esac
+
+ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+K3_DIR="$ROOT_DIR/ds41f-3xgx10-switchless"
+K3_SERVICE_SH="$K3_DIR/engine/server/service.sh"
+K3_EXAMPLE_FLEET="$K3_DIR/fleet/k3-example.conf"
+
+# Preserve explicit caller overrides before load_config reads scripts/local.sh.
+CALLER_FLEET="${FLEET_FILE:-${FLEET:-}}"
+CALLER_SLOTS="${SLOTS:-}"
+CALLER_MAX_CTX="${MAX_CTX:-}"
+
+# shellcheck source=scripts/common.sh
+source "$ROOT_DIR/scripts/common.sh"
+# shellcheck source=scripts/banner.sh
+source "$ROOT_DIR/scripts/banner.sh"
+
+# Load shared defaults (model, tokenizer, port, auth, vision) via config.sh, then switch to TP=3 K3.
+TP_RANKS=4 load_config
+export TP_RANKS=3 FABRIC_MODE=k3-mesh
+
+# Do not let a TP=4 ~/fleet.conf from scripts/local.sh hijack TP=3.
+if [[ -n "$CALLER_FLEET" ]]; then
+  FLEET_FILE="$CALLER_FLEET"
+elif [[ "${DRY_RUN:-0}" == 1 && ! -f "$HOME/fleet-tp3.conf" ]]; then
+  FLEET_FILE="$K3_EXAMPLE_FLEET"
+else
+  FLEET_FILE="$HOME/fleet-tp3.conf"
+fi
+
+# K3 defaults (override via environment variables as needed).
+SLOTS="${CALLER_SLOTS:-16}"
+MAX_CTX="${CALLER_MAX_CTX:-1048576}"
+: "${KV_BLOCKS:=32}"
+: "${SESSION_GIB:=0.5}"
+: "${WEAVE_ROWS:=7680}"
+: "${RING_CAP:=8}"
+: "${ENGRAM_CACHE:=512}"
+: "${DISK_GIB:=32}"
+: "${DRAFT1:=4}"
+: "${COMPACT_SCALES:=1}"
+: "${MIN_AVAIL_GIB:=100}"
+
+ACTION="${1:-start}"
+shift || true
+case "$ACTION" in
+  start|restart|status|stop|forget) ;;
+  *) fail E_USAGE "Unknown argument '$ACTION'. Usage: $0 [start|restart|status|stop [--forget]|forget|dry-run]" ;;
+esac
+
+k3_fleet_get() {
+  local key="$1"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); sub(/[[:blank:]]*(#.*)?$/, ""); print; exit }' "$FLEET_FILE" 2>/dev/null || true
+}
+
+k3_expand_rank_path() {
+  local raw="$1" r="$2"
+  printf '%s\n' "${raw//\{rank\}/$r}"
+}
+
+ensure_k3_fleet_file() {
+  [[ -f "$FLEET_FILE" ]] || fail E_FLEET "TP=3 fleet file not found: $FLEET_FILE. Copy $K3_EXAMPLE_FLEET to ~/fleet-tp3.conf and edit it for your 3 Sparks."
+  local r
+  for r in 0 1 2; do
+    [[ -n "$(k3_fleet_get "RANK${r}_SSH")" ]] || fail E_FLEET "Missing RANK${r}_SSH in $FLEET_FILE."
+  done
+  if [[ "$FLEET_FILE" == "$K3_EXAMPLE_FLEET" ]] || grep -q '^RANK0_SSH=user@10\.0\.0\.10$' "$FLEET_FILE"; then
+    fail E_FLEET "$FLEET_FILE still contains unedited example placeholders (user@10.0.0.10). Copy $K3_EXAMPLE_FLEET to ~/fleet-tp3.conf and configure your 3 nodes."
+  fi
+}
+
+ensure_k3_built() {
+  local bin="${DSGB10_BIN:-$K3_DIR/engine/build/server/dsgb10_rank}"
+  local fbin="${DSGB10_FRONT_BIN:-$ENGINE_DIR/frontend/target/release/dsfront}"
+  if [[ "$REBUILD" == 1 || ! -x "$bin" ]]; then
+    log "Building TP=3 K3 engine (ds41f-3xgx10-switchless/engine/build)..."
+    cmake -S "$K3_DIR/engine" -B "$K3_DIR/engine/build" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$K3_DIR/engine/build" -j"$(nproc)" --target dsgb10_rank dsw_convert dsw_verify dsw_patch
+  fi
+  if [[ "$REBUILD" == 1 || ! -x "$fbin" ]]; then
+    log "Building shared Rust frontend (dsfront)..."
+    cargo build --release --manifest-path "$ENGINE_DIR/frontend/Cargo.toml"
+  fi
+  [[ -x "$bin" ]] || fail E_BUILD "TP=3 engine binary not found at $bin"
+  [[ -x "$fbin" ]] || fail E_BUILD "Frontend binary not found at $fbin"
+}
+
+check_k3_nodes() {
+  local r host wpath hpath epath info
+  for r in 0 1 2; do
+    host=$(k3_fleet_get "RANK${r}_SSH")
+    wpath=$(k3_expand_rank_path "$(k3_fleet_get "RANK${r}_WEIGHTS")" "$r")
+    hpath=$(k3_expand_rank_path "$(k3_fleet_get "RANK${r}_HASHMAP")" "$r")
+    epath=$(k3_expand_rank_path "$(k3_fleet_get "RANK${r}_ENGRAM")" "$r")
+    local cmd
+    cmd="h=\$(hostname -s); kho=\$(grep -o 'kho=off' /proc/cmdline || echo MISSING); \
+w=\$(test -f $wpath && echo ok || echo MISSING); \
+e1=\$(test -f $epath/engram-l1-r${r}of3.bin && echo ok || echo MISSING); \
+e14=\$(test -f $epath/engram-l14-r${r}of3.bin && echo ok || echo MISSING); \
+hm=\$(test -f $hpath && echo ok || echo MISSING); \
+printf '%s kho=%s weights=%s engram=%s/%s hashmap=%s\n' \"\$h\" \"\$kho\" \"\$w\" \"\$e1\" \"\$e14\" \"\$hm\""
+    if [[ "$r" == 0 ]]; then
+      info=$(bash -lc "$cmd") || fail E_SSH "Local rank 0 check failed."
+    else
+      info=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "$cmd") || fail E_SSH "Cannot reach rank $r ($host) over passwordless SSH."
+    fi
+    log "Rank $r ($host): $info"
+    [[ "$info" != *"kho=MISSING"* ]] || fail E_KHO "Rank $r ($host) is missing kho=off in /proc/cmdline."
+    if [[ "$info" == *"MISSING"* ]]; then
+      fail E_WEIGHTS "Rank $r ($host) is missing converted TP=3 weights or 3-way Engram shards ($info). See ds41f-3xgx10-switchless/README.md."
+    fi
+  done
+}
+
+build_k3_service_env() {
+  local addrs
+  addrs=$(detect_listen_addrs)
+
+  local eargs="--max-ctx $MAX_CTX --slots $SLOTS --kv-blocks $KV_BLOCKS --session-gib $SESSION_GIB"
+  eargs+=" --weave-rows $WEAVE_ROWS --ring-cap $RING_CAP --engram-cache $ENGRAM_CACHE --disk-gib $DISK_GIB"
+  eargs+=" --setenv DSGB10_DRAFT1=$DRAFT1"
+  [[ "$COMPACT_SCALES" != 1 ]] || eargs+=" --setenv DSGB10_COMPACT_SCALES=1"
+  if [[ "$OEA" != off && -n "$OEA" ]]; then
+    eargs+=" --setenv DSGB10_OEA=$OEA"
+  else
+    unset DSGB10_OEA || true
+  fi
+  if [[ "$NON_BOS_GUARD" == 1 ]]; then
+    eargs+=" --setenv DSGB10_NON_BOS_GUARD=1"
+  else
+    unset DSGB10_NON_BOS_GUARD || true
+  fi
+  if [[ "$END_EARLY" == 1 ]]; then
+    eargs+=" --setenv DSGB10_END_EARLY=1"
+  else
+    unset DSGB10_END_EARLY || true
+  fi
+  [[ -z "$ENGINE_EXTRA_ARGS" ]] || eargs+=" $ENGINE_EXTRA_ARGS"
+
+  local fargs="--tokenizer $CHECKPOINT_DIR/tokenizer.json --encoding $ENCODING --model-name $MODEL_NAME"
+  fargs+=" --max-tokens $MAX_TOKENS --table-sessions $TABLE_SESSIONS --table-tokens $TABLE_TOKENS"
+  if [[ "$VISION" == 1 ]]; then
+    fargs+=" --vision-addr $(vision_addr) --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"
+  fi
+  [[ "$PREDICTION" != 1 ]] || fargs+=" --prediction"
+  [[ "$THINKING" != 1 ]] || fargs+=" --thinking"
+  [[ -z "$FRONT_EXTRA_ARGS" ]] || fargs+=" $FRONT_EXTRA_ARGS"
+
+  SERVICE_ROOT=$(fleet_service_dir "$FLEET_FILE" "$HOME/dsgb10-k3/service")
+  export FLEET="$FLEET_FILE"
+  export DSGB10_BIN="${DSGB10_BIN:-$K3_DIR/engine/build/server/dsgb10_rank}"
+  export DSGB10_FRONT_BIN="${DSGB10_FRONT_BIN:-$ENGINE_DIR/frontend/target/release/dsfront}"
+  export DSGB10_ADDR="$addrs"
+  export DSGB10_PORT="$PORT"
+  [[ "$PORT" != 8888 ]] || export DSGB10_PROD=1
+  export DSGB10_KEY_FILE="$API_KEY_FILE"
+  export DSGB10_ENGINE_ARGS="$eargs"
+  export DSGB10_FRONT_ARGS="$fargs"
+  export MIN_AVAIL_GIB
+}
+
+# Handle stop/status/forget before banner/build/checks.
+case "$ACTION" in
+  status)
+    [[ -f "$FLEET_FILE" ]] || fail E_FLEET "TP=3 fleet file not found: $FLEET_FILE"
+    SERVICE_ROOT=$(fleet_service_dir "$FLEET_FILE" "$HOME/dsgb10-k3/service")
+    export FLEET="$FLEET_FILE"
+    "$K3_SERVICE_SH" status
+    exit $?
+    ;;
+  stop)
+    [[ -f "$FLEET_FILE" ]] || fail E_FLEET "TP=3 fleet file not found: $FLEET_FILE"
+    SERVICE_ROOT=$(fleet_service_dir "$FLEET_FILE" "$HOME/dsgb10-k3/service")
+    export FLEET="$FLEET_FILE"
+    stop_vision_encoder || true
+    exec "$K3_SERVICE_SH" stop "$@"
+    ;;
+  forget)
+    [[ -f "$FLEET_FILE" ]] || fail E_FLEET "TP=3 fleet file not found: $FLEET_FILE"
+    export FLEET="$FLEET_FILE"
+    exec "$K3_SERVICE_SH" forget "$@"
+    ;;
+esac
+
+banner
+echo ""
+
+build_k3_service_env
+
+if [[ "$DRY_RUN" == 1 ]]; then
+  log "DRY_RUN=1 — no changes made."
+  printf '  TP_RANKS          = 3 (K3 direct full-mesh triangle)\n'
+  printf '  FLEET_FILE        = %s\n' "$FLEET_FILE"
+  printf '  SERVICE_ROOT      = %s\n' "$SERVICE_ROOT"
+  printf '  DSGB10_BIN        = %s\n' "$DSGB10_BIN"
+  printf '  DSGB10_FRONT_BIN  = %s\n' "$DSGB10_FRONT_BIN"
+  for r in 0 1 2; do
+    printf '  RANK%s             = %s (%s | next %s, %s)\n' "$r" \
+      "$(k3_fleet_get "RANK${r}_NAME")" \
+      "$(k3_fleet_get "RANK${r}_SSH")" \
+      "$(k3_fleet_get "RANK${r}_NEXT_IP0")" \
+      "$(k3_fleet_get "RANK${r}_NEXT_IP1")"
+  done
+  printf '  DERISKED          = %s (%s)\n' "$DERISKED" "$HF_REPO"
+  printf '  MODEL_NAME        = %s\n' "$MODEL_NAME"
+  printf '  CHECKPOINT_DIR    = %s\n' "$CHECKPOINT_DIR"
+  printf '  DSGB10_ADDR       = %s\n' "$DSGB10_ADDR"
+  printf '  DSGB10_PORT       = %s\n' "$DSGB10_PORT"
+  printf '  DSGB10_KEY_FILE   = %s\n' "$DSGB10_KEY_FILE"
+  printf '  DSGB10_FRONT_ARGS = %s\n' "$DSGB10_FRONT_ARGS"
+  printf '  DSGB10_ENGINE_ARGS= %s\n' "$DSGB10_ENGINE_ARGS"
+  if [[ "$VISION" == 1 ]]; then
+    printf '  VISION            = %s (%s)\n' "$(vision_addr)" "${VISION_HOST:-rank 0}"
+  fi
+  exit 0
+fi
+
+ensure_k3_fleet_file
+log "Starting TP=3 K3 $MODEL_NAME (DERISKED=$DERISKED, port=$PORT, auth=$API_KEY_FILE, fleet=$FLEET_FILE)..."
+ensure_k3_built
+check_k3_nodes
+check_vision_host
+
+"$K3_SERVICE_SH" "$ACTION"
+start_vision_encoder
+"$K3_SERVICE_SH" status
+
+if [[ "$SKIP_SMOKE" != 1 ]]; then
+  run_smoke_test
+fi
+
+LAN_IP=$(primary_lan_addr)
+log "Ready (TP=3 K3):"
+log "  OpenAI    : http://${LAN_IP}:${PORT}/v1/chat/completions"
+log "  Anthropic : http://${LAN_IP}:${PORT}/v1/messages"
+log "  Metrics   : http://${LAN_IP}:${PORT}/metrics"

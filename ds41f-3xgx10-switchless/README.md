@@ -43,6 +43,17 @@ Convert the official `DeepSeek-V4.1-Flash-1214` checkpoint into 3 rank files (`r
 
 ## Running a K3 cluster
 
+Quick launcher from the repository root (copies/edits `k3-example.conf` to `~/fleet-tp3.conf`, auto-builds if needed, starts Vision if enabled, and runs the smoke test):
+
+```bash
+cp ds41f-3xgx10-switchless/fleet/k3-example.conf ~/fleet-tp3.conf
+# Edit ~/fleet-tp3.conf for your 3 nodes, then:
+./start-tp3.sh dry-run          # preview plan
+./start-tp3.sh                  # start (or restart / status / stop [--forget])
+```
+
+Or invoke `service.sh` directly:
+
 ```bash
 export FLEET=/path/to/your-k3.conf
 export DSGB10_ADDR=127.0.0.1

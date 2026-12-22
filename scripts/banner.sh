@@ -56,6 +56,7 @@ _banner_narrow() {
 
 banner() {
   local ranks="${TP_RANKS:-4}" count=four
+  [[ "$ranks" != 3 ]] || count=three
   [[ "$ranks" != 8 ]] || count=eight
   brand_style
   if [[ -n $AE_RESET ]]; then

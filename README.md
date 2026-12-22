@@ -120,6 +120,17 @@ python3 scripts/fleet-doctor.py --check-ring --ring-fleet ~/fleet.conf --json  #
 
 List `WORKER`, `WORKER2`, and `WORKER3` in physical ring order in `scripts/local.sh`. The [reference ring](ds41f-4xgx10-switchless/docs/ring.md#the-ring) uses netdev MTU `9000` and RDMA `active_mtu` `4096` (consistent smaller sizes also pass). Missing data (e.g. no `ibv_devinfo`) is reported as `UNKNOWN`; `--json` exposes per-rank endpoints under `nodes[].ring`.
 
+### Three Sparks in a direct triangle (TP=3 K3, no switch)
+
+For three Sparks connected directly with three 200G QSFP56 cables in a full-mesh `K3` triangle (zero switch, zero 2-hop relay — see [`ds41f-3xgx10-switchless/README.md`](ds41f-3xgx10-switchless/README.md)):
+
+```bash
+cp ds41f-3xgx10-switchless/fleet/k3-example.conf ~/fleet-tp3.conf
+# Edit ~/fleet-tp3.conf for your three Sparks, convert 3-way weights + Engram shards, then:
+./start-tp3.sh dry-run
+./start-tp3.sh                  # start | restart | status | stop [--forget] | forget
+```
+
 ## Using with Claude Code
 
 ```bash
