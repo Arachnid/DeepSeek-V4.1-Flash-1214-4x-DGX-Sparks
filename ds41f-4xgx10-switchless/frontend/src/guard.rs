@@ -122,6 +122,40 @@ impl LoopGuard {
         }
         None
     }
+
+    /// Relaxed repetition check while generating DSML tool-call arguments: legitimate payloads
+    /// (constant-filled tables, zero arrays, repetitive config/source rows) repeat lines and
+    /// short n-grams, so repeated lines are allowed and cycle/run ceilings are raised while still
+    /// stopping genuine infinite loops.
+    pub fn check_in_tool(&self, ids: &[u32], _tail_text: &str) -> Option<usize> {
+        let n = ids.len();
+        if n == 0 {
+            return None;
+        }
+        let identical = self.identical.saturating_mul(8);
+        if identical > 0 && n >= identical {
+            let last = ids[n - 1];
+            let run = ids.iter().rev().take_while(|&&x| x == last).count();
+            if run >= identical {
+                return Some(n - run + 1);
+            }
+        }
+        if self.ngram > 0 && self.repeats > 0 {
+            let min_reps = self.repeats.saturating_mul(4).max(16);
+            let max_p = self.ngram_max.max(self.ngram).min(n / min_reps);
+            for period in self.ngram..=max_p {
+                let need_reps = min_reps.max((4096 + period - 1) / period);
+                if n < period * need_reps {
+                    continue;
+                }
+                let unit = &ids[n - period..];
+                if (1..need_reps).all(|r| &ids[n - (r + 1) * period..n - r * period] == unit) {
+                    return Some(n - (need_reps - 1) * period);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -158,5 +192,16 @@ mod tests {
         let text = "line that repeats itself\n".repeat(8);
         assert_eq!(g.check(&[1, 2, 3], &text), Some(3));
         assert_eq!(g.check(&[1, 2, 3], &"short\n".repeat(8)), None);
+        // Inside tool arguments, legitimate repetitive tables (e.g. 512 zeros, 16 per line) pass,
+        // while genuine runaway loops still trip.
+        assert_eq!(g.check_in_tool(&[1, 2, 3], &text), None);
+        let row: Vec<u32> = (100..133).collect(); // 33-token line repeated 32 times (~1056 tokens)
+        let table: Vec<u32> = row.iter().cycle().take(33 * 32).cloned().collect();
+        assert!(g.check(&table, "").is_some());
+        assert_eq!(g.check_in_tool(&table, ""), None);
+        assert_eq!(g.check_in_tool(&vec![7; 64], ""), None);
+        assert_eq!(g.check_in_tool(&vec![7; 512], ""), Some(1));
+        let runaway: Vec<u32> = row.iter().cycle().take(33 * 125).cloned().collect();
+        assert!(g.check_in_tool(&runaway, "").is_some());
     }
 }

@@ -392,11 +392,40 @@ pub fn tool_calls_to_openai_format(calls: &[(String, String)]) -> Vec<Value> {
 }
 
 /// encoding.py decode_dsml_to_arguments: rebuild a JSON arguments string from DSML parameters.
+/// Reject float literals that overflow f64 (e.g. `1e400` under serde_json arbitrary_precision,
+/// which pyjson::dumps would emit as nonstandard `Infinity`). Integer literals stay verbatim.
+fn all_finite_json_numbers(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => {
+            let s = n.to_string();
+            !s.contains(['.', 'e', 'E']) || s.parse::<f64>().map_or(false, f64::is_finite)
+        }
+        Value::Array(a) => a.iter().all(all_finite_json_numbers),
+        Value::Object(m) => m.values().all(all_finite_json_numbers),
+        _ => true,
+    }
+}
+
+/// Format a DSML parameter value as JSON.
+/// - `"true"`: JSON string.
+/// - `"false"`: raw JSON text as written by the model.
+/// - `"inferred"` (omitted `string="true|false"`): strict finite RFC 8259 JSON if valid, else JSON string.
+fn format_param_value(flag: &str, value: &str) -> String {
+    match flag {
+        "true" => to_json(&Value::String(value.to_string())),
+        "false" => value.to_string(),
+        _ => match serde_json::from_str::<Value>(value) {
+            Ok(v) if all_finite_json_numbers(&v) => to_json(&v),
+            _ => to_json(&Value::String(value.to_string())),
+        },
+    }
+}
+
 fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     let parts: Vec<String> = args
         .iter()
         .map(|(k, v, is_str)| {
-            let value = if is_str == "true" { to_json(&Value::String(v.clone())) } else { v.clone() };
+            let value = format_param_value(is_str, v);
             format!("{}: {}", to_json(&Value::String(k.clone())), value)
         })
         .collect();
@@ -1153,27 +1182,47 @@ fn match_tool_name(s: &str) -> Option<String> {
     None
 }
 
-/// `^ name="(.*?)" string="(true|false)">(.*?)<$` with DOTALL.
-fn match_param(s: &str) -> Option<(String, String, String)> {
+/// Match a DSML parameter header at the first closing quote of `name="..."`:
+/// - ` name="<pname>" string="(true|false)">` -> `Some((pname, Some(is_str), consumed))`
+/// - ` name="<pname>">` (omitted `string=`)   -> `Some((pname, None, consumed))`
+/// Checking only the first closing quote avoids O(n^2) value rescans during streaming and rejects
+/// malformed multi-attribute headers such as `name="q" string="yes" string="true">`.
+fn match_param_header_kind(s: &str) -> Option<(String, Option<bool>, usize)> {
     let rest = s.strip_prefix(" name=\"")?;
-    let mut from = 0;
-    while let Some(p) = rest[from..].find("\" string=\"") {
-        let name_end = from + p;
-        let after = &rest[name_end + 10..];
-        for flag in ["true", "false"] {
-            if let Some(v) = after.strip_prefix(flag).and_then(|x| x.strip_prefix("\">")) {
-                // lazy value up to a '<' that ends the string (or precedes a final newline)
-                let mut q = 0;
-                while let Some(k) = v[q..].find('<') {
-                    let at = q + k;
-                    if at + 1 == v.len() || (at + 2 == v.len() && v.ends_with('\n')) {
-                        return Some((rest[..name_end].to_string(), flag.to_string(), v[..at].to_string()));
-                    }
-                    q = at + 1;
-                }
-            }
+    let name_end = rest.find('"')?;
+    let after = &rest[name_end..];
+    if after.starts_with("\" string=\"true\">") {
+        let consumed = " name=\"".len() + name_end + "\" string=\"true\">".len();
+        return Some((rest[..name_end].to_string(), Some(true), consumed));
+    }
+    if after.starts_with("\" string=\"false\">") {
+        let consumed = " name=\"".len() + name_end + "\" string=\"false\">".len();
+        return Some((rest[..name_end].to_string(), Some(false), consumed));
+    }
+    if after.starts_with("\">") {
+        let consumed = " name=\"".len() + name_end + "\">".len();
+        return Some((rest[..name_end].to_string(), None, consumed));
+    }
+    None
+}
+
+/// `^ name="(.*?)"(?: string="(true|false)")?>(.*?)<$` with DOTALL.
+fn match_param(s: &str) -> Option<(String, String, String)> {
+    let (pname, kind, consumed) = match_param_header_kind(s)?;
+    let flag = match kind {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "inferred",
+    };
+    let v = &s[consumed..];
+    // lazy value up to a '<' that ends the string (or precedes a final newline)
+    let mut q = 0;
+    while let Some(k) = v[q..].find('<') {
+        let at = q + k;
+        if at + 1 == v.len() || (at + 2 == v.len() && v.ends_with('\n')) {
+            return Some((pname, flag.to_string(), v[..at].to_string()));
         }
-        from = name_end + 1;
+        q = at + 1;
     }
     None
 }
@@ -1291,23 +1340,11 @@ fn json_escape_inner(s: &str) -> String {
     j[1..j.len() - 1].to_string()
 }
 
-/// Match the opening header of a DSML parameter: ` name="<pname>" string="(true|false)">`.
-/// Returns `(pname, is_str, bytes_consumed)` as soon as the header is complete.
+/// Match the opening header of a DSML parameter with an explicit `string="true|false"` flag.
+/// Parameters omitting `string=` return `None` here so they buffer until `PARAM_END` for type inference.
 fn match_param_header(s: &str) -> Option<(String, bool, usize)> {
-    let rest = s.strip_prefix(" name=\"")?;
-    let mut from = 0;
-    while let Some(p) = rest[from..].find("\" string=\"") {
-        let name_end = from + p;
-        let after = &rest[name_end + 10..];
-        for (flag, is_str) in [("true", true), ("false", false)] {
-            if after.starts_with(flag) && after[flag.len()..].starts_with("\">") {
-                let consumed = " name=\"".len() + name_end + 10 + flag.len() + 2;
-                return Some((rest[..name_end].to_string(), is_str, consumed));
-            }
-        }
-        from = name_end + 1;
-    }
-    None
+    let (pname, kind, consumed) = match_param_header_kind(s)?;
+    kind.map(|is_str| (pname, is_str, consumed))
 }
 
 /// What the model has said so far, split the way the API reports it.
@@ -1385,6 +1422,7 @@ pub struct StreamParser {
     auth_eos: Vec<usize>,
     auth_dsml: Vec<usize>,
     pub saw_eos: bool,
+    incomplete_tool: bool,
 }
 
 impl StreamParser {
@@ -1435,7 +1473,18 @@ impl StreamParser {
             auth_eos: Vec::new(),
             auth_dsml: Vec::new(),
             saw_eos: false,
+            incomplete_tool: false,
         }
+    }
+
+    /// True while parsing inside a DSML tool-call block (after the block-start marker).
+    pub fn in_tool_block(&self) -> bool {
+        matches!(self.phase, Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam)
+    }
+
+    /// True after `finish()` if generation ended inside an incomplete DSML tool invocation.
+    pub fn had_incomplete_tool_call(&self) -> bool {
+        self.incomplete_tool
     }
 
     pub fn tool_calls_seen(&self) -> usize {
@@ -1481,6 +1530,7 @@ impl StreamParser {
                     // Truncated mid-invocation (e.g. max_tokens): flush any un-emitted string tail
                     // without fabricating a closing `"` / `}` or incrementing `self.calls`, so
                     // finish_reason stays `"length"` instead of claiming a completed tool call.
+                    self.incomplete_tool = true;
                     if self.streaming_str_param && self.stream_param_pos < rest.len() {
                         let tail = &rest[self.stream_param_pos..];
                         if !tail.is_empty() {
@@ -1494,6 +1544,7 @@ impl StreamParser {
                     // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
                     let raw = self.unparsed(&rest);
                     if !raw.trim().is_empty() && !CALLS_END.starts_with(raw.trim_start_matches(['>', '\n'])) {
+                        self.incomplete_tool = true;
                         out.push(Delta::Content(raw));
                     }
                 }
@@ -1901,7 +1952,7 @@ impl StreamParser {
                                     return;
                                 }
                                 let sep = if self.param_count > 0 { ", " } else { "" };
-                                let val_json = if flag == "true" { to_json(&Value::String(value)) } else { value };
+                                let val_json = format_param_value(&flag, &value);
                                 out.push(Delta::ToolCallArgs(
                                     self.calls,
                                     format!("{sep}{}: {val_json}", to_json(&Value::String(pname.clone()))),
@@ -2248,5 +2299,102 @@ mod tests {
         assert_eq!(reasoning, "thinking about </think> tag");
         assert!(content.contains("<｜DSML｜ calls>"));
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn dsml_omitted_string_attr_whole_and_streamed() {
+        let raw = concat!(
+            "\n\n<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"search_web\">\n",
+            "<｜DSML｜ parameter name=\"__labels__\" string=\"false\">{\"running\": \"Searching\", \"completed\": \"Done\"}</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"query\" string=\"true\">first</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "<｜DSML｜ invoke name=\"search_web\">\n",
+            "<｜DSML｜ parameter name=\"__labels__\">{\"running\": \"Second\", \"completed\": \"Done\"}</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"query\">plain text with \" string=\"true\"> inside</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"count\">8</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"overflow\">1e400</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"nested_overflow\">{\"a\": [1e400]}</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"nan_lit\">NaN</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>",
+        );
+        let full = format!("{raw}{EOS}");
+        let parsed = parse_message_from_completion_text(&full, ThinkingMode::Chat, Encoding::V41_1214).unwrap();
+        assert_eq!(parsed.tool_calls.len(), 2);
+        let want0: Value = serde_json::from_str(&parsed.tool_calls[0].1).unwrap();
+        let want1: Value = serde_json::from_str(&parsed.tool_calls[1].1).unwrap();
+        assert_eq!(want0["__labels__"], json!({"running": "Searching", "completed": "Done"}));
+        assert_eq!(want0["query"], "first");
+        assert_eq!(want1["__labels__"], json!({"running": "Second", "completed": "Done"}));
+        assert_eq!(want1["query"], "plain text with \" string=\"true\"> inside");
+        assert_eq!(want1["count"], json!(8));
+        assert_eq!(want1["overflow"], "1e400");
+        assert_eq!(want1["nested_overflow"], "{\"a\": [1e400]}");
+        assert_eq!(want1["nan_lit"], "NaN");
+
+        // Non-incremental streaming (whole-chunk and char-by-char) must match byte-identically
+        for char_by_char in [false, true] {
+            let mut p = StreamParser::with_tools(ThinkingMode::Chat, true);
+            let mut out = Vec::new();
+            if char_by_char {
+                for ch in full.chars() {
+                    let mut b = [0u8; 4];
+                    p.push(ch.encode_utf8(&mut b), &mut out);
+                }
+            } else {
+                p.push(&full, &mut out);
+            }
+            p.finish(&mut out);
+            let calls: Vec<(String, String)> = out
+                .into_iter()
+                .filter_map(|d| match d {
+                    Delta::ToolCall(_, n, a) => Some((n, a)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, parsed.tool_calls);
+        }
+
+        // Incremental streaming (both whole-chunk and char-by-char) must produce identical JSON args
+        for char_by_char in [false, true] {
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+            let mut out = Vec::new();
+            if char_by_char {
+                for ch in full.chars() {
+                    let mut b = [0u8; 4];
+                    p.push(ch.encode_utf8(&mut b), &mut out);
+                }
+            } else {
+                p.push(&full, &mut out);
+            }
+            p.finish(&mut out);
+            assert_eq!(p.tool_calls_seen(), 2);
+            let mut args = [String::new(), String::new()];
+            for d in out {
+                if let Delta::ToolCallArgs(i, frag) = d {
+                    args[i].push_str(&frag);
+                }
+            }
+            assert_eq!(args[0], parsed.tool_calls[0].1);
+            assert_eq!(args[1], parsed.tool_calls[1].1);
+        }
+
+        // Malformed headers must STILL be rejected even when followed by a valid string="true" param in the same buffer
+        for bad_param in [
+            "<｜DSML｜ parameter name=\"q\" string=\"yes\">3</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"q\" string=\"yes\" string=\"true\">3</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"q\": {\"a\": 1}</｜DSML｜ parameter>\n",
+        ] {
+            let bad = format!(
+                "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n{bad_param}<｜DSML｜ parameter name=\"ok\" string=\"true\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>{EOS}"
+            );
+            assert!(parse_message_from_completion_text(&bad, ThinkingMode::Chat, Encoding::V41_1214).is_err());
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+            let mut out = Vec::new();
+            p.push(&bad, &mut out);
+            p.finish(&mut out);
+            assert_eq!(p.tool_calls_seen(), 0);
+        }
     }
 }

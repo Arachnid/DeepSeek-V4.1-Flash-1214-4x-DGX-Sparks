@@ -812,7 +812,14 @@ struct Store::Impl {
         submit_reads();
         continue;
       }
-      if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
+      if (t - last < spin_ns) {  // spin: lowest latency for the next request or completion
+        // DSGB10_ENGRAM_YIELD=1 (low-power waits, server/main.cpp): each round of the spin (cfg.spin_us, 1 s by default,
+        // so under any traffic the worker never sleeps) waits in sched_yield(), a WFET wait of at most
+        // DSGB10_YIELD_WFE_NS; unset: the busy poll
+        static const bool spin_yield = getenv("DSGB10_ENGRAM_YIELD") && atoi(getenv("DSGB10_ENGRAM_YIELD")) != 0;
+        if (spin_yield) sched_yield();
+        continue;
+      }
       if (n_inflight_reads) {
         ring->wait_for_events(10);  // periodically recheck stop/clear even on stalled I/O
         ring->poll();

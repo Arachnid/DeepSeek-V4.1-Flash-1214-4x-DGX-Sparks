@@ -36,7 +36,7 @@ load_config() {
     VISION_CACHE_MB VISION_HOST VISION_BIND VISION_REMOTE_DIR VISION_REMOTE_PYTHON
     MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
     MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
-    OEA NON_BOS_GUARD END_EARLY COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
+    OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
     DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
   local -A exported=()
@@ -71,6 +71,55 @@ load_config() {
   RANK_HOSTS=(local "$WORKER" "$WORKER2" "$WORKER3")
   if [[ "$TP_RANKS" == 8 ]]; then
     RANK_HOSTS+=("$WORKER4" "$WORKER5" "$WORKER6" "$WORKER7")
+  fi
+}
+
+fleet_service_dir() {
+  local f="$1" fallback="$2" dir=""
+  if [[ -r "$f" ]]; then
+    dir=$(awk -F= '/^[[:blank:]]*SERVICE_DIR=/ { sub(/[[:blank:]]*(#.*)?$/, "", $2); print $2; exit }' "$f")
+  fi
+  dir="${dir:-$fallback}"
+  case "$dir" in
+    "~") printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s\n' "$HOME/${dir#\~/}" ;;
+    *) printf '%s\n' "$dir" ;;
+  esac
+}
+
+service_dir_active() {
+  local dir="$1" p=""
+  [[ -d "$dir/run" ]] || return 1
+  p=$(cat "$dir/run/supervisor.pid" 2>/dev/null || true)
+  if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null \
+     && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "service.sh _supervise"; then
+    return 0
+  fi
+  [[ -f "$dir/run/rank0.pid" || -f "$dir/run/front.pid" ]]
+}
+
+# Auto-detect an active TP=8 service when TP_RANKS was not explicitly set by the caller.
+detect_active_tp_ranks() {
+  [[ -z "${TP_RANKS:-}" ]] || return 0
+
+  if [[ -n "${FLEET_FILE:-}" && -r "$FLEET_FILE" ]] && grep -q '^RANK7_SSH=' "$FLEET_FILE"; then
+    export TP_RANKS=8 FABRIC_MODE=switch
+    return 0
+  fi
+
+  if [[ -n "${DSGB10_HOME:-}" ]] && service_dir_active "$DSGB10_HOME" \
+     && grep -q '^RANK7_SSH=' "$DSGB10_HOME/bin/fleet.conf" 2>/dev/null; then
+    export TP_RANKS=8 FABRIC_MODE=switch
+    return 0
+  fi
+
+  local tp4_dir tp8_dir
+  tp4_dir=$(fleet_service_dir "${FLEET_FILE:-$HOME/fleet.conf}" "$HOME/dsgb10/service")
+  tp8_dir=$(fleet_service_dir "$HOME/fleet-tp8.conf" "$HOME/dsgb10/service-tp8")
+  if [[ "$tp8_dir" != "$tp4_dir" ]] && ! service_dir_active "$tp4_dir" && service_dir_active "$tp8_dir"; then
+    export TP_RANKS=8 FABRIC_MODE=switch
+    log "Detected active TP=8 service in $tp8_dir."
+    return 0
   fi
 }
 
@@ -567,6 +616,10 @@ build_service_env() {
     eargs+=" --setenv DSGB10_END_EARLY=1"
   else
     unset DSGB10_END_EARLY || true
+  fi
+  if [[ "$LOW_POWER_WAITS" == 1 ]]; then  # the step wait, the ring proxy and the Engram reader wait in WFET (README: Low-power waits)
+    eargs+=" --setenv DSGB10_CUDA_YIELD=1 --setenv DSGB10_WAIT_YIELD=1 --setenv DSGB10_ENGRAM_YIELD=1"
+    eargs+=" --setenv DSGB10_PROXY_YIELD_US=20 --setenv DSGB10_YIELD_WFE_NS=2000"
   fi
   eargs+=" --setenv DSGB10_DRAFT1=5 --setenv DSGB10_WIDE=64 --setenv DSGB10_WIDE_COST=24,2.2,57,1.1"
   eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Stop the DeepSeek-V4.1-Flash-1214 service across all DGX Sparks, archive rank/frontend logs
 # (keeping the newest LOG_KEEP archives), and verify no stray dsgb10_rank or dsfront processes remain.
+# Auto-detects an active TP=8 service when TP_RANKS is not set.
 #
 # Usage:
-#   TP_RANKS=8 ./stop.sh   Stop all eight ranks
-#   ./stop.sh              Graceful stop (keeps sessions for next start)
+#   ./stop.sh              Graceful stop (auto-detects TP=4 or TP=8; keeps sessions for next start)
 #   ./stop.sh --forget     Stop and clear kept sessions on every rank
+#   TP_RANKS=8 ./stop.sh   Explicitly stop/forget all eight ranks
 #   DRY_RUN=1 ./stop.sh    Print plan without stopping
 set -euo pipefail
 case "${1:-}" in
@@ -14,6 +15,7 @@ esac
 
 # shellcheck source=scripts/common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/scripts/common.sh"
+detect_active_tp_ranks
 load_config
 if [[ "$TP_RANKS" == 8 ]]; then
   check_fleet_consistency

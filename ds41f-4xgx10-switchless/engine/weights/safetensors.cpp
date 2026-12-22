@@ -192,7 +192,20 @@ Checkpoint Checkpoint::open(const std::string& dir) {
   std::sort(ck.shards.begin(), ck.shards.end());
   if (ck.shards.empty()) die("no .safetensors files in %s", dir.c_str());
 
+  // When model.safetensors.index.json is present, honor its weight_map so an overlay shard
+  // (e.g. abliterated wo_b) cleanly overrides base shard tensors without duplicate-key aborts.
+  std::unordered_map<std::string, std::string> idx_map;
+  std::string idx_path = dir + "/model.safetensors.index.json";
+  const bool has_idx = ::access(idx_path.c_str(), R_OK) == 0;
+  if (has_idx) {
+    Json idx = Json::parse(read_text(idx_path));
+    const Json* wm = idx.get("weight_map");
+    if (!wm) die("%s has no weight_map", idx_path.c_str());
+    for (auto& [k, v] : wm->obj) idx_map.emplace(k, v.s);
+  }
+
   for (int si = 0; si < (int)ck.shards.size(); si++) {
+    std::string shard_base = ck.shards[si].substr(ck.shards[si].rfind('/') + 1);
     int fd = open_or_die(ck.shards[si], O_RDONLY);
     uint64_t fsz = file_size_of(fd);
     uint64_t hlen = 0;
@@ -207,6 +220,10 @@ Checkpoint Checkpoint::open(const std::string& dir) {
     uint64_t base = 8 + hlen;
     for (auto& [name, v] : h.obj) {
       if (name == "__metadata__") continue;
+      if (has_idx) {
+        auto it = idx_map.find(name);
+        if (it == idx_map.end() || it->second != shard_base) continue;
+      }
       const Json* dt = v.get("dtype");
       const Json* sh = v.get("shape");
       const Json* off = v.get("data_offsets");
@@ -229,19 +246,15 @@ Checkpoint Checkpoint::open(const std::string& dir) {
   }
 
   // the index, when present, must name exactly the tensors found and put each in its shard
-  std::string idx_path = dir + "/model.safetensors.index.json";
-  if (::access(idx_path.c_str(), R_OK) == 0) {
-    Json idx = Json::parse(read_text(idx_path));
-    const Json* wm = idx.get("weight_map");
-    if (!wm) die("%s has no weight_map", idx_path.c_str());
-    if (wm->obj.size() != ck.tensors.size())
-      die("index names %zu tensors, shards hold %zu", wm->obj.size(), ck.tensors.size());
-    for (auto& [name, file] : wm->obj) {
+  if (has_idx) {
+    if (idx_map.size() != ck.tensors.size())
+      die("index names %zu tensors, shards hold %zu", idx_map.size(), ck.tensors.size());
+    for (auto& [name, file] : idx_map) {
       auto it = ck.tensors.find(name);
       if (it == ck.tensors.end()) die("index names %s, which no shard holds", name.c_str());
       const std::string& path = ck.shards[it->second.shard];
-      if (path.size() < file.s.size() || path.compare(path.size() - file.s.size(), file.s.size(), file.s) != 0)
-        die("index puts %s in %s, found in %s", name.c_str(), file.s.c_str(), path.c_str());
+      if (path.size() < file.size() || path.compare(path.size() - file.size(), file.size(), file) != 0)
+        die("index puts %s in %s, found in %s", name.c_str(), file.c_str(), path.c_str());
     }
   }
   return ck;

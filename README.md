@@ -160,6 +160,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
+| `ENGINE_EXTRA_ARGS` | empty | Optional [shared KV pool](ds41f-4xgx10-switchless/docs/engine.md#shared-kv-pool) with `--slice 0 --kv-pool 8388608` for 16 slots sharing 8M positions |
 | `MAX_TOKENS` | `262144` | Default and cap for per-request `max_tokens` (`--max-tokens`; prevents `dsfront`'s 32,768 default from silently truncating long thinking replies) |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |
 | `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |
@@ -173,9 +174,30 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `MEMORY_GUARD_{WARN,PROTECT,DRAIN,CRITICAL}_MIB` | `4096`, `3072`, `2048`, `1536` | Guard levels; below `PROTECT` image/video requests get 503, below `DRAIN` all new requests do. Must be in order |
 | `MEMORY_GUARD_HYSTERESIS_MIB`, `MEMORY_GUARD_RECOVER_S` | `512`, `10` | A level is left only above its threshold plus the hysteresis, held for the recover time |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
+| `LOW_POWER_WAITS` | `0` | `1`: the engine's three busy host threads (step wait, ring proxy, Engram reader) wait in WFET between polls instead of spinning: same tokens, ~3 fewer busy cores/rank and cooler CPUs |
 | `NON_BOS_GUARD` | `0` | `1` (opt-in, `DSGB10_NON_BOS_GUARD=1`): masks the 22 BOS-spine MoE experts (19 layers in `L15..L37`, `0.143%` of routed experts) for non-BOS tokens while keeping `pos == 0` untouched to prevent short-prompt/low-entropy stutter & collapse on `DeepSeek-V4.1-Flash-1214` (from [`sglang#58929`](https://github.com/sgl-project/sglang/pull/58929)) |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
 | `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
+
+### Optional ring settings for long prompts and long completions
+
+If several users submit long text jobs together and the last completion determines batch latency, try this on a configured ring with weights in place:
+
+```bash
+VISION=0 ENGINE_EXTRA_ARGS='--weave-ms 8 --weave-rows 2048 --setenv DSGB10_PF_SLICE=6' ./start-switchless.sh
+```
+
+This example replaces any existing `ENGINE_EXTRA_ARGS` for one launch. Merge other required flags before starting. To revert, restart with your usual settings. The shorter decode window and larger prefill chunks keep prefill and decode interleaved. The slice mask clears bit 0 of the engine default (7), disabling layer slicing for short exact text reads while retaining the other two bits.
+
+On one four-Spark ring, all requests in each batch arrived together with distinct ~24.7k-token prompts and 1,024 output tokens each. Times below are seconds from batch start to the last stream closing (one batch per setting and concurrency).
+
+| Concurrent streams | Default | Example |
+|---:|---:|---:|
+| 4 | 46.22 | 32.79 |
+| 8 | 98.69 | 63.51 |
+| 16 | 197.17 | 120.86 |
+
+At 16 streams, median time to first content fell from 107.95 to 46.19 s, but the **first completed request** took 98.65 s instead of 24.28 s. The longest gap between nonempty streamed content chunks grew from 100 to 309 ms. With only 128 output tokens at the same concurrency, both settings took about 74 s per batch. Keep the defaults if early completions or tighter streaming gaps matter most. Measure on your own workload before adopting these settings.
 
 ## Credits
 

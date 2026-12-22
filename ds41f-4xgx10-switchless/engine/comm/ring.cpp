@@ -696,18 +696,18 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
       const std::string dd = std::to_string(d);
 #if DSGB10_RANKS == 8
       Link& owner = I.links[I.first_peer()][d];
-      open_link(owner, F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
+      open_link(owner, me.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
                 I.region.ptr, I.region.size, rd());
       for (int peer = I.first_peer() + 1; peer < kRanks; ++peer)
-        if (peer != I.rank) open_peer(I.links[peer][d], owner, F.next_dev[d].c_str(), rd());
+        if (peer != I.rank) open_peer(I.links[peer][d], owner, me.next_dev[d].c_str(), rd());
 #else
-      open_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
+      open_link(I.to_next[d], me.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
                 I.region.ptr, I.region.size, rd());
-      open_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
+      open_link(I.to_prev[d], me.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
                 I.region.ptr, I.region.size, rd());
       // The opposite rank is reached through the next-facing device: in a switched fleet every peer is on it.
       if (I.direct)
-        open_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
+        open_link(I.to_opp[d], me.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
                   I.region.ptr, I.region.size, rd());
 #endif
     }
@@ -715,11 +715,11 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     for (int d = 0; d < kDomains; d++) {
 #if DSGB10_RANKS == 8
       for (int peer = 0; peer < kRanks; ++peer)
-        if (peer != I.rank) connect_link(I.links[peer][d], F.next_dev[d].c_str());
+        if (peer != I.rank) connect_link(I.links[peer][d], me.next_dev[d].c_str());
 #else
-      connect_link(I.to_next[d], F.next_dev[d].c_str());
-      connect_link(I.to_prev[d], F.prev_dev[d].c_str());
-      if (I.direct) connect_link(I.to_opp[d], F.next_dev[d].c_str());
+      connect_link(I.to_next[d], me.next_dev[d].c_str());
+      connect_link(I.to_prev[d], me.prev_dev[d].c_str());
+      if (I.direct) connect_link(I.to_opp[d], me.next_dev[d].c_str());
 #endif
     }
   }
@@ -1582,7 +1582,15 @@ void Ring::Impl::proxy_loop() {
   uint64_t last_work = now_ns(), last_peers = last_work;
   unsigned rounds = 0;
   bool worked = false;
+  // DSGB10_PROXY_YIELD_US=N > 0 (low-power waits, server/main.cpp): N microseconds after the last round that found
+  // work, every empty round ends in sched_yield(), a short WFET wait (DSGB10_YIELD_WFE_NS); within N us of work the
+  // proxy still spins, so a burst of collectives sees no added latency. Unset or 0: the busy poll.
+  const char* yv = getenv("DSGB10_PROXY_YIELD_US");
+  const uint64_t yield_ns = yv ? (uint64_t)std::max(0, atoi(yv)) * 1000ull : 0;
+  uint64_t last_did = now_ns();
   while (peers::proxy_runs(stop.load(std::memory_order_relaxed))) {
+    const bool worked_before = worked;
+    worked = false;  // this round's own work (low-power waits), folded back below
     {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
@@ -1637,6 +1645,12 @@ void Ring::Impl::proxy_loop() {
       if (direct && poll(to_opp[d])) worked = true;
     }
 #endif
+    const bool did = worked;
+    worked = worked || worked_before;
+    if (yield_ns) {
+      if (did) last_did = now_ns();
+      else if (now_ns() - last_did > yield_ns) sched_yield();
+    }
     if (++rounds >= 1024) {
       rounds = 0;
       const uint64_t t = now_ns();

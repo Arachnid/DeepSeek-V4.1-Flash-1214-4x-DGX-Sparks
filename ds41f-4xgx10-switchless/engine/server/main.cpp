@@ -139,6 +139,78 @@
 #include "server/serve.h"
 #include "weights/loader.h"
 
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+
+// ---- low-power waits (opt-in) -----------------------------------------------------------------------------------
+// Under load three host threads per rank spin at 100 % of a core while the GPU works: the step wait (Model::Impl::wait
+// polls the step's sample word), the ring proxy between collectives (comm/ring.cpp) and the Engram reader
+// (engram/store.cpp). With DSGB10_CUDA_YIELD=1 the CUDA driver yields instead of spinning while it waits on the GPU
+// (cudaDeviceScheduleYield); DSGB10_WAIT_YIELD=1, DSGB10_ENGRAM_YIELD=1 and DSGB10_PROXY_YIELD_US=N make the three
+// loops call sched_yield() between empty polls. Every sched_yield() of this process lands here: with
+// DSGB10_YIELD_WFE_NS=N > 0 it waits in WFET (wait for event with a deadline, FEAT_WFxT on the GB10's cores) for at
+// most N ns, so the core sits clock-gated between polls; every 256th call is still the real system call. Unset, 0, or
+// a CPU without FEAT_WFxT: the plain system call. DSGB10_YIELD_WFE_CONF=FILE: optional live knob.
+namespace lowpower {
+std::atomic<int64_t> ticks{-1};  // -1 = not read yet, 0 = off
+std::atomic<uint64_t> last_reload{0};
+uint64_t frq = 1000000000ull;
+bool ok = false;
+const char* conf = nullptr;
+int64_t ticks_of(long ns) {
+  if (!ok || ns <= 0) return 0;
+  const int64_t t = (int64_t)((uint64_t)ns * frq / 1000000000ull);
+  return t > 0 ? t : 1;
+}
+int64_t init() {  // called again from main() after the --setenv flags are in the environment
+  int64_t t = 0;
+#if defined(__aarch64__)
+  const char* e = getenv("DSGB10_YIELD_WFE_NS");
+  ok = e && (getauxval(AT_HWCAP2) & (1ul << 31)) != 0;  // HWCAP2_WFXT
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+  conf = getenv("DSGB10_YIELD_WFE_CONF");
+  t = ticks_of(e ? atol(e) : 0);
+#endif
+  ticks.store(t, std::memory_order_relaxed);
+  return t;
+}
+void reload() {
+  if (!conf) return;
+  FILE* f = fopen(conf, "r");
+  if (!f) return;
+  long ns;
+  if (fscanf(f, "%ld", &ns) == 1) ticks.store(ticks_of(ns), std::memory_order_relaxed);
+  fclose(f);
+}
+}  // namespace lowpower
+
+extern "C" int sched_yield(void) noexcept {
+  static thread_local unsigned n;
+  int64_t t = lowpower::ticks.load(std::memory_order_relaxed);
+  if (t < 0) t = lowpower::init();
+#if defined(__aarch64__)
+  if (lowpower::ok) {
+    uint64_t now;
+    if ((++n & 0xFFF) == 0 && lowpower::conf) {
+      __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+      uint64_t last = lowpower::last_reload.load(std::memory_order_relaxed);
+      if (now - last > lowpower::frq && lowpower::last_reload.compare_exchange_strong(last, now)) {
+        lowpower::reload();
+        t = lowpower::ticks.load(std::memory_order_relaxed);
+      }
+    }
+    if (t > 0 && (n & 255)) {
+      __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+      const uint64_t dl = now + (uint64_t)t;
+      __asm__ volatile("mov x9, %0\n.inst 0xd5031009" : : "r"(dl) : "x9", "memory");  // wfet x9
+      return 0;
+    }
+  }
+#endif
+  return (int)syscall(SYS_sched_yield);
+}
+// ---- end of the low-power waits ---------------------------------------------------------------------------------
+
 namespace {
 
 using namespace srv;
@@ -303,6 +375,7 @@ struct Args {
   double keep_gib = 0, keep_days = 7;  // kept sessions: written at a planned stop, at most; their age
   int snap_every = 1024, small_rows = 8;
   int slots = 1, slot = 0;
+  int kv_pool = 0;
   int big_slots = 0;  // --big-slots B: slots [0, B) hold --max-ctx, the others --max-ctx / 8 (model::Options::big_slots)  // session slots (model::Options::slots); the golden modes' slot
   int bgraph_bodies = 0;      // DIAGNOSTICS (spec.cu, the batch graph): switch bodies to capture (0: kMaxRows)
   bool bgraph_noif = false;   // DIAGNOSTICS: the entries' accepts without if nodes
@@ -406,6 +479,14 @@ Args parse(int argc, char** argv) {
     else if (s == "--keep-days") a.keep_days = std::atof(val().c_str());
     else if (s == "--snap-every") a.snap_every = std::atoi(val().c_str());
     else if (s == "--slots") a.slots = std::atoi(val().c_str());
+    else if (s == "--kv-pool") {
+      const std::string arg = val();
+      char* end = nullptr;
+      const auto count = std::strtoll(arg.c_str(), &end, 10);
+      if (*end || count <= 0 || count > (1LL << 28))
+        die("--kv-pool needs a positive count of positions");
+      a.kv_pool = (int)count;
+    }
     else if (s == "--big-slots") a.big_slots = std::atoi(val().c_str());
     else if (s == "--bgraph-bodies") a.bgraph_bodies = std::atoi(val().c_str());
     else if (s == "--bgraph-noif") a.bgraph_noif = true;
@@ -477,6 +558,10 @@ Args parse(int argc, char** argv) {
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) die("--slice must be >= 0");
+  if (a.kv_pool && (a.mode != "serve" || a.slice != 0 ||
+                    !model::valid_pool(a.kv_pool, a.max_ctx, a.slots, a.big_slots)))
+    die("--kv-pool needs serve, --slice 0, no mixed slots, max_ctx <= 1M and "
+        "max_ctx <= pool <= slots * max_ctx (both aligned to 2048)");
   if (a.weave_ms < 0 || a.weave_ms > 10000) die("--weave-ms must be 0 (no interleave) to 10000");
   if (a.weave_rows < 0 || (a.weave_rows > 0 && (a.weave_rows < 128 || a.weave_rows > a.prefill_rows)))
     die("--weave-rows must be 0 or between 128 and --prefill-rows (%d)", a.prefill_rows);
@@ -685,8 +770,9 @@ uint64_t run_id(const Args& a) {
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
   h = keepfile::fnv(o, sizeof o, h);
   // Include computation-changing environment settings so switching OEA or exactness invalidates kept KV state.
-  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
-                        "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {
+  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_FQ_RENORM", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
+                        "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE",
+                        "DSGB10_PF_WOA_FP8", "DSGB10_REUSE_EXACT"}) {
     const char* v = std::getenv(k);
     const char tag = v ? 1 : 0;
     h = keepfile::fnv(k, std::strlen(k), h);
@@ -741,9 +827,33 @@ int main(int argc, char** argv) {
   if (!a.no_engram && a.engram_ram) std::printf("; Engram resident shards");
   else if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
   std::printf("\n");
+  // the low-power waits (part 2): their switches are read here, after --setenv, before any CUDA context exists (the
+  // schedule flag only applies to a context made after it)
+  {
+    const int64_t t = lowpower::init();
+    const char* y = getenv("DSGB10_CUDA_YIELD");
+    if (y && atoi(y) != 0) CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleYield));
+    const char* wy = getenv("DSGB10_WAIT_YIELD");
+    const char* ey = getenv("DSGB10_ENGRAM_YIELD");
+    if ((y && atoi(y) != 0) || t > 0 || getenv("DSGB10_PROXY_YIELD_US") || wy || ey)
+      std::printf("rank %d: low-power waits: CUDA %s, sched_yield %s (%s ns%s%s), proxy yield after %s us idle, "
+                  "step wait %s, Engram spin %s\n",
+                  a.rank, (y && atoi(y) != 0) ? "yields while it waits on the GPU" : "spins (stock)",
+                  t > 0 ? "waits in WFET" : (lowpower::ok ? "is the system call" : "is the system call (no WFxT or off)"),
+                  getenv("DSGB10_YIELD_WFE_NS") ? getenv("DSGB10_YIELD_WFE_NS") : "unset",
+                  lowpower::conf ? ", live knob " : "", lowpower::conf ? lowpower::conf : "",
+                  getenv("DSGB10_PROXY_YIELD_US") ? getenv("DSGB10_PROXY_YIELD_US") : "- (stock spin)",
+                  (wy && atoi(wy) != 0) ? "yields" : "spins (stock)", (ey && atoi(ey) != 0) ? "yields" : "spins (stock)");
+  }
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));
+  if (const char* y = getenv("DSGB10_CUDA_YIELD"); y && atoi(y) != 0) {  // low-power waits: what the context got
+    unsigned fl = 0;
+    CUDA_CHECK(cudaGetDeviceFlags(&fl));
+    std::printf("rank %d: low-power waits: CUDA context schedule %s (flags 0x%x)\n", a.rank,
+                (fl & cudaDeviceScheduleMask) == cudaDeviceScheduleYield ? "yield" : "NOT yield", fl);
+  }
   model::Options mo;
   mo.max_ctx = a.max_ctx;
   mo.n_layers = a.layers;
@@ -755,6 +865,7 @@ int main(int argc, char** argv) {
   mo.draft_head4 = a.draft_head4, mo.draft_markov8 = a.draft_markov8;
   mo.tree_probe = !a.tree_probe.empty();
   mo.slots = a.slots;
+  mo.kv_pool = a.kv_pool;
   mo.big_slots = a.big_slots;
   mo.bgraph_bodies = a.bgraph_bodies, mo.bgraph_noif = a.bgraph_noif, mo.bgraph_check = a.bgraph_check;
   mo.l2pf = !a.no_l2pf;

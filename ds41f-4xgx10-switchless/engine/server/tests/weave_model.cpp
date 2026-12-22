@@ -314,7 +314,46 @@ static bool image_turns() {
          !can_interleave(100, false, false) && can_interleave(100, true, false);
 }
 
+// Local-pair prefill chunks skip per-row carry writes; odd rewinds into them must step back to even.
+static bool local_pair_rewind() {
+  using namespace srv::weave;
+  int w = 0, clo = 0;
+  note_prefilled(w, clo, 0, 1024, /*skips_carry=*/true);
+  if (w != 1024 || clo != 1024) return false;
+  if (ring_restart(1024, 1023, 0, clo, w) != 1022) return false;
+  if (ring_restart(1024, 1024, 0, clo, w) != 1024) return false;
+  note_prefilled(w, clo, 1024, 32, /*skips_carry=*/false);
+  if (w != 1056 || clo != 1024) return false;
+  if (ring_restart(1056, 1055, 0, clo, w) != 1055) return false;
+  return true;
+}
+
+// Scaled CED slice boundaries preserve [0,7)[7,15)[15,20) at rows<=512 and skip Engram layers.
+static bool slice_boundaries() {
+  using namespace srv::weave;
+  constexpr uint64_t kMask = (1ull << 1) | (1ull << 14);
+  if (slice_end(true, false, 0, 512, 20, kMask) != 7) return false;
+  if (slice_end(true, false, 7, 512, 20, kMask) != 15) return false;
+  if (slice_end(true, false, 15, 512, 20, kMask) != 20) return false;
+  if (slice_end(true, false, 0, 12288, 20, kMask) != 2) return false;
+  if (slice_end(true, false, 13, 12288, 20, kMask) != 15) return false;
+  if (slice_end(false, true, 20, 128, 40, kMask) != 30) return false;
+  if (slice_end(false, true, 30, 128, 40, kMask) != 40) return false;
+  for (int rows : {1, 64, 512, 2048, 4096, 12288, 16384}) {
+    int l = 0, iters = 0;
+    while (l < 20) {
+      int next = slice_end(true, false, l, rows, 20, kMask);
+      if (next <= l || next > 20 || (next < 20 && ((kMask >> next) & 1u))) return false;
+      l = next;
+      if (++iters > 20) return false;
+    }
+  }
+  return true;
+}
+
 int main() {
+  if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
+  if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
   if (!image_turns()) return std::printf("image restart boundary failed\n"), 1;
   if (!turns()) return std::printf("turns: a turn cut into runs does not end at its tokens\n"), 1;
   if (!ced_boundaries()) return std::printf("ced_boundaries: CED chunking triggered pc.more or out-of-range rows\n"), 1;

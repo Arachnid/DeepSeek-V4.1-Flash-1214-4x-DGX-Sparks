@@ -36,6 +36,7 @@
 #include "kernels/prefill_attn.h"
 #include "dspark/dspark.h"
 #include "model/nvtx.h"
+#include "model/scratch_arena.h"
 #include "model/state.h"
 #include "model/v18_flags.h"
 
@@ -67,49 +68,95 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.f_comb = dalloc<float>((size_t)Q * kHc * kHc);
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
   p.gl = dalloc<float>((size_t)Q * kExperts);
-  p.wpf = dalloc<float>((size_t)Q * kIdxHeads);
-  p.wpf_all = dalloc<float>((size_t)padded * kIdxHeads);
-  p.wpf_s = dalloc<float>((size_t)Q * kIdxHeads);
-  p.iq = dalloc<bf16>((size_t)Q * kIdxQ);
-  p.part = dalloc<bf16>((size_t)padded * kDim);
-  p.qa = dalloc<bf16>((size_t)padded * kQLora);
-  p.kvx = dalloc<bf16>((size_t)padded * kHead);
-  p.qr = dalloc<bf16>((size_t)M * kQLora);
-  p.q = dalloc<bf16>((size_t)M * kQ);
-  p.o = dalloc<bf16>((size_t)M * kQ);
-  p.ckvf = dalloc<float>((size_t)padded * kHead);
-  p.cscf = dalloc<float>((size_t)padded * kHead);
   p.rwts = dalloc<float>((size_t)padded * kTopK);
   p.ymoe = dalloc<float>((size_t)kRanks * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)padded * kDim);
   p.ys = dalloc<uint8_t>((size_t)padded * kDim / 32);
-  p.qq = dalloc<uint8_t>((size_t)padded * kQLora);
-  p.qs = dalloc<uint8_t>((size_t)padded * kQLora / 32);
-  p.qq_s = dalloc<uint8_t>((size_t)Q * kQLora);
-  p.qs_s = dalloc<uint8_t>((size_t)Q * kQLora / 32);
-  p.oq = dalloc<uint8_t>((size_t)padded * kOPart);
-  p.os = dalloc<uint8_t>((size_t)padded * kOPart / 32);
-  p.oqa = dalloc<uint8_t>((size_t)padded * kOPart);
-  p.osa = dalloc<uint8_t>((size_t)padded * kOPart / 32);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
-  p.lin_kv = dalloc<uint8_t>((size_t)(padded + 127) * kHead);
-  p.lin_sc = dalloc<uint8_t>((size_t)(padded + 127) * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
-  p.pos_s = dalloc<int>(Q);
   p.ridx = dalloc<int>((size_t)padded * kTopK);
   p.counters = dalloc<int>(Q);
-  p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
-  for (auto& t : p.topk) t = dalloc<int>((size_t)padded * kIdxTopk);
   p.pool = dalloc<int>((size_t)Q * kPoolBlocks);
-  p.keys = dalloc<uint16_t>(std::max((size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8));
-  p.bkeys = dalloc<uint16_t>((size_t)kIdxBatch * kstride / 8);
-  p.iqf = dalloc<uint8_t>((size_t)Q * kIdxHeads * 64);
-  p.iqsc = dalloc<uint32_t>((size_t)Q * kIdxHeads);
-  p.iqw = dalloc<float>((size_t)Q * kIdxHeads);
-  p.topkey = dalloc<uint16_t>((size_t)Q * kIdxTopk);
-  p.poolkey = dalloc<uint16_t>((size_t)Q * kPoolBlocks);
-  p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
+  // Wave probes overlap two layers' attention and FFN concurrently, so keep buffers separate.
+  const bool scratch_reuse = pf_scratch() != 0 && opt.wave_probe == 0;
+  const size_t topk_elems = (size_t)padded * kIdxTopk;
+  const size_t moe_bytes = dsk::moe_prefill_workspace_bytes(M, kExperts);
+  const auto bind_scratch = [&](detail::ScratchArena& arena) {
+    auto bind = [&]<class T>(T*& ptr, size_t count) { arena.bind(ptr, count, dalloc<T>); };
+    // Phase 1 (attention prep & window): live until WO completes on st and ring_copy joins.
+    bind(p.q, (size_t)M * kQ);
+    bind(p.qa, (size_t)padded * kQLora);
+    bind(p.kvx, (size_t)padded * kHead);
+    bind(p.qr, (size_t)M * kQLora);
+    bind(p.qq, (size_t)padded * kQLora);
+    bind(p.qs, (size_t)padded * kQLora / 32);
+    bind(p.ckvf, (size_t)padded * kHead);
+    bind(p.cscf, (size_t)padded * kHead);
+    bind(p.lin_kv, (size_t)(padded + 127) * kHead);
+    bind(p.lin_sc, (size_t)(padded + 127) * kHead / 32);
+
+    // Phase 2a (indexer): completes and joins st before attention writes O.
+    const size_t idx_mark = arena.mark();
+    bind(p.wpf, (size_t)Q * kIdxHeads);
+    bind(p.wpf_all, (size_t)padded * kIdxHeads);
+    bind(p.wpf_s, (size_t)Q * kIdxHeads);
+    bind(p.iq, (size_t)Q * kIdxQ);
+    bind(p.qq_s, (size_t)Q * kQLora);
+    bind(p.qs_s, (size_t)Q * kQLora / 32);
+    bind(p.pos_s, (size_t)Q);
+    bind(p.iqf, (size_t)Q * kIdxHeads * 64);
+    bind(p.iqsc, (size_t)Q * kIdxHeads);
+    bind(p.iqw, (size_t)Q * kIdxHeads);
+    bind(p.keys, std::max((size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8));
+    bind(p.bkeys, (size_t)kIdxBatch * kstride / 8);
+    bind(p.topk_mine, (size_t)Q * kIdxTopk);
+    bind(p.topkey, (size_t)Q * kIdxTopk);
+    bind(p.poolkey, (size_t)Q * kPoolBlocks);
+    if (scratch_reuse) bind(p.topk_tmp, topk_elems);
+
+    // Phase 2b (attention output & WO projection): disjoint from indexer, joins before MoE.
+    arena.reset(idx_mark);
+    bind(p.o, (size_t)M * kQ);
+    bind(p.part, (size_t)padded * kDim);
+    bind(p.oq, (size_t)padded * kOPart);
+    bind(p.os, (size_t)padded * kOPart / 32);
+    bind(p.oqa, (size_t)padded * kOPart);
+    bind(p.osa, (size_t)padded * kOPart / 32);
+
+    // Phase 3 (Engram): runs on st after prior MoE joins and before attention prep.
+    arena.reset(0);
+    bind(p.e_xq, (size_t)Q * kEngramK);
+    bind(p.e_xs, (size_t)Q * kEngramK / 32);
+    bind(p.e_kv, (size_t)kRanks * Q * kEngramN);
+    bind(p.e_part, (size_t)kRanks * Q * kEngramPartBytes);
+
+    // Phase 4 (MoE workspace): dominates peak and aliases offset 0 once attention/WO joins.
+    arena.reset(0);
+    bind(p.moe_ws, moe_bytes);
+  };
+  detail::ScratchArena arena;
+  uint8_t* backing = nullptr;
+  if (scratch_reuse) {
+    // index_source(L) is monotonically non-decreasing across layers (and yields),
+    // so one live top-k slot suffices while index_p stages gathers in arena topk_tmp.
+    int* topk_live = dalloc<int>(topk_elems);
+    for (auto& t : p.topk) t = topk_live;
+    bind_scratch(arena);
+    backing = dalloc<uint8_t>(arena.peak);
+  } else {
+    for (auto& t : p.topk) t = dalloc<int>(topk_elems);
+    p.topk_tmp = p.topk[kIdxSlots - 1];
+  }
+  arena.begin_bind(backing);
+  bind_scratch(arena);
+  if (backing) {
+    const size_t topk_slot_bytes = detail::ScratchArena::align(topk_elems * sizeof(int));
+    const size_t baseline_bytes = (arena.separate - topk_slot_bytes) + (size_t)kIdxSlots * topk_slot_bytes;
+    const size_t reused_bytes = arena.peak + topk_slot_bytes;
+    std::printf("rank %d: prefill scratch %zu bytes, saved %zu bytes for %d rows\n", rank, arena.peak,
+                baseline_bytes > reused_bytes ? baseline_bytes - reused_bytes : 0, M);
+  }
   {
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
@@ -130,10 +177,6 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.e_done = halloc<uint64_t>(4);
   p.e_wait = halloc<uint64_t>(4);
   p.e_gath = dalloc<uint8_t>(kRanks * seg);
-  p.e_xq = dalloc<uint8_t>((size_t)Q * kEngramK);
-  p.e_xs = dalloc<uint8_t>((size_t)Q * kEngramK / 32);
-  p.e_kv = dalloc<bf16>((size_t)kRanks * Q * kEngramN);
-  p.e_part = dalloc<uint8_t>((size_t)kRanks * Q * kEngramPartBytes);
   p.e_usrc = dalloc<int>((size_t)Q);
   p.e_umap = dalloc<int>((size_t)Q);
   p.e_usrc_h = halloc<int>((size_t)2 * Q);
@@ -597,7 +640,7 @@ void Model::Impl::index_p(int L, int a, int M, bool prepped, bool wpf_ready, boo
       dsk::index_topk_p(q, p.pos_s, ns, ratio, ik, max_scan, idx_b, p.keys, kstride, kIdxTopk, p.topk_mine,
                         p.topkey, nullptr, kPoolBlocks, p.pool, p.poolkey, st, a + rank, kRanks);
     }
-    int* tmp = p.topk[kIdxSlots - 1];  // layer 36's slot is unused during L < 20 encoder chunks
+    int* tmp = p.topk_tmp;
     if (async_ag) {
       CUDA_CHECK(cudaEventRecord(p.ev_grp[0], st));
       CUDA_CHECK(cudaStreamWaitEvent(p.cs, p.ev_grp[0], 0));
@@ -732,8 +775,7 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
   }();
   static const bool pf_attn64 =
       !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
-  static const bool pf_woa_fp8 =
-      !std::getenv("DSGB10_PF_WOA_FP8") || std::atoi(std::getenv("DSGB10_PF_WOA_FP8")) != 0;
+  const bool pf_woa_fp8 = model::pf_woa_fp8();
   static const bool pf_woa_pq =
       !std::getenv("DSGB10_PF_WOA_PQ") || std::atoi(std::getenv("DSGB10_PF_WOA_PQ")) != 0;
   static const bool pf_sum4_fuse =
@@ -791,8 +833,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
   static const bool pf_wpf_fuse = !std::getenv("DSGB10_PF_WPF_FUSE") || std::atoi(std::getenv("DSGB10_PF_WPF_FUSE")) != 0;
   static const bool pf_pack_qkv = !std::getenv("DSGB10_PF_PACK_QKV") || std::atoi(std::getenv("DSGB10_PF_PACK_QKV")) != 0;
-  static const bool pf_local_pair =
-      !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
+  const bool pf_local_pair = model::pf_local_pair();
   const bool fuse_wpf = pf_wpf_fuse && idx_stride && idx_src(L) && L < 20 && !reindex(L) && M >= 512;
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
@@ -800,7 +841,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const bool toa = p.toa && L < 20 && win_lo < 0 && M >= 64;
   const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
   const bool need_q_ag = !toa || (idx_stride && idx_src(L) && M >= 512);
-  const bool local_pair = pf_local_pair && ncomp == 2 && (a & 7) == 0 && (M & 1) == 0 && M >= 64 &&
+  const bool local_pair = ncomp == 2 && model::prefill_uses_local_pair(a, M, pf_local_pair) &&
                           (a / 2 + kRanks * (Q / 2)) <= kvs[kv_slot(L)].cap;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
@@ -953,8 +994,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
           run_local_wqb();
           if (prof) pev_rec(2, st);
         }
-        static const bool pf_woa_fp8 =
-            !std::getenv("DSGB10_PF_WOA_FP8") || std::atoi(std::getenv("DSGB10_PF_WOA_FP8")) != 0;
+        const bool pf_woa_fp8 = model::pf_woa_fp8();
         static const bool pf_woa_pq =
             !std::getenv("DSGB10_PF_WOA_PQ") || std::atoi(std::getenv("DSGB10_PF_WOA_PQ")) != 0;
         const bool attn_fp8 = !plan.legacy_wo && pf_woa_fp8 && pf_woa_pq && n >= 256;
@@ -1094,8 +1134,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   }
 }
 
-void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
+void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   NVTX_RANGE("attn_pair L%02d", L);
+  const int u0 = unit_of[s0], u1 = unit_of[s1];
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
@@ -1128,8 +1169,8 @@ void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
   attn::kv_write(U(p.kvx) + (size_t)M0 * kHead, U(w.kv_norm), p.pos + M0, tab, win1, nullptr, M1, p.cs);
   if (ncomp) {
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    const KvSrc k0 = kvs0[kv_slot(L)].at(u0);
-    const KvSrc k1 = kvs0[kv_slot(L)].at(u1);
+    const KvSrc k0 = slot_kv(s0, kv_slot(L));
+    const KvSrc k1 = slot_kv(s1, kv_slot(L));
     dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M0, cw, attn::CompressorCarry{k0.carry_kv, k0.carry_sc}, rope_yarn,
                            k0.compressed(), k0.keys(), p.cs);
     dsk::compressor_emit_p(p.ckvf + (size_t)M0 * kHead, p.cscf + (size_t)M0 * kHead, p.pos + M0, M1, cw,
@@ -1146,8 +1187,8 @@ void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
   }
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
-  const attn::Compressed ckv0 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs0[kv_slot(kv_source(L))].at(u0).compressed();
-  const attn::Compressed ckv1 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs0[kv_slot(kv_source(L))].at(u1).compressed();
+  const attn::Compressed ckv0 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s0, kv_slot(kv_source(L))).compressed();
+  const attn::Compressed ckv1 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s1, kv_slot(kv_source(L))).compressed();
   dsk::sparse_attn_p(U(p.q), p.pos, M0, tab, win0, ckv0, tk, kmax, w.sink, U(p.o), st, 0);
   dsk::sparse_attn_p(U(p.q) + (size_t)M0 * kQ, p.pos + M0, M1, tab, win1, ckv1,
                      tk ? tk + (size_t)M0 * kIdxTopk : nullptr, kmax, w.sink, U(p.o) + (size_t)M0 * kQ, st, 0);
@@ -1337,8 +1378,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
       const PLayer& g = p.pl[L];
       const int off = h * Qh;
       const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
-      static const bool pf_woa_fp8 =
-          !std::getenv("DSGB10_PF_WOA_FP8") || std::atoi(std::getenv("DSGB10_PF_WOA_FP8")) != 0;
+      const bool pf_woa_fp8 = model::pf_woa_fp8();
       for (int k = 0; k < kRanks; ++k) {
         const bf16* ok = p.o + ((size_t)k * n + off) * kQ;
         if (pf_woa_fp8 && Qh >= 256)
@@ -1599,9 +1639,7 @@ void Model::Impl::ced_project(int a, int M) {
   const LayerW& w = lw[L];
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-  static const bool pf_local_pair =
-      !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
-  const bool local_emit = pf_local_pair && (a & 3) == 0 && M >= 64 && (a + kRanks * p.rq) <= k.cap;
+  const bool local_emit = model::pf_local_pair() && (a & 3) == 0 && M >= 64 && (a + kRanks * p.rq) <= k.cap;
   if (p.n > 0) {
     dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
@@ -1958,7 +1996,7 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
     if (fresh && p.n > 0)
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
     if (spec) spec_prefill_hidden_pair(L, M0, M1);
-    attention_p_pair(L, u0, M0, u1, M1);
+    attention_p_pair(L, s0, M0, s1, M1);
     if (L == kLayers - 1) {
       int tr[2], tn = 0;
       if (sp0) tr[tn++] = M0 - 1;

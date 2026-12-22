@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
                                                           int E, int M, int* __restrict__ idx, float* __restrict__ wts,
                                                           float route_scale, int k0, int kp, const int* sess,
                                                           const int* rows, const float* __restrict__ bias_bos,
-                                                          const int32_t* __restrict__ pos) {
+                                                          const int32_t* __restrict__ pos, float renorm_alpha) {
   __shared__ uint32_t cmask[16];
   const int tid = threadIdx.x, lane = tid & 31;
   pdl_launch_dependents();
@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
     const float* b = (bias_bos && pos && pos[r] == 0) ? bias_bos : bias;
     int id;
     float w;
-    if (multi) router_row_oea(logits + (size_t)r * E, b, E, route_scale, cmask, k0, kp, id, w);
+    if (multi) router_row_oea(logits + (size_t)r * E, b, E, route_scale, cmask, k0, kp, id, w, renorm_alpha);
     else router_row(logits + (size_t)r * E, b, E, route_scale, id, w);  // exact: one session's rows: router_topk's
     if (lane < kTopK) idx[r * kTopK + lane] = id, wts[r * kTopK + lane] = w;
   }
@@ -251,8 +251,9 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* 
                      int kp, cudaStream_t st, const int* sess, const int* rows, const float* bias_bos,
                      const int32_t* pos) {
   if (M < 1 || E < 1 || E > 512 || k0 < 1 || k0 >= kTopK || kp < kTopK || kp > 16) die("router_topk_oea: E=%d k0=%d kp=%d", E, k0, kp);
+  static const float fq_alpha = getenv("DSGB10_FQ_RENORM") ? (float)atof(getenv("DSGB10_FQ_RENORM")) : 1.f;
   launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp, sess,
-             rows, bias_bos, pos);
+             rows, bias_bos, pos, fq_alpha);
 }
 
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,

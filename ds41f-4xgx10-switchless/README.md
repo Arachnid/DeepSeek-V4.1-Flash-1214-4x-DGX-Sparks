@@ -345,6 +345,27 @@ the speculative batches whose last request pauses "to go on alone" and the copy 
 the decode speed. For the copy-draft hang alone, `--setenv DSGB10_COPY=0` is the narrower workaround:
 it turns off only the copy steps and keeps the speculative drafts and their decode speed.
 
+## Low-power waits
+
+Under load, three host threads on every rank spin at 100 % of a core while the GPU does the work: the step wait
+(`Model::Impl::wait` polls the step's sample word), the ring proxy between collectives (`Ring::Impl::proxy_loop`) and
+the Engram reader (`Store::Impl::run`, which spins up to 1 s after its last work).
+
+`LOW_POWER_WAITS=1` (in `../scripts/local.sh`; off by default) makes all three wait between empty polls instead:
+
+| Switch (`--setenv`) | What waits |
+|---|---|
+| `DSGB10_CUDA_YIELD=1` | the CUDA driver's own waits on the GPU (`cudaDeviceScheduleYield`, set before the context exists) |
+| `DSGB10_WAIT_YIELD=1` | the step wait, between polls of the sample word |
+| `DSGB10_ENGRAM_YIELD=1` | the Engram reader, inside its spin window |
+| `DSGB10_PROXY_YIELD_US=20` | the ring proxy, once 20 µs have passed without work (within a burst of collectives it still spins) |
+| `DSGB10_YIELD_WFE_NS=2000` | every `sched_yield()` of the process is a WFET wait (wait for event, with a deadline) of at most 2 µs |
+
+The waits go through `sched_yield()`, exported from `dsgb10_rank` so the CUDA driver library's calls land there too.
+With `DSGB10_YIELD_WFE_NS` set and FEAT_WFxT present (GB10 cores have it), a call waits in WFET (clock-gated until
+deadline or event; every 256th call is still the real syscall). Unset, `0`, or without WFxT: the plain syscall.
+`DSGB10_YIELD_WFE_CONF=FILE` is an optional live knob. With every switch unset the engine is unchanged.
+
 ## Status
 
 The rows are in the order the work was done, and each gives its figures as they were measured then, so

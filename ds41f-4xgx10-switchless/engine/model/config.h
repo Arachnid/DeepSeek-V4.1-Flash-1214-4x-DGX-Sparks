@@ -40,6 +40,18 @@ constexpr int kMaxSpecEnts = 8;
 constexpr int kMaxUnits = 64;
 constexpr int kUnitMul = 8;
 
+// Shared live KV: user-visible reservations are rounded in tokens. The guard is
+// extra storage per extent, not part of its budget (>=64 entries at ratio 2).
+constexpr int kKvQuantum = 2048;
+constexpr int kKvGuard = 128;
+static_assert(kKvQuantum % kKvGuard == 0);
+
+constexpr bool valid_pool(int pool, int ctx, int slots, int big) {
+  return slots >= 1 && slots <= kMaxSlots && (!big || big == slots) &&
+         ctx >= kKvQuantum && ctx <= (1 << 20) && ctx % kKvQuantum == 0 &&
+         pool >= ctx && pool <= slots * ctx && pool % kKvQuantum == 0;
+}
+
 // attention, per rank
 constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;
 constexpr int kHead = 512, kKvPart = kHead / kRanks;
@@ -94,5 +106,11 @@ constexpr int kIdxSlots = 8;
 constexpr int idx_slot(int L) { return L == 2 ? 0 : L == 8 ? 1 : L == 14 ? 2 : L == 20 ? 3 : 4 + (L - 24) / 4; }
 constexpr int kKvSlots = 4;
 constexpr int kv_slot(int L) { return L == 2 ? 0 : L == 8 ? 1 : L == 14 ? 2 : 3; }
+
+// Ratio-2 local-pair prefill compression (DSGB10_PF_LOCAL_PAIR=1) skips per-row carry writes,
+// so any odd rewind into such a chunk would read unwritten carry state.
+constexpr bool prefill_uses_local_pair(int pos, int rows, bool enabled) {
+  return enabled && (pos & 7) == 0 && (rows & 1) == 0 && rows >= 64;
+}
 
 }  // namespace model
