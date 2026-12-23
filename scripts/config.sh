@@ -79,6 +79,10 @@ fi
 : "${ENCODING:=1214}"               # 1214 = DeepSeek-V4.1-Flash-1214 tokenize_prompt (prompt-injection safe)
 : "${PREDICTION:=1}"                # 1 = accept OpenAI `prediction` copy-draft field
 : "${THINKING:=0}"                  # 0 = off unless requested; 1 = on by default
+: "${TEMPERATURE:=}"                # empty = dsfront default (1.0); or explicit server default temperature
+: "${TOP_P:=}"                      # empty = dsfront default (0.95); or explicit server default top_p
+: "${BODY_TIMEOUT_S:=600}"          # max seconds to receive an HTTP request body (--body-timeout-s; 0 = off)
+: "${SESSION_DISK:=1}"              # 1 = persist/spill sessions on disk; 0 = RAM-only privacy mode (--disk-gib 0 --keep-gib 0, no table file)
 : "${TABLE_SESSIONS:=512}"          # frontend prefix-reuse table session cap (--table-sessions)
 : "${TABLE_TOKENS:=16777216}"       # frontend prefix-reuse table aggregate token cap (--table-tokens)
 : "${SESSION_MARGIN_GIB:=}"         # host/device headroom kept outside the session store (auto: 4 with VISION=1, 2 with VISION=0; relaxes toward 2 GiB if store < 1 GiB)
@@ -93,6 +97,10 @@ fi
 : "${VISION_MAX_ROWS:=55000}"       # max image tokens per request (~50 full-res images)
 : "${VISION_MAX_ROWS_IN_FLIGHT:=55000}"
 : "${VISION_CACHE_MB:=1024}"        # host-RAM cache of encoded image rows, keyed by image sha256 (0 = off)
+: "${VISION_ADAPTIVE_TOKENS:=0}"    # 1 = smoothly lower per-image token cap to fit max_rows instead of HTTP 400
+: "${VISION_IDLE_UNLOAD_S:=0}"      # 0 = keep vision weights resident; >0 = unload after idle seconds
+: "${VISION_MALLOC_TUNING:=1}"      # 1 = bound glibc malloc arenas (MALLOC_ARENA_MAX=2) for vision sidecar
+: "${VISION_WARMUP:=}"              # empty = default warm-up; 0 = skip warm-up; 1 = explicit warm-up (warns if VISION_IDLE_UNLOAD_S>0)
 : "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
 : "${VISION_HOST:=}"                # empty = run the encoder on rank 0; or an SSH target (e.g. the value of WORKER3) to run it there
 : "${VISION_BIND:=}"                # with VISION_HOST: a private IPv4 address of that host to listen on (use its fabric address)

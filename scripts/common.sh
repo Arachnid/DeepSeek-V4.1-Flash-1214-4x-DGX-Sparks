@@ -32,8 +32,10 @@ load_config() {
     FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
+    TEMPERATURE TOP_P BODY_TIMEOUT_S SESSION_DISK
     TABLE_SESSIONS TABLE_TOKENS VISION VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_MAX_ROWS_IN_FLIGHT VISION_PYTHON
-    VISION_CACHE_MB VISION_HOST VISION_BIND VISION_REMOTE_DIR VISION_REMOTE_PYTHON
+    VISION_CACHE_MB VISION_ADAPTIVE_TOKENS VISION_IDLE_UNLOAD_S VISION_MALLOC_TUNING VISION_WARMUP
+    VISION_HOST VISION_BIND VISION_REMOTE_DIR VISION_REMOTE_PYTHON
     MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
     MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
     OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
@@ -475,14 +477,22 @@ stage_remote_vision() {
 
 start_remote_vision_encoder() {
   check_vision_host
+  if [[ "$VISION_WARMUP" == 1 && "$VISION_IDLE_UNLOAD_S" -gt 0 ]]; then
+    warn W_VISION "VISION_WARMUP=1 has little effect while VISION_IDLE_UNLOAD_S=$VISION_IDLE_UNLOAD_S (>0); set VISION_IDLE_UNLOAD_S=0 to keep weights resident."
+  fi
   # stage_vision_weights.py is pure stdlib Python; no PyTorch venv is required on rank 0.
   stage_remote_vision python3
   stop_vision_encoder || true
   local d="$VISION_REMOTE_DIR"
-  log "Starting vision/video side-encoder on $VISION_HOST at $(vision_addr) (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
-  vision_ssh "cd ~ || exit 1; setsid nohup '$VISION_REMOTE_PYTHON' '$d/code/vision_encoder.py' --model \"\$HOME/$d/model\" \
+  local v_env=""
+  [[ "$VISION_MALLOC_TUNING" != 1 ]] || v_env+="MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 "
+  [[ -z "$VISION_WARMUP" ]] || v_env+="VISION_WARMUP='$VISION_WARMUP' "
+  local v_extra="--idle-unload-s '$VISION_IDLE_UNLOAD_S'"
+  [[ "$VISION_ADAPTIVE_TOKENS" != 1 ]] || v_extra+=" --adaptive-tokens"
+  log "Starting vision/video side-encoder on $VISION_HOST at $(vision_addr) (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB}, idle_unload_s=${VISION_IDLE_UNLOAD_S}, adaptive_tokens=${VISION_ADAPTIVE_TOKENS})..."
+  vision_ssh "cd ~ || exit 1; setsid nohup env ${v_env}'$VISION_REMOTE_PYTHON' '$d/code/vision_encoder.py' --model \"\$HOME/$d/model\" \
     --host '$VISION_BIND' --port '$VISION_PORT' --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
-    --cache-mb '$VISION_CACHE_MB' > '$d/logs/vision.log' 2>&1 < /dev/null & echo \$! > '$d/run/vision.pid'" \
+    --cache-mb '$VISION_CACHE_MB' $v_extra > '$d/logs/vision.log' 2>&1 < /dev/null & echo \$! > '$d/run/vision.pid'" \
     || fail E_VISION "Could not start the vision encoder on $VISION_HOST."
   local i
   for ((i = 0; i < 90; i++)); do
@@ -506,6 +516,9 @@ start_vision_encoder() {
     start_remote_vision_encoder
     return
   fi
+  if [[ "$VISION_WARMUP" == 1 && "$VISION_IDLE_UNLOAD_S" -gt 0 ]]; then
+    warn W_VISION "VISION_WARMUP=1 has little effect while VISION_IDLE_UNLOAD_S=$VISION_IDLE_UNLOAD_S (>0); set VISION_IDLE_UNLOAD_S=0 to keep weights resident."
+  fi
   local vpy
   vpy=$(detect_vision_python)
   local vscript="$ENGINE_DIR/tools/vision/vision_encoder.py"
@@ -514,14 +527,21 @@ start_vision_encoder() {
   local vlog="$SERVICE_ROOT/logs/vision.log"
   mkdir -p "$vdir" "$(dirname "$vlog")"
   stop_vision_encoder || true
-  log "Starting vision/video side-encoder on 127.0.0.1:${VISION_PORT} (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
-  setsid nohup "$vpy" "$vscript" \
-    --model "$CHECKPOINT_DIR" \
-    --host 127.0.0.1 \
-    --port "$VISION_PORT" \
-    --max-images "$VISION_MAX_IMAGES" \
-    --max-rows "$VISION_MAX_ROWS" \
-    --cache-mb "$VISION_CACHE_MB" \
+  local v_env=()
+  [[ "$VISION_MALLOC_TUNING" != 1 ]] || v_env+=(MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072)
+  [[ -z "$VISION_WARMUP" ]] || v_env+=(VISION_WARMUP="$VISION_WARMUP")
+  local v_args=(
+    --model "$CHECKPOINT_DIR"
+    --host 127.0.0.1
+    --port "$VISION_PORT"
+    --max-images "$VISION_MAX_IMAGES"
+    --max-rows "$VISION_MAX_ROWS"
+    --cache-mb "$VISION_CACHE_MB"
+    --idle-unload-s "$VISION_IDLE_UNLOAD_S"
+  )
+  [[ "$VISION_ADAPTIVE_TOKENS" != 1 ]] || v_args+=(--adaptive-tokens)
+  log "Starting vision/video side-encoder on 127.0.0.1:${VISION_PORT} (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB}, idle_unload_s=${VISION_IDLE_UNLOAD_S}, adaptive_tokens=${VISION_ADAPTIVE_TOKENS})..."
+  setsid nohup env "${v_env[@]}" "$vpy" "$vscript" "${v_args[@]}" \
     > "$vlog" 2>&1 < /dev/null 9>&- &
   local vpid=$!
   echo "$vpid" > "$vdir/vision.pid"
@@ -728,7 +748,11 @@ build_service_env() {
   fi
   [[ "$PREDICTION" != 1 ]] || fargs+=" --prediction"
   [[ "$THINKING" != 1 ]] || fargs+=" --thinking"
+  [[ -z "$TEMPERATURE" ]] || fargs+=" --temperature $TEMPERATURE"
+  [[ -z "$TOP_P" ]] || fargs+=" --top-p $TOP_P"
+  [[ -z "$BODY_TIMEOUT_S" ]] || fargs+=" --body-timeout-s $BODY_TIMEOUT_S"
   [[ -z "$FRONT_EXTRA_ARGS" ]] || fargs+=" $FRONT_EXTRA_ARGS"
+  export DSGB10_SESSION_DISK="$SESSION_DISK"
 
   local resolved_fleet
   resolved_fleet=$(resolve_fleet_file)

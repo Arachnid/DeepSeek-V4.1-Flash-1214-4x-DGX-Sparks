@@ -237,7 +237,11 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     log "not starting: MemAvailable under $MIN_AVAIL_GIB GiB on $low (another model loaded?)"
     return 1
   fi
-  ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
+  if [ "${DSGB10_SESSION_DISK:-1}" = "0" ]; then
+    ARGS="--mode serve --socket $SOCK --disk-gib 0 --keep-gib 0 $EARGS"
+  else
+    ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
+  fi
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
@@ -280,8 +284,10 @@ start_front() {
   rotate "$LOGS/front.log"
   local key_args=()
   [ "$KEY" != none ] && key_args=(--api-key-file "$KEY")
+  local table_args=()
+  [ "${DSGB10_SESSION_DISK:-1}" != "0" ] && table_args=(--table-file "$RUN/front.table")
   "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" "${key_args[@]}" \
-    --admin-socket "$ADMIN" --hold-s "$HOLD_S" --table-file "$RUN/front.table" $FARGS >> "$LOGS/front.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
+    --admin-socket "$ADMIN" --hold-s "$HOLD_S" "${table_args[@]}" $FARGS >> "$LOGS/front.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
   FE=$! FE_T=$(date +%s)
   echo "$FE" > "$RUN/front.pid"
   log "front-end started: pid $FE, $(urls)"

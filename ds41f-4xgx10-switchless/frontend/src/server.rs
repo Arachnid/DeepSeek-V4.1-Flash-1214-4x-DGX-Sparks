@@ -65,6 +65,8 @@ pub struct ServerConfig {
     pub max_image_rows: usize,
     /// The largest request body taken, in bytes (--max-body-mb); a larger one is answered 413.
     pub max_body_bytes: usize,
+    /// Maximum wall time to receive a request body (--body-timeout-s); exceeded returns 408.
+    pub body_timeout: Option<Duration>,
     /// vision: the most rows the image requests being answered may take together
     /// (--max-image-rows-in-flight); a request that does not fit is answered 429 with Retry-After
     pub max_image_rows_in_flight: usize,
@@ -77,6 +79,8 @@ pub struct ServerConfig {
 /// The default body limit: 64 MiB, which holds a 1M-token prompt several times over. Image and video
 /// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
+/// Default request body read deadline: 600 s (bounds stalled uploads without hurting large vision uploads).
+pub const DEFAULT_BODY_TIMEOUT_S: u64 = 600;
 
 /// Scrapes read completed-request counters together so their deltas cover the same requests.
 #[derive(Clone, Copy, Default)]
@@ -223,6 +227,33 @@ pub fn router(app: Arc<App>) -> Router {
 /// Bodies over `max` bytes are answered 413 before a handler runs.
 fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -> Router<S> {
     routes.layer(axum::extract::DefaultBodyLimit::max(max))
+}
+
+/// Read the HTTP request body bounded by `max_body_bytes` (HTTP 413) and `body_timeout` (HTTP 408).
+pub(crate) async fn read_body(app: &App, body: axum::body::Body) -> Result<Bytes, ApiError> {
+    let max = app.cfg.max_body_bytes;
+    let fut = axum::body::to_bytes(body, max);
+    let res = match app.cfg.body_timeout {
+        Some(limit) => match tokio::time::timeout(limit, fut).await {
+            Ok(r) => r,
+            Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request_timeout",
+                    format!("request body read timed out after {} s", limit.as_secs()),
+                ));
+            }
+        },
+        None => fut.await,
+    };
+    res.map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("length limit exceeded") {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", format!("request body exceeds {max} bytes"))
+        } else {
+            ApiError::bad_request(format!("failed to read request body: {msg}"))
+        }
+    })
 }
 
 fn now_secs() -> u64 {
@@ -457,6 +488,8 @@ pub struct Prepared {
     pub special_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
+    /// `tool_choice: "none"`: tools stay in the prompt for KV prefix reuse, while any emitted DSML is stripped.
+    pub suppress_tools: bool,
     pub stream: bool,
     pub include_usage: bool,
     pub max_tokens: u32,
@@ -695,10 +728,12 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut messages = convert_messages(msgs, cfg.vision_addr.is_some())?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
 
-    // tools, hosted on a leading system message
+    // tools, hosted on a leading system message. Under `tool_choice: "none"` we keep the tool
+    // definitions rendered in the prompt so KV prefix cache stays hot across turns, and strip any
+    // emitted DSML tool-call blocks in StreamParser (`suppress_tools: true`).
     let tool_choice_none = r.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools: Vec<Value> = match r.get("tools") {
-        Some(Value::Array(ts)) if !ts.is_empty() && !tool_choice_none => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
+        Some(Value::Array(ts)) if !ts.is_empty() => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
         _ => Vec::new(),
     };
     if !tools.is_empty() {
@@ -804,7 +839,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         prompt,
         special_spans,
         mode,
-        tools: !tools.is_empty(),
+        tools: !tools.is_empty() && !tool_choice_none,
+        suppress_tools: tool_choice_none,
         stream,
         include_usage,
         max_tokens,
@@ -1334,7 +1370,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
+        parser: StreamParser::with_tools_config(p.mode, p.tools, p.suppress_tools, p.stream),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1468,7 +1504,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
+        parser: StreamParser::with_tools_config(p.mode, p.tools, p.suppress_tools, p.stream),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1554,11 +1590,15 @@ pub(crate) async fn collect(gen: &mut Gen) -> Result<(Vec<Delta>, End), ApiError
     }
 }
 
-async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let received_at = Instant::now();
     if let Err(e) = check_auth(&app, &headers) {
         return e.response();
     }
+    let body = match read_body(&app, body).await {
+        Ok(b) => b,
+        Err(e) => return e.response(),
+    };
     let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON: {e}")),
@@ -1990,6 +2030,7 @@ pub(crate) mod tests {
             vision_addr: None,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            body_timeout: Some(Duration::from_secs(DEFAULT_BODY_TIMEOUT_S)),
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
             table_max_sessions: 256,
             table_max_tokens: 16 << 20,
@@ -2584,5 +2625,33 @@ pub(crate) mod tests {
         let p = tool_payload(&t).unwrap();
         assert_eq!(p["function"]["namespace"], json!("web"));
         assert_eq!(p["function"]["name"], json!("search"));
+    }
+
+    #[tokio::test]
+    async fn slow_body_upload_returns_408() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let routes: Router = Router::new().route(
+            "/v1/chat/completions",
+            post(|body: axum::body::Body| async move {
+                match tokio::time::timeout(Duration::from_millis(80), axum::body::to_bytes(body, 4096)).await {
+                    Ok(Ok(b)) => (StatusCode::OK, b.len().to_string()).into_response(),
+                    Ok(Err(_)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                    Err(_) => ApiError::new(StatusCode::REQUEST_TIMEOUT, "request_timeout", "body timeout").response(),
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Announce 1000 bytes, send only 10, then stall.
+        s.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\nconnection: close\r\n\r\n0123456789")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = s.read_to_end(&mut reply).await;
+        server.abort();
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.starts_with("HTTP/1.1 408"), "expected 408, got {text:?}");
     }
 }

@@ -77,7 +77,8 @@ try:
                     if (k.startswith("DSGB10_") and "KEY" not in k and "ADDR" not in k and "RANK" not in k
                             and not k.startswith("DSGB10_MEMORY_GUARD")
                             and k not in ("DSGB10_PORT", "DSGB10_ENGINE_ARGS", "DSGB10_FRONT_ARGS",
-                                          "DSGB10_LOCK_HELD", "DSGB10_PROD")):
+                                          "DSGB10_LOCK_HELD", "DSGB10_PROD", "DSGB10_SESSION_DISK",
+                                          "DSGB10_BIN")):
                         env_map[k] = v
         except Exception:
             pass

@@ -21,7 +21,6 @@
 
 use crate::encoding::Delta;
 use crate::server::{admit, check_auth, collect, dump, prepare, start, stream, ApiError, App, End, Finish, Flavor, Wire};
-use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive};
@@ -670,9 +669,16 @@ fn message_id_hex(mut entropy: impl Read) -> io::Result<String> {
 }
 
 /// POST /v1/messages
-pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let received_at = std::time::Instant::now();
     let fail = |e: ApiError| e.response_as(Flavor::Anthropic);
+    if let Err(e) = check_auth(&app, &headers) {
+        return fail(e);
+    }
+    let body = match crate::server::read_body(&app, body).await {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
     let peer = peer.ip().to_canonical();
     let (req, chat) = match read_request(&app, peer, &headers, &body) {
         Ok(x) => x,
@@ -718,8 +724,15 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
 
 /// POST /v1/messages/count_tokens: the prompt the request would be answered with, in tokens (images
 /// count as their placeholders). The engine is not involved.
-pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let fail = |e: ApiError| e.response_as(Flavor::Anthropic);
+    if let Err(e) = check_auth(&app, &headers) {
+        return fail(e);
+    }
+    let body = match crate::server::read_body(&app, body).await {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
     let (_, mut chat) = match read_request(&app, peer.ip().to_canonical(), &headers, &body) {
         Ok(x) => x,
         Err(e) => return fail(e),
@@ -840,11 +853,14 @@ mod tests {
         let p = prepare(&cfg(), &c).unwrap();
         assert!(p.tools && p.stream && p.stops == vec!["END".to_string()] && p.max_tokens == 100 && p.top_k == 20);
         assert!(p.prompt.contains("Bash") && !p.prompt.contains("web_search"));
-        // tool_choice none: no tools in the prompt
+        // tool_choice none: keep tools in prompt for KV prefix cache reuse, suppress tool calls in parser
         let mut r = json!({"tools": [{"name": "Bash", "input_schema": {"type": "object"}}], "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "x"}]});
-        assert!(!prepare(&cfg(), &chat(r.clone())).unwrap().tools);
+        let p_none = prepare(&cfg(), &chat(r.clone())).unwrap();
+        assert!(!p_none.tools && p_none.suppress_tools && p_none.prompt.contains("Bash"));
         r["tool_choice"] = json!({"type": "any"});
-        assert!(prepare(&cfg(), &chat(r)).unwrap().tools);
+        let p_any = prepare(&cfg(), &chat(r)).unwrap();
+        assert!(p_any.tools && !p_any.suppress_tools);
+        assert_eq!(p_none.prompt, p_any.prompt, "tool_choice=none must keep identical prompt for KV prefix cache reuse");
     }
 
     #[test]

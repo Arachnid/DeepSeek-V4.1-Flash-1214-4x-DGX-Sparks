@@ -41,6 +41,8 @@ fn usage() -> ! {
                                 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
                                 request is prepared (docs/vision.md)
+      --body-timeout-s N        maximum seconds to receive a request body: 600 (0: off); exceeded
+                                returns 408 Request Timeout
       --max-image-rows N        the most image tokens (embedding rows) the images of one request may
                                 take together: 40000; more is answered 400. Memory on rank 0's box
                                 follows rows, not the number of images (docs/vision.md); at most 110000
@@ -141,6 +143,10 @@ fn serve(args: &[String]) {
         vision_addr: opt(args, "--vision-addr"),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
+        body_timeout: match parse_opt(args, "--body-timeout-s", dsfront::server::DEFAULT_BODY_TIMEOUT_S) {
+            0 => None,
+            s => Some(std::time::Duration::from_secs(s)),
+        },
         max_image_rows_in_flight: max_image_rows_in_flight(args),
         table_max_sessions: parse_opt(args, "--table-sessions", 512usize).max(1),
         table_max_tokens: parse_opt(args, "--table-tokens", 16usize << 20).max(1),

@@ -1364,6 +1364,8 @@ pub enum Delta {
 enum Phase {
     Reasoning,
     Content,
+    /// Suppressed DSML block (tool_choice: "none"): drop everything until its matching closer or EOS.
+    SuppressedBlock,
     /// Inside the tool-call block, in the state parse_tool_calls would be in.
     ExpectCall,
     Name,
@@ -1376,12 +1378,107 @@ enum Phase {
     Done,
 }
 
-const CALLS_END: &str = "</｜DSML｜ calls>";
-const CALL_START: &str = "<｜DSML｜ invoke";
-const CALL_END: &str = "</｜DSML｜ invoke";
-const PARAM_START: &str = "<｜DSML｜ parameter";
-const PARAM_END: &str = "/｜DSML｜ parameter";
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DsmlSpelling {
+    block_open: &'static str,
+    calls_end: &'static str,
+    call_start: &'static str,
+    call_end: &'static str,
+    param_start: &'static str,
+    param_end: &'static str,
+    alt_param_start: Option<&'static str>,
+    alt_param_end: Option<&'static str>,
+}
+
+const SPELLING_SPACED: DsmlSpelling = DsmlSpelling {
+    block_open: "<｜DSML｜ calls",
+    calls_end: "</｜DSML｜ calls>",
+    call_start: "<｜DSML｜ invoke",
+    call_end: "</｜DSML｜ invoke",
+    param_start: "<｜DSML｜ parameter",
+    param_end: "/｜DSML｜ parameter",
+    alt_param_start: None,
+    alt_param_end: None,
+};
+
+const SPELLING_FUNCTION_CALLS: DsmlSpelling = DsmlSpelling {
+    block_open: "<｜DSML｜function_calls",
+    calls_end: "</｜DSML｜function_calls>",
+    call_start: "<｜DSML｜invoke",
+    call_end: "</｜DSML｜invoke",
+    param_start: "<｜DSML｜ parameter",
+    param_end: "/｜DSML｜ parameter",
+    alt_param_start: Some("<｜DSML｜parameter"),
+    alt_param_end: Some("/｜DSML｜parameter"),
+};
+
+const SPELLING_TOOL_CALLS: DsmlSpelling = DsmlSpelling {
+    block_open: "<｜DSML｜tool_calls",
+    calls_end: "</｜DSML｜tool_calls>",
+    call_start: "<｜DSML｜invoke",
+    call_end: "</｜DSML｜invoke",
+    param_start: "<｜DSML｜parameter",
+    param_end: "/｜DSML｜parameter",
+    alt_param_start: None,
+    alt_param_end: None,
+};
+
+const BLOCK_OPENERS: &[(&str, DsmlSpelling)] = &[
+    ("\n\n<｜DSML｜ calls", SPELLING_SPACED),
+    ("<｜DSML｜ calls", SPELLING_SPACED),
+    ("\n\n<｜DSML｜function_calls", SPELLING_FUNCTION_CALLS),
+    ("<｜DSML｜function_calls", SPELLING_FUNCTION_CALLS),
+    ("\n\n<｜DSML｜tool_calls", SPELLING_TOOL_CALLS),
+    ("<｜DSML｜tool_calls", SPELLING_TOOL_CALLS),
+];
+
+const BLOCK_OPENER_STRS: &[&str] = &[
+    "\n\n<｜DSML｜ calls",
+    "<｜DSML｜ calls",
+    "\n\n<｜DSML｜function_calls",
+    "<｜DSML｜function_calls",
+    "\n\n<｜DSML｜tool_calls",
+    "<｜DSML｜tool_calls",
+];
+
 const TC_START: &str = "\n\n<｜DSML｜ calls";
+
+/// Detect a self-aborted orphan parameter opener like `<｜DSML｜ parameter name<|/dev/null>`
+/// (missing `="`) at `from` in `s`. Returns `Ok(Some(end_offset))` to skip past `>` (and one
+/// trailing `\n` if present), `Ok(None)` if not an orphan opener, or `Err(())` if incomplete.
+fn aborted_param_end(s: &str, from: usize, param_start: &str) -> Result<Option<usize>, ()> {
+    let rest = &s[from..];
+    let prefix = format!("{param_start} name");
+    if !rest.starts_with(&prefix) {
+        return Ok(None);
+    }
+    let after = &rest[prefix.len()..];
+    if after.is_empty() {
+        return Err(());
+    }
+    let first = after.as_bytes()[0];
+    if first == b'=' || first == b'"' {
+        return Ok(None);
+    }
+    let lim = after.len().min(64);
+    for (i, &b) in after.as_bytes()[..lim].iter().enumerate() {
+        if b == b'>' {
+            let mut end = from + prefix.len() + i + 1;
+            if s.as_bytes().get(end) == Some(&b'\n') {
+                end += 1;
+            }
+            return Ok(Some(end));
+        }
+        if b == b'=' || b == b'"' || b == b'\n' || b == b'\r' {
+            return Ok(None);
+        }
+    }
+    if after.len() < 64 {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
 
 /// Authenticated special-token marker emitted directly by the model's tokenizer IDs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1408,6 +1505,15 @@ pub struct StreamParser {
     name: String,
     args: Vec<(String, String, String)>,
     tools: bool,
+    /// When true (tool_choice: "none"), strip DSML tool-call blocks cleanly without emitting calls or raw DSML.
+    suppress_tools: bool,
+    spelling: DsmlSpelling,
+    active_opener: &'static str,
+    param_start: &'static str,
+    param_end: &'static str,
+    param_depth: usize,
+    suppress_depth: usize,
+    skipped_orphan: bool,
     /// When true, structural markers (</think>, EOS, ｜DSML｜) only match at byte offsets that
     /// originated from their actual special-token IDs (ordinary BPE spellings remain content).
     provenance: bool,
@@ -1432,26 +1538,46 @@ impl StreamParser {
 
     /// `tools = false`: DSML in the output is plain content (the request offered no tools).
     pub fn with_tools(mode: ThinkingMode, tools: bool) -> Self {
-        Self::build(mode, tools, false, false)
+        Self::build(mode, tools, false, false, false)
     }
 
     /// Live HTTP streaming parser: requires authenticated special-token provenance for structural
     /// delimiters (`</think>`, EOS, `｜DSML｜`).
     pub fn with_tools_provenance(mode: ThinkingMode, tools: bool) -> Self {
-        Self::build(mode, tools, true, false)
+        Self::build(mode, tools, false, true, false)
     }
 
     /// Live HTTP SSE parser with incremental DSML tool-call argument streaming.
     pub fn with_tools_streaming(mode: ThinkingMode, tools: bool, stream_tools: bool) -> Self {
-        Self::build(mode, tools, true, stream_tools)
+        Self::build(mode, tools, false, true, stream_tools)
     }
 
-    fn build(mode: ThinkingMode, tools: bool, provenance: bool, stream_tools: bool) -> Self {
+    /// Live HTTP parser with explicit `suppress_tools` (for `tool_choice: "none"` with tools kept in
+    /// the prompt for KV prefix cache reuse).
+    pub fn with_tools_config(mode: ThinkingMode, tools: bool, suppress_tools: bool, stream_tools: bool) -> Self {
+        Self::build(mode, tools, suppress_tools, true, stream_tools)
+    }
+
+    /// Non-provenance parser with `suppress_tools` for unit testing.
+    pub fn with_suppress_tools(mode: ThinkingMode, suppress_tools: bool) -> Self {
+        Self::build(mode, !suppress_tools, suppress_tools, false, false)
+    }
+
+    fn build(mode: ThinkingMode, tools: bool, suppress_tools: bool, provenance: bool, stream_tools: bool) -> Self {
+        let parse_blocks = tools || suppress_tools;
         StreamParser {
             tools,
+            suppress_tools,
+            spelling: SPELLING_SPACED,
+            active_opener: TC_START,
+            param_start: SPELLING_SPACED.param_start,
+            param_end: SPELLING_SPACED.param_end,
+            param_depth: 0,
+            suppress_depth: 0,
+            skipped_orphan: false,
             phase: if mode == ThinkingMode::Thinking {
                 Phase::Reasoning
-            } else if tools {
+            } else if parse_blocks {
                 Phase::Content
             } else {
                 Phase::Raw
@@ -1523,6 +1649,8 @@ impl StreamParser {
         match self.phase {
             Phase::Reasoning if !rest.is_empty() => out.push(Delta::Reasoning(rest)),
             Phase::Content | Phase::Raw if !rest.is_empty() => out.push(Delta::Content(rest)),
+            // Suppressed block cut off at end of stream: drop silently without leaking raw DSML.
+            Phase::SuppressedBlock => {}
             // Cut off right after a complete call (or the block marker): parse_tool_calls accepts that.
             Phase::ExpectCall if self.pos >= rest.len() => {}
             Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
@@ -1543,7 +1671,7 @@ impl StreamParser {
                 } else {
                     // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
                     let raw = self.unparsed(&rest);
-                    if !raw.trim().is_empty() && !CALLS_END.starts_with(raw.trim_start_matches(['>', '\n'])) {
+                    if !raw.trim().is_empty() && !self.spelling.calls_end.starts_with(raw.trim_start_matches(['>', '\n'])) {
                         self.incomplete_tool = true;
                         out.push(Delta::Content(raw));
                     }
@@ -1557,7 +1685,7 @@ impl StreamParser {
     /// The raw text of the block from the current invoke on, for the fallback.
     fn unparsed(&self, rest: &str) -> String {
         if self.calls == 0 {
-            format!("{TC_START}{rest}")
+            format!("{}{rest}", self.active_opener)
         } else {
             rest.strip_prefix('>').unwrap_or(rest).to_string()
         }
@@ -1702,6 +1830,120 @@ impl StreamParser {
         }
     }
 
+    /// Find the earliest DSML block opener (spaced or unspaced) in `self.buf`.
+    fn find_block_open(&self) -> Option<(usize, &'static str, DsmlSpelling)> {
+        let mut best: Option<(usize, &'static str, DsmlSpelling)> = None;
+        for &(opener, sp) in BLOCK_OPENERS {
+            if let Some(p) = self.find_marker(0, opener) {
+                let better = match best {
+                    None => true,
+                    Some((bp, bo, _)) => p < bp || (p == bp && opener.len() > bo.len()),
+                };
+                if better {
+                    best = Some((p, opener, sp));
+                }
+            }
+        }
+        best
+    }
+
+    /// Return the active spelling's parameter opener tags (primary and optional alternate).
+    fn param_open_stops(&self) -> Vec<&'static str> {
+        let mut stops = vec![self.spelling.param_start];
+        if let Some(alt) = self.spelling.alt_param_start {
+            stops.push(alt);
+        }
+        stops
+    }
+
+    /// Lock parameter open/close spelling when a parameter opener tag matches.
+    fn select_param_spelling(&mut self, matched_open: &'static str) {
+        if self.spelling.alt_param_start == Some(matched_open) {
+            self.param_start = matched_open;
+            self.param_end = self.spelling.alt_param_end.unwrap_or(self.spelling.param_end);
+        } else {
+            self.param_start = self.spelling.param_start;
+            self.param_end = self.spelling.param_end;
+        }
+    }
+
+    /// Scan `self.buf[from..]` for the balanced closing `self.param_end` of the current parameter
+    /// value, skipping over balanced nested `<...parameter name="...">...</...parameter>` pairs
+    /// so code/doc examples containing DSML markup stay literal text.
+    fn find_balanced_param_end(&mut self, value_start: usize) -> Option<usize> {
+        let p_open = self.param_start;
+        let p_end = self.param_end;
+        let mut cur = self.scan.max(value_start);
+        loop {
+            let next_end = self.find_marker(cur, p_end);
+            let next_open = self.find_marker(cur, p_open);
+            match (next_open, next_end) {
+                (Some(op), Some(ep)) if op < ep => {
+                    // Only count a nested opener that has a complete parameter header (`name="..."...>`).
+                    let after_tag = op + p_open.len();
+                    if let Some((_, _, consumed)) = match_param_header_kind(&self.buf[after_tag..]) {
+                        self.param_depth += 1;
+                        cur = after_tag + consumed;
+                        self.scan = cur;
+                    } else if self.buf[after_tag..].len() < 128 && !self.buf[after_tag..].contains('>') {
+                        // Incomplete nested header still arriving: wait before deciding.
+                        self.scan = op;
+                        return None;
+                    } else {
+                        cur = after_tag;
+                        self.scan = cur;
+                    }
+                }
+                (_, Some(ep)) => {
+                    if self.param_depth > 1 {
+                        self.param_depth -= 1;
+                        cur = ep + p_end.len();
+                        self.scan = cur;
+                    } else {
+                        return Some(ep);
+                    }
+                }
+                (Some(op), None) => {
+                    let after_tag = op + p_open.len();
+                    if let Some((_, _, consumed)) = match_param_header_kind(&self.buf[after_tag..]) {
+                        self.param_depth += 1;
+                        cur = after_tag + consumed;
+                        self.scan = cur;
+                    } else if self.buf[after_tag..].len() < 128 && !self.buf[after_tag..].contains('>') {
+                        self.scan = op;
+                        return None;
+                    } else {
+                        cur = after_tag;
+                        self.scan = cur;
+                    }
+                }
+                (None, None) => {
+                    let longest = p_open.len().max(p_end.len());
+                    let mut scan = self.buf.len().saturating_sub(longest - 1).max(value_start);
+                    while !self.buf.is_char_boundary(scan) {
+                        scan -= 1;
+                    }
+                    self.scan = scan;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Check if `self.buf[from..]` begins with a self-aborted orphan parameter opener for the active
+    /// spelling (e.g. `<｜DSML｜ parameter name<|/dev/null>\n`).
+    fn check_aborted_param(&self, from: usize) -> Result<Option<usize>, ()> {
+        match aborted_param_end(&self.buf, from, self.spelling.param_start) {
+            Ok(Some(end)) => return Ok(Some(end)),
+            Err(()) => return Err(()),
+            Ok(None) => {}
+        }
+        if let Some(alt) = self.spelling.alt_param_start {
+            return aborted_param_end(&self.buf, from, alt);
+        }
+        Ok(None)
+    }
+
     /// Text between the parse position and a stop must be exactly ">\n". While the stop has not
     /// arrived, false once that can no longer happen.
     fn gap_can_be_ok(&self, stops: &[&str]) -> bool {
@@ -1710,7 +1952,25 @@ impl StreamParser {
         if gap.as_bytes()[..n] != b">\n"[..n] {
             return false;
         }
-        n < 2 || stops.iter().any(|s| s.starts_with(&gap[2..]) || gap[2..].starts_with(s))
+        if n < 2 {
+            return true;
+        }
+        let after = &gap[2..];
+        if stops.iter().any(|s| s.starts_with(after) || after.starts_with(s)) {
+            return true;
+        }
+        // Also allow a self-aborted orphan parameter opener prefix while waiting.
+        let p1 = format!("{} name", self.spelling.param_start);
+        if p1.starts_with(after) || after.starts_with(&p1) {
+            return true;
+        }
+        if let Some(alt) = self.spelling.alt_param_start {
+            let p2 = format!("{alt} name");
+            if p2.starts_with(after) || after.starts_with(&p2) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Abort an already-opened incremental tool call on malformed grammar without fabricating a
@@ -1770,7 +2030,7 @@ impl StreamParser {
                             out.push(Delta::Reasoning(self.buf[..p].to_string()));
                         }
                         self.consume(p + THINK_END.len());
-                        self.phase = if self.tools { Phase::Content } else { Phase::Raw };
+                        self.phase = if self.tools || self.suppress_tools { Phase::Content } else { Phase::Raw };
                         continue;
                     }
                     let keep = if at_end { 0 } else { self.holdback_checked(&[THINK_END, EOS]) };
@@ -1783,8 +2043,8 @@ impl StreamParser {
                 }
                 Phase::Content | Phase::Raw => {
                     let eos = self.find_marker(0, EOS);
-                    let tc = if self.phase == Phase::Content { self.find_marker(0, TC_START) } else { None };
-                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |t| e < t)) {
+                    let tc = if self.phase == Phase::Content { self.find_block_open() } else { None };
+                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |(t, _, _)| e < t)) {
                         if e > 0 {
                             out.push(Delta::Content(self.buf[..e].to_string()));
                         }
@@ -1796,16 +2056,34 @@ impl StreamParser {
                         self.phase = Phase::Done;
                         return;
                     }
-                    if let Some(t) = tc {
+                    if let Some((t, opener, sp)) = tc {
                         if t > 0 {
                             out.push(Delta::Content(self.buf[..t].to_string()));
                         }
-                        self.consume(t + TC_START.len());
-                        self.phase = Phase::ExpectCall;
+                        self.consume(t + opener.len());
+                        self.spelling = sp;
+                        self.active_opener = opener;
+                        self.param_start = sp.param_start;
+                        self.param_end = sp.param_end;
+                        self.skipped_orphan = false;
+                        if self.suppress_tools {
+                            self.suppress_depth = 1;
+                            self.phase = Phase::SuppressedBlock;
+                        } else {
+                            self.phase = Phase::ExpectCall;
+                        }
                         continue;
                     }
-                    let markers: &[&str] = if self.phase == Phase::Content { &[EOS, TC_START] } else { &[EOS] };
-                    let keep = if at_end { 0 } else { self.holdback_checked(markers) };
+                    let keep = if at_end {
+                        0
+                    } else if self.phase == Phase::Content {
+                        let mut markers = Vec::with_capacity(BLOCK_OPENER_STRS.len() + 1);
+                        markers.push(EOS);
+                        markers.extend_from_slice(BLOCK_OPENER_STRS);
+                        self.holdback_checked(&markers)
+                    } else {
+                        self.holdback_checked(&[EOS])
+                    };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Content(self.buf[..n].to_string()));
@@ -1813,21 +2091,59 @@ impl StreamParser {
                     }
                     return;
                 }
+                Phase::SuppressedBlock => {
+                    let eos = self.find_marker(0, EOS);
+                    let open = self.find_marker(0, self.spelling.block_open);
+                    let close = self.find_marker(0, self.spelling.calls_end);
+                    if eos.filter(|&e| close.map_or(true, |c| e < c) && open.map_or(true, |o| e < o)).is_some() {
+                        self.buf.clear();
+                        self.auth_think_end.clear();
+                        self.auth_eos.clear();
+                        self.auth_dsml.clear();
+                        self.saw_eos = true;
+                        self.phase = Phase::Done;
+                        return;
+                    }
+                    if let Some(o) = open.filter(|&o| close.map_or(true, |c| o < c)) {
+                        self.suppress_depth += 1;
+                        self.consume(o + self.spelling.block_open.len());
+                        continue;
+                    }
+                    if let Some(c) = close {
+                        self.consume(c + self.spelling.calls_end.len());
+                        self.suppress_depth = self.suppress_depth.saturating_sub(1);
+                        if self.suppress_depth == 0 {
+                            self.phase = Phase::Content;
+                        }
+                        continue;
+                    }
+                    let keep = if at_end {
+                        0
+                    } else {
+                        self.holdback_checked(&[EOS, self.spelling.block_open, self.spelling.calls_end])
+                    };
+                    let n = self.buf.len() - keep;
+                    if n > 0 {
+                        self.consume(n);
+                    }
+                    return;
+                }
                 Phase::ExpectCall => {
-                    let stops = [CALL_START, CALLS_END];
+                    let stops = [self.spelling.call_start, self.spelling.calls_end];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if &self.buf[self.pos..p] != ">\n" {
                                 self.fail(out);
                                 continue;
                             }
-                            if s == CALLS_END {
+                            if s == self.spelling.calls_end {
                                 self.consume(p + s.len());
                                 self.phase = Phase::AfterCalls;
                             } else {
                                 // keep the invoke text in the buffer until the call is complete
                                 self.pos = p + s.len();
                                 self.scan = self.pos;
+                                self.skipped_orphan = false;
                                 self.phase = Phase::Name;
                             }
                         }
@@ -1840,41 +2156,80 @@ impl StreamParser {
                         }
                     }
                 }
-                Phase::Name => match self.find_stop(&[PARAM_START, CALL_END]) {
-                    Some((p, s)) => {
-                        let Some(name) = match_tool_name(&self.buf[self.pos..p]) else {
-                            self.fail(out);
-                            continue;
-                        };
-                        self.name = name;
-                        if s == PARAM_START {
-                            if self.stream_tools {
-                                out.push(Delta::ToolCallStart(self.calls, std::mem::take(&mut self.name)));
-                                out.push(Delta::ToolCallArgs(self.calls, "{".into()));
-                                self.call_open = true;
-                                self.param_count = 0;
-                                self.streaming_str_param = false;
-                                self.seen_params.clear();
+                Phase::Name => {
+                    let mut stops = self.param_open_stops();
+                    stops.push(self.spelling.call_end);
+                    match self.find_stop(&stops) {
+                        Some((p, s)) => {
+                            // If `s` is a self-aborted orphan parameter opener like `<｜DSML｜ parameter name<|/dev/null>\n`,
+                            // strip it and continue waiting for the real parameter (or invoke closer).
+                            if s != self.spelling.call_end {
+                                match self.check_aborted_param(p) {
+                                    Ok(Some(skip_end)) => {
+                                        self.skipped_orphan = true;
+                                        self.buf.drain(p..skip_end);
+                                        if self.provenance {
+                                            let drop_len = skip_end - p;
+                                            for v in [&mut self.auth_think_end, &mut self.auth_eos, &mut self.auth_dsml] {
+                                                v.retain_mut(|x| {
+                                                    if *x < p {
+                                                        true
+                                                    } else if *x >= skip_end {
+                                                        *x -= drop_len;
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        self.scan = p;
+                                        continue;
+                                    }
+                                    Err(()) => return,
+                                    Ok(None) => {}
+                                }
                             }
-                            self.pos = p + s.len();
-                            self.scan = self.pos;
-                            self.phase = Phase::Param;
-                        } else if self.stream_tools {
-                            out.push(Delta::ToolCallStart(self.calls, std::mem::take(&mut self.name)));
-                            out.push(Delta::ToolCallArgs(self.calls, "{}".into()));
-                            out.push(Delta::ToolCallEnd(self.calls));
-                            self.calls += 1;
-                            self.consume(p + s.len());
-                            self.phase = Phase::ExpectCall;
-                        } else {
-                            self.emit_call(out);
-                            self.consume(p + s.len());
-                            self.phase = Phase::ExpectCall;
+                            let Some(name) = match_tool_name(&self.buf[self.pos..p]) else {
+                                self.fail(out);
+                                continue;
+                            };
+                            self.name = name;
+                            if s != self.spelling.call_end {
+                                self.select_param_spelling(s);
+                                if self.stream_tools {
+                                    out.push(Delta::ToolCallStart(self.calls, std::mem::take(&mut self.name)));
+                                    out.push(Delta::ToolCallArgs(self.calls, "{".into()));
+                                    self.call_open = true;
+                                    self.param_count = 0;
+                                    self.streaming_str_param = false;
+                                    self.seen_params.clear();
+                                }
+                                self.pos = p + s.len();
+                                self.scan = self.pos;
+                                self.param_depth = 1;
+                                self.phase = Phase::Param;
+                            } else if self.skipped_orphan {
+                                self.fail(out);
+                                continue;
+                            } else if self.stream_tools {
+                                out.push(Delta::ToolCallStart(self.calls, std::mem::take(&mut self.name)));
+                                out.push(Delta::ToolCallArgs(self.calls, "{}".into()));
+                                out.push(Delta::ToolCallEnd(self.calls));
+                                self.calls += 1;
+                                self.consume(p + s.len());
+                                self.phase = Phase::ExpectCall;
+                            } else {
+                                self.emit_call(out);
+                                self.consume(p + s.len());
+                                self.phase = Phase::ExpectCall;
+                            }
                         }
+                        None => return,
                     }
-                    None => return,
-                },
+                }
                 Phase::Param => {
+                    let p_end = self.param_end;
                     if self.call_open {
                         if !self.streaming_str_param {
                             if let Some((pname, is_str, consumed)) = match_param_header(&self.buf[self.pos..]) {
@@ -1891,12 +2246,14 @@ impl StreamParser {
                                     self.seen_params.push(pname);
                                     self.streaming_str_param = true;
                                     self.stream_param_pos = self.pos + consumed;
+                                    self.scan = self.stream_param_pos;
+                                    self.param_depth = 1;
                                 }
                             }
                         }
                         if self.streaming_str_param {
-                            match self.find_stop(&[PARAM_END]) {
-                                Some((p, s)) => {
+                            match self.find_balanced_param_end(self.stream_param_pos) {
+                                Some(p) => {
                                     let seg = &self.buf[self.stream_param_pos..p];
                                     let Some(val_end) = (if seg.ends_with("<\n") {
                                         Some(seg.len() - 2)
@@ -1917,16 +2274,17 @@ impl StreamParser {
                                     out.push(Delta::ToolCallArgs(self.calls, frag));
                                     self.param_count += 1;
                                     self.streaming_str_param = false;
-                                    self.pos = p + s.len();
+                                    self.pos = p + p_end.len();
                                     self.scan = self.pos;
                                     self.phase = Phase::AfterParam;
                                     continue;
                                 }
                                 None => {
-                                    // Hold back enough bytes so we never split `<\n/｜DSML｜ parameter`.
-                                    let hold = PARAM_END.len() + 2;
-                                    if self.buf.len() > self.stream_param_pos + hold {
-                                        let mut safe_end = self.buf.len() - hold;
+                                    // Hold back enough bytes so we never split `<\n/｜DSML｜ parameter` or a nested opener.
+                                    let hold = p_end.len().max(self.param_start.len()) + 2;
+                                    let limit = self.scan.min(self.buf.len().saturating_sub(hold));
+                                    if limit > self.stream_param_pos {
+                                        let mut safe_end = limit;
                                         while safe_end > self.stream_param_pos && !self.buf.is_char_boundary(safe_end) {
                                             safe_end -= 1;
                                         }
@@ -1940,9 +2298,12 @@ impl StreamParser {
                                 }
                             }
                         }
-                        // Non-string parameter (`string="false"`): emit whole once PARAM_END arrives.
-                        match self.find_stop(&[PARAM_END]) {
-                            Some((p, s)) => {
+                        // Non-string (`string="false"`) or inferred parameter: emit whole once balanced PARAM_END arrives.
+                        let val_start = match_param_header_kind(&self.buf[self.pos..])
+                            .map(|(_, _, c)| self.pos + c)
+                            .unwrap_or(self.pos);
+                        match self.find_balanced_param_end(val_start) {
+                            Some(p) => {
                                 let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
                                     self.abort_open_call();
                                     return;
@@ -1959,15 +2320,18 @@ impl StreamParser {
                                 ));
                                 self.seen_params.push(pname);
                                 self.param_count += 1;
-                                self.pos = p + s.len();
+                                self.pos = p + p_end.len();
                                 self.scan = self.pos;
                                 self.phase = Phase::AfterParam;
                             }
                             None => return,
                         }
                     } else {
-                        match self.find_stop(&[PARAM_END]) {
-                            Some((p, s)) => {
+                        let val_start = match_param_header_kind(&self.buf[self.pos..])
+                            .map(|(_, _, c)| self.pos + c)
+                            .unwrap_or(self.pos);
+                        match self.find_balanced_param_end(val_start) {
+                            Some(p) => {
                                 let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
                                     self.fail(out);
                                     continue;
@@ -1977,7 +2341,7 @@ impl StreamParser {
                                     continue;
                                 }
                                 self.args.push((pname, value, flag));
-                                self.pos = p + s.len();
+                                self.pos = p + p_end.len();
                                 self.scan = self.pos;
                                 self.phase = Phase::AfterParam;
                             }
@@ -1986,7 +2350,38 @@ impl StreamParser {
                     }
                 }
                 Phase::AfterParam => {
-                    let stops = [PARAM_START, CALL_END];
+                    let mut stops = self.param_open_stops();
+                    stops.push(self.spelling.call_end);
+                    // Skip any self-aborted orphan parameter opener right after ">\n".
+                    if self.buf[self.pos..].starts_with(">\n") {
+                        match self.check_aborted_param(self.pos + 2) {
+                            Ok(Some(skip_end)) => {
+                                self.skipped_orphan = true;
+                                // Rewrite buffer in-place? No, just advance pos past the orphan while preserving ">\n" expectation.
+                                self.buf.drain(self.pos + 2..skip_end);
+                                if self.provenance {
+                                    let drop_start = self.pos + 2;
+                                    let drop_len = skip_end - drop_start;
+                                    for v in [&mut self.auth_think_end, &mut self.auth_eos, &mut self.auth_dsml] {
+                                        v.retain_mut(|x| {
+                                            if *x < drop_start {
+                                                true
+                                            } else if *x >= skip_end {
+                                                *x -= drop_len;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                    }
+                                }
+                                self.scan = self.pos;
+                                continue;
+                            }
+                            Err(()) => return,
+                            Ok(None) => {}
+                        }
+                    }
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
                             if &self.buf[self.pos..p] != ">\n" {
@@ -1997,9 +2392,11 @@ impl StreamParser {
                                 self.fail(out);
                                 continue;
                             }
-                            if s == PARAM_START {
+                            if s != self.spelling.call_end {
+                                self.select_param_spelling(s);
                                 self.pos = p + s.len();
                                 self.scan = self.pos;
+                                self.param_depth = 1;
                                 self.phase = Phase::Param;
                             } else if self.call_open {
                                 out.push(Delta::ToolCallArgs(self.calls, "}".into()));
@@ -2207,7 +2604,7 @@ mod tests {
             json!({"path": "/tmp/a.py", "content": "def f(x):\n    return \"hi\" + str(x)\n", "count": 3}),
         )]);
         let text = format!("Writing file.{calls}");
-        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, false, true);
         let mut deltas = Vec::new();
         // Feed 1 char at a time to exercise incremental escaping & holdback boundaries.
         for ch in text.chars() {
@@ -2246,7 +2643,7 @@ mod tests {
     fn stream_parser_incremental_tool_call_edge_cases() {
         // 1. Truncation mid-parameter must NOT synthesize a completed call or increment tool_calls_seen()
         let truncated = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">partial code";
-        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, false, true);
         let mut deltas = Vec::new();
         p.push(truncated, &mut deltas);
         p.finish(&mut deltas);
@@ -2258,7 +2655,7 @@ mod tests {
             (json!("write_file"), json!({"path": "/tmp/a.py", "content": "if a < b and x > y:\n    print(\"hi \\\"there\\\"\")\n"})),
             (json!("run"), json!({"cmd": "python3 /tmp/a.py"})),
         ]);
-        let mut p2 = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut p2 = StreamParser::build(ThinkingMode::Chat, true, false, false, true);
         let mut d2 = Vec::new();
         for ch in calls.chars() {
             let mut b = [0u8; 4];
@@ -2358,7 +2755,7 @@ mod tests {
 
         // Incremental streaming (both whole-chunk and char-by-char) must produce identical JSON args
         for char_by_char in [false, true] {
-            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, false, true);
             let mut out = Vec::new();
             if char_by_char {
                 for ch in full.chars() {
@@ -2390,11 +2787,106 @@ mod tests {
                 "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n{bad_param}<｜DSML｜ parameter name=\"ok\" string=\"true\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>{EOS}"
             );
             assert!(parse_message_from_completion_text(&bad, ThinkingMode::Chat, Encoding::V41_1214).is_err());
-            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, false, true);
             let mut out = Vec::new();
             p.push(&bad, &mut out);
             p.finish(&mut out);
             assert_eq!(p.tool_calls_seen(), 0);
         }
+    }
+
+    #[test]
+    fn suppressed_tools_strips_dsml_and_keeps_prose() {
+        for block in [
+            "Hello.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ls\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> Done.",
+            "Hello.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"ls\">\n<｜DSML｜ parameter name=\"p\" string=\"true\">/</｜DSML｜ parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls> Done.",
+            "Hello.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"ls\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls> Done.",
+        ] {
+            for char_by_char in [false, true] {
+                let mut p = StreamParser::with_suppress_tools(ThinkingMode::Chat, true);
+                let mut out = Vec::new();
+                if char_by_char {
+                    for ch in block.chars() {
+                        let mut b = [0u8; 4];
+                        p.push(ch.encode_utf8(&mut b), &mut out);
+                    }
+                } else {
+                    p.push(block, &mut out);
+                }
+                p.finish(&mut out);
+                assert_eq!(p.tool_calls_seen(), 0);
+                assert!(!p.had_incomplete_tool_call());
+                let text: String = out.iter().filter_map(|d| match d {
+                    Delta::Content(s) => Some(s.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(text, "Hello. Done.", "block={block:?} char_by_char={char_by_char}");
+            }
+        }
+        // Truncated suppressed block at max_tokens is dropped cleanly without leaking DSML.
+        let cut = "Answer: 42\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"cmd\" string=\"true\">rm";
+        let mut p = StreamParser::with_suppress_tools(ThinkingMode::Chat, true);
+        let mut out = Vec::new();
+        p.push(cut, &mut out);
+        p.finish(&mut out);
+        assert_eq!(p.tool_calls_seen(), 0);
+        let text: String = out.iter().filter_map(|d| match d { Delta::Content(s) => Some(s.as_str()), _ => None }).collect();
+        assert_eq!(text, "Answer: 42");
+    }
+
+    #[test]
+    fn unspaced_nested_and_orphan_dsml() {
+        // 1. Unspaced <｜DSML｜function_calls> with unspaced parameter tags
+        let fc = concat!(
+            "Checking.\n\n<｜DSML｜function_calls>\n",
+            "<｜DSML｜invoke name=\"read\">\n",
+            "<｜DSML｜parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n</｜DSML｜function_calls><｜end▁of▁sentence｜>"
+        );
+        let mut p = StreamParser::with_tools(ThinkingMode::Chat, true);
+        let mut out = Vec::new();
+        p.push(fc, &mut out);
+        p.finish(&mut out);
+        assert_eq!(p.tool_calls_seen(), 1);
+        assert!(out.iter().any(|d| matches!(d, Delta::ToolCall(0, name, args) if name == "read" && args.contains("src/main.rs"))));
+
+        // 2. Balanced nested DSML markup inside a parameter value stays literal text (both streaming & non-streaming)
+        let inner_doc = "Example: <｜DSML｜ parameter name=\"x\" string=\"true\">hello</｜DSML｜ parameter> end";
+        let nested = format!(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"body\" string=\"true\">{inner_doc}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>{EOS}"
+        );
+        for stream_tools in [false, true] {
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, false, stream_tools);
+            let mut out = Vec::new();
+            for ch in nested.chars() {
+                let mut b = [0u8; 4];
+                p.push(ch.encode_utf8(&mut b), &mut out);
+            }
+            p.finish(&mut out);
+            assert_eq!(p.tool_calls_seen(), 1, "stream_tools={stream_tools}");
+            let args_json: String = if stream_tools {
+                out.iter().filter_map(|d| match d { Delta::ToolCallArgs(0, s) => Some(s.as_str()), _ => None }).collect()
+            } else {
+                out.iter().find_map(|d| match d { Delta::ToolCall(0, _, a) => Some(a.clone()), _ => None }).unwrap()
+            };
+            let parsed: Value = serde_json::from_str(&args_json).unwrap();
+            assert_eq!(parsed["body"], inner_doc, "stream_tools={stream_tools}");
+        }
+
+        // 3. Self-aborted orphan parameter opener followed by valid parameter is skipped
+        let orphan = concat!(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n",
+            "<｜DSML｜ parameter name<|/dev/null>\n",
+            "<｜DSML｜ parameter name=\"cmd\" string=\"true\">ls -la</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+        );
+        let mut p = StreamParser::with_tools(ThinkingMode::Chat, true);
+        let mut out = Vec::new();
+        p.push(orphan, &mut out);
+        p.finish(&mut out);
+        assert_eq!(p.tool_calls_seen(), 1);
+        let args = out.iter().find_map(|d| match d { Delta::ToolCall(0, n, a) if n == "bash" => Some(a.clone()), _ => None }).unwrap();
+        let parsed: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(parsed["cmd"], "ls -la");
     }
 }
