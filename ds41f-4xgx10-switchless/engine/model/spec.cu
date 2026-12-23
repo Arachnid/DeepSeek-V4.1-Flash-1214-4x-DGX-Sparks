@@ -2255,6 +2255,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   in.rows = R;
   in.nsess = b.n;
   in.step = (uint32_t)n;
+  mask_in(in, n);
   spec_fill_batch(in, b.verify ? ops::kSpecHostVerify : ops::kSpecGiven, b);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
@@ -2291,6 +2292,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   in.rows = 1;  // the device's
   in.nsess = b.n;
   in.step = (uint32_t)n;
+  mask_in(in, n);
   spec_fill_batch(in, ops::kSpecVerify, b);
   if (store) {
     if (late.on) die("model: two steps wait for their tokens");

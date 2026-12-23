@@ -395,6 +395,17 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   in_ctr = dalloc<uint32_t>(1);
   fb = dalloc<int32_t>(kMaxRows);
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
+  // grammar masks (docs/structured-output.md): the mask ring, unless DSGB10_GRAMMAR=0 (then every sampler gets a
+  // null GrammarMask and the graphs are node for node the graphs of before)
+  if (!getenv("DSGB10_GRAMMAR") || atoi(getenv("DSGB10_GRAMMAR")) != 0) {
+    mask_hdr_h = halloc<grammar::MaskHdr>(grammar::kMaskSlots);
+    mask_bits_h = halloc<uint32_t>((size_t)grammar::kMaskSlots * kMaxRows * grammar::kMaskWords);
+    mask_stall_h = halloc<ops::MaskStall>(1);
+    for (int i = 0; i < grammar::kMaskSlots; ++i)
+      for (int r = 0; r < kMaxRows; ++r) mask_hdr_h[i].row[r] = -1;
+    if (getenv("DSGB10_GRAMMAR_CHECK") && atoi(getenv("DSGB10_GRAMMAR_CHECK")) != 0)
+      mask_chk_h = halloc<grammar::MaskCheck>(ops::kOutSlots);
+  }
   skip_ix_d = dalloc<uint8_t>(2);
   CUDA_CHECK(cudaMemsetAsync(skip_ix_d, 0, 2, st));
   ver_seq_h = halloc<VerSeq>(ops::kOutSlots);
@@ -1284,7 +1295,48 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
   in.step = (uint32_t)n;
   in.sbatch = 0;
   in.spec = ops::kSpecOff;
+  mask_in(in, n);
   return in;
+}
+
+// ---- grammar masks: the host's side of the ring (model.h) -------------------------------------------------------
+void Model::Impl::mask_in(ops::StepIn& in, uint64_t n) {
+  static_assert(grammar::kMaskSlots == ops::kOutSlots, "MaskCheck is indexed as SampleOut");
+  const int slot = (int)(n % grammar::kMaskSlots);
+  const bool on = mask_hdr_h && mask_armed;
+  in.mask_slot = (uint32_t)slot;
+  in.mask_seq = (uint32_t)n + 1;
+  in.any_masked = on ? 1 : 0;
+  in.mask_pad_[0] = in.mask_pad_[1] = in.mask_pad_[2] = 0;
+  // a slot published ahead of its step's launch (mask_begin(next_step())) stays published
+  const bool ahead = mask_hdr_h && __atomic_load_n(&mask_hdr_h[slot].seq, __ATOMIC_ACQUIRE) == (uint32_t)n + 1;
+  mask_state[slot] = !on ? kMaskOff : ahead ? kMaskPublished : kMaskArmed;
+  if (mask_chk_h) std::memset(&mask_chk_h[slot], 0, sizeof(grammar::MaskCheck));
+}
+
+grammar::MaskHdr* Model::Impl::mask_begin(uint64_t n, uint32_t** bits) {
+  if (!mask_hdr_h) die("model: mask_begin without grammar support (DSGB10_GRAMMAR=0)");
+  if (n > n_steps || n + grammar::kMaskSlots < n_steps + 1)
+    die("model: mask_begin of step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
+  // the step that used the slot before has read it (a launched step's StepIn slot was freed the same way)
+  if (n >= (uint64_t)grammar::kMaskSlots) wait_done(n - grammar::kMaskSlots);
+  const int slot = (int)(n % grammar::kMaskSlots);
+  grammar::MaskHdr& h = mask_hdr_h[slot];
+  if (__atomic_load_n(&h.seq, __ATOMIC_ACQUIRE) == (uint32_t)n + 1)
+    die("model: the masks of step %llu were published already", (unsigned long long)n);
+  for (int r = 0; r < kMaxRows; ++r) h.row[r] = -1;
+  h.rows = 0, h.hash = 0;
+  *bits = mask_bits_h + (size_t)slot * kMaxRows * grammar::kMaskWords;
+  return &h;
+}
+
+void Model::Impl::mask_publish(uint64_t n, int rows) {
+  const int slot = (int)(n % grammar::kMaskSlots);
+  grammar::MaskHdr& h = mask_hdr_h[slot];
+  h.rows = (uint32_t)rows;
+  h.hash = mask_chk_h ? grammar::mask_hash(h, std::min(rows, (int)kMaxRows), mask_bits_h + (size_t)slot * kMaxRows * grammar::kMaskWords) : 0;
+  __atomic_store_n(&h.seq, (uint32_t)n + 1, __ATOMIC_RELEASE);
+  if (n < n_steps) mask_state[slot] = kMaskPublished;
 }
 
 uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink) {
@@ -1360,6 +1412,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   in.step = (uint32_t)n;
   in.sbatch = 0;
   in.spec = ops::kSpecOff;
+  mask_in(in, n);
   if (store) {
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;
@@ -1432,6 +1485,20 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
+  // grammar: a step launched with constrained rows whose masks the host never published would spin in its sampler
+  // for ever. That is a bug of the loop that launched it; do not hang on it: publish "no row masked" (every token
+  // such a step samples is still checked by its request's matcher when it is committed, so nothing malformed gets
+  // out: the request ends with a grammar error instead), and say so. With DSGB10_GRAMMAR_CHECK=1 it is fatal.
+  if (mask_hdr_h && n + grammar::kMaskSlots >= n_steps && mask_state[n % grammar::kMaskSlots] == kMaskArmed &&
+      in_h[n % ops::kInSlots].step == (uint32_t)n) {
+    if (mask_chk_h) die("grammar: step %llu is waited for without its masks", (unsigned long long)n);
+    if (mask_missed++ < 16)
+      std::fprintf(stderr, "ERROR: grammar: step %llu is waited for without its masks; published unmasked\n",
+                   (unsigned long long)n);
+    uint32_t* bits;
+    mask_begin(n, &bits);
+    mask_publish(n, 0);
+  }
   // DSGB10_WAIT_YIELD=1 (low-power waits, server/main.cpp): a failed poll of the step's sample ends in sched_yield(),
   // a WFET wait of at most DSGB10_YIELD_WFE_NS; unset: the busy poll, one core at 100 % for the whole step
   static const bool wait_yield = getenv("DSGB10_WAIT_YIELD") && atoi(getenv("DSGB10_WAIT_YIELD")) != 0;
@@ -1462,7 +1529,7 @@ cudaGraphExec_t Model::Impl::ensure_sample_graph(int max_rows) {
   cudaGraphConditionalHandle h_exact{};
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, max_rows, {},
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), nullptr, max_rows, {},
               exact_sample_ctx(h_exact, true));
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1478,7 +1545,7 @@ cudaGraphExec_t Model::Impl::ensure_sample_graph(int max_rows) {
   cudaGraphNode_t enode;
   CUDA_CHECK(cudaGraphAddNode(&enode, g, sdeps.data(), nullptr, sdeps.size(), &ep));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, nullptr, exact_sample_ctx(h_exact, true), st);
+  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, nullptr, exact_sample_ctx(h_exact, true), st, gmask());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
@@ -1506,8 +1573,8 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
   g_xbody = tf_solo && exact_solo() && R > kDecodeRows;
   ops::step_in(in_h, in_ctr, fb, in_d, st, opt.kv_pool != 0);
   forward_rows(R, ctx, 0, nullptr, 0);
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R), {},
-              exact_sample_ctx(h_exact, true));
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), nullptr,
+              ops::row_budget(R), {}, exact_sample_ctx(h_exact, true));
   g_xbody = false;
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1523,7 +1590,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
   cudaGraphNode_t enode;
   CUDA_CHECK(cudaGraphAddNode(&enode, g, sdeps.data(), nullptr, sdeps.size(), &ep));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, nullptr, exact_sample_ctx(h_exact, true), st);
+  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, nullptr, exact_sample_ctx(h_exact, true), st, gmask());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
