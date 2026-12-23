@@ -11,7 +11,8 @@ int main() {
   CHECK(m.plan(7680, 2560, true, true, 19, false).projection == P::defer_last);
   CHECK(m.plan(7680, 2560, true, true, 20, false).projection == P::immediate);
   CHECK(m.plan(7680, 2560, true, true, 19, true).projection == P::immediate);
-  CHECK(!m.plan(7679, 2560, true, true, 0, false).split_ffn);
+  CHECK(m.plan(7679, 2560, true, true, 0, false).split_ffn);
+  CHECK(!m.plan(6400, 2560, true, true, 0, false).split_ffn);
   CHECK(!m.plan(7680, 2560, false, true, 0, false).split_ffn);
   m.ab_wo = true;
   CHECK(m.plan(6144, 2048, true, true, 10, false).projection == P::defer_all);

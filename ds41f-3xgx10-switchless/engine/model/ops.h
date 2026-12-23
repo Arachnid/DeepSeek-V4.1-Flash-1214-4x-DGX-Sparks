@@ -225,7 +225,9 @@ void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, u
 // kv [R][6400] from wkv; w [4][5120] = q_weight * k_weight (fp32).
 void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s,
                     const int* kv_idx = nullptr);
-// y = bf16(h + gate * value) from the gathered parts [4][R][kEngramPartBytes]; y may alias x.
+void engram_partial_all(const bf16* x, const bf16* kv, size_t kv_rank_stride, const float* w, int R, uint8_t* out,
+                        cudaStream_t s, const int* kv_idx = nullptr);
+// y = bf16(h + gate * value) from the gathered parts [kRanks][R][kEngramPartBytes]; y may alias x.
 void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s);
 
 // ---- collectives fused with their neighbours (fused.cu) ----

@@ -57,11 +57,12 @@ SLOTS="${CALLER_SLOTS:-16}"
 MAX_CTX="${CALLER_MAX_CTX:-1048576}"
 : "${KV_BLOCKS:=32}"
 : "${SESSION_GIB:=0.5}"
-: "${WEAVE_ROWS:=7680}"
-: "${RING_CAP:=8}"
+: "${PREFILL_ROWS:=16320}"
+: "${WEAVE_ROWS:=8160}"
+: "${RING_CAP:=16777216}"
 : "${ENGRAM_CACHE:=512}"
 : "${DISK_GIB:=32}"
-: "${DRAFT1:=4}"
+: "${DRAFT1:=5}"
 : "${COMPACT_SCALES:=1}"
 : "${MIN_AVAIL_GIB:=100}"
 
@@ -141,9 +142,32 @@ build_k3_service_env() {
   addrs=$(detect_listen_addrs)
 
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --kv-blocks $KV_BLOCKS --session-gib $SESSION_GIB"
-  eargs+=" --weave-rows $WEAVE_ROWS --ring-cap $RING_CAP --engram-cache $ENGRAM_CACHE --disk-gib $DISK_GIB"
-  eargs+=" --setenv DSGB10_DRAFT1=$DRAFT1"
+  eargs+=" --prefill-rows $PREFILL_ROWS --weave-rows $WEAVE_ROWS --ring-cap $RING_CAP --engram-cache-mib $ENGRAM_CACHE --disk-gib $DISK_GIB"
+  eargs+=" --setenv DSGB10_DRAFT1=$DRAFT1 --setenv DSGB10_WIDE=64 --setenv DSGB10_WIDE_COST=24,2.2,57,1.1"
+  eargs+=" --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1"
+  eargs+=" --setenv DSGB10_CF_MLP=$CF_MLP_FILE --setenv DSGB10_CF_ALPHA=1.0"
+  eargs+=" --setenv DSGB10_CERT=1 --setenv DSGB10_CERT_DELTA=8.5"
+  eargs+=" --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2"
+  eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560"
+  eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=${DSGB10_DRAFT_MAXB:-4}"
+  eargs+=" --setenv DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"
+  eargs+=" --setenv DSGB10_REUSE_EXACT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_GATE_SEP=1"
   [[ "$COMPACT_SCALES" != 1 ]] || eargs+=" --setenv DSGB10_COMPACT_SCALES=1"
+  if [[ "$GSAMPLE" != 0 ]]; then
+    eargs+=" --setenv DSGB10_GSAMPLE=$GSAMPLE --setenv DSGB10_GCOUPLE=$GCOUPLE"
+  fi
+  if [[ "$COPY_DRAFTS" == 1 ]]; then
+    eargs+=" --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_LOG=1 --setenv DSGB10_COPY_ENTER=32"
+    eargs+=" --setenv DSGB10_COPY_SHARED=0 --setenv DSGB10_COPY_ROWS=64"
+    eargs+=" --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 --setenv DSGB10_BATCH_EXACT=1"
+    eargs+=" --setenv DSGB10_EXACT_SOLO=${DSGB10_EXACT_SOLO:-136} --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1"
+  fi
+  if [[ "$ATTIC" == 0 || "$ATTIC" == off || "$ATTIC" == false ]]; then
+    eargs+=" --setenv SPARK_ATTIC=0"
+  else
+    eargs+=" --setenv SPARK_ATTIC=1 --setenv SPARK_ATTIC_SOCK=$SPARK_ATTIC_SOCK --setenv SPARK_ATTIC_KEY_FILE=$SPARK_ATTIC_KEY_FILE"
+  fi
   if [[ "$OEA" != off && -n "$OEA" ]]; then
     eargs+=" --setenv DSGB10_OEA=$OEA"
   else

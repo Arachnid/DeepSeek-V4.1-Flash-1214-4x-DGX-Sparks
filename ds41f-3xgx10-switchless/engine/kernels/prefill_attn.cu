@@ -28,7 +28,9 @@ namespace dsk {
 namespace {
 
 using attn::kHead;
-using attn::kHeads;
+// Both MMA paths have 16 physical head rows per tile. Only the local
+// path has compact global strides (8 live heads at TP=8).
+constexpr int kHeads = 16;
 using attn::kRope;
 using attn::kWindow;
 
@@ -487,24 +489,26 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
 namespace {
 
 constexpr int kThreads64 = 512;
-constexpr int kBlk64 = 32;
-constexpr int kPS64 = kBlk64 + 8;  // 40 halves
-constexpr int kCodeB64 = kBlk64 * 512;  // 16384 B
-constexpr int kSclB64 = kBlk64 * 32;    // 1024 B
+constexpr int kBlk64 = 32;            // FP8 window block size (4 blocks x 32 = 128 keys)
+constexpr int kBlk64Fp4 = 64;         // FP4 compressed block size (8 blocks x 64 = 512 keys, 256 B/key)
+constexpr int kPS64 = kBlk64Fp4 + 8;  // 72 halves (covers both 32-key window and 64-key FP4)
+constexpr int kCodeB64 = kBlk64 * 512;       // 16384 B (= 32 x 512 B FP8 = 64 x 256 B FP4!)
+constexpr int kSclB64 = kBlk64Fp4 * 32;      // 2048 B (64 x 32 B FP4)
 
-constexpr int kQReg64 = 3;   // s = 0..2 in registers (12 regs), s = 3..15 in SMEM (53248 B) -> STACK: 0!
-constexpr int kQHi64 = 16 - kQReg64;  // 13
+constexpr int kQReg64 = 4;            // s = 0..3 in registers (16 regs), s = 4..15 in SMEM (49152 B)
+constexpr int kQHi64 = 16 - kQReg64;  // 12
 constexpr int kOffCode64 = 0;
 constexpr int kOffScl64 = kOffCode64 + 2 * kCodeB64;                 // 32768
-constexpr int kOffVal64 = kOffScl64 + 2 * kSclB64;                   // 34816
-constexpr int kOffQhi64 = kOffVal64 + 2 * kBlk64;                    // 34880 (16B aligned)
-constexpr int kOffTk64 = kOffQhi64 + 4 * 2 * kQHi64 * 32 * 16;       // 88128 (53248 B Q_hi)
-// Each hg owns its own 2048 B slice of Sx (4 warps x 32 x 4 floats) which also holds its own 1280 B P[hg] -> 100% disjoint!
-constexpr int kOffSx64 = kOffTk64 + kMaxK * 4;                       // 90176 (2048 B Tk)
-constexpr int kOffRed64 = kOffSx64 + 16 * 32 * 4 * 4;                // 98368 (8192 B Sx/P)
-constexpr int kOffTab64 = kOffRed64 + 4 * 2 * 2 * kHeads * 4;        // 99392 (1024 B Red)
-constexpr int kOffUpd64 = kOffTab64 + 2 * (kRope / 2) * 8;           // 99904 (512 B Tab)
-constexpr int kSmem64 = kOffUpd64 + 16;                              // 99920 <= 101376
+constexpr int kOffVal64 = kOffScl64 + 2 * kSclB64;                   // 36864
+constexpr int kOffQhi64 = kOffVal64 + 2 * kBlk64Fp4;                 // 36992 (16B aligned)
+constexpr int kOffTk64 = kOffQhi64 + 4 * 2 * kQHi64 * 32 * 16;       // 86144 (49152 B Q_hi)
+// Each hg owns its own 2304 B slice of Sx/P (16 heads x 72 halves x 2 B = 2304 B >= 2048 B Sx) -> 100% disjoint!
+constexpr int kHgPSBytes64 = kHeads * kPS64 * 2;                     // 2304 B (multiple of 256)
+constexpr int kOffSx64 = kOffTk64 + kMaxK * 4;                       // 88192 (2048 B Tk)
+constexpr int kOffRed64 = kOffSx64 + 4 * kHgPSBytes64;               // 97408 (9216 B Sx/P)
+constexpr int kOffTab64 = kOffRed64 + 4 * 2 * 4 * kHeads * 4;        // 99456 (2048 B Red: 4 lw x 16 heads x m/l)
+constexpr int kOffUpd64 = kOffTab64 + 2 * (kRope / 2) * 8;           // 99968 (512 B Tab)
+constexpr int kSmem64 = kOffUpd64 + 16;                              // 99984 <= 101376
 static_assert(kSmem64 <= 101376, "shared memory 64H");
 
 struct P64Args {
@@ -529,8 +533,8 @@ __device__ __forceinline__ void issue_block64(const P64Args& a, uint8_t* sm, int
   const int tid = threadIdx.x;
   uint8_t* cod = sm + kOffCode64 + st * kCodeB64;
   uint8_t* scl = sm + kOffScl64 + st * kSclB64;
-  uint8_t* val = sm + kOffVal64 + st * kBlk64;
-  if (b < 4) {  // 4 window blocks of 32 keys = 128 window keys
+  uint8_t* val = sm + kOffVal64 + st * kBlk64Fp4;
+  if (b < 4) {  // 4 window blocks of 32 FP8 keys = 128 window keys
     const int c = tid & 31;
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
@@ -543,16 +547,19 @@ __device__ __forceinline__ void issue_block64(const P64Args& a, uint8_t* sm, int
         val[k] = ok;
       }
     }
-  } else {
-    const int* tk = reinterpret_cast<const int*>(sm + kOffTk64) + kBlk64 * (b - 4);
+  } else {  // 64 FP4 keys packed at 256 B/key (16384 B = exact kCodeB64)
+    const int* tk = reinterpret_cast<const int*>(sm + kOffTk64) + kBlk64Fp4 * (b - 4);
     const int c = tid & 15;
-    const int k = tid >> 4;  // 512 / 16 = 32 keys in 1 shot!
-    const int kp = tk[k];
-    const bool ok = kp >= 0;
-    const size_t e = ok ? (size_t)kp : 0;
-    pa::cp16(cod + k * 512 + swz(k, c) * 16, a.ckv.kv + e * (kHead / 2) + c * 16, ok);
-    if (c < 2) pa::cp16(scl + k * 32 + c * 16, a.ckv.sc + e * 32 + c * 16, ok);
-    if (c == 0) val[k] = ok;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int k = (tid >> 4) + 32 * it;
+      const int kp = tk[k];
+      const bool ok = kp >= 0;
+      const size_t e = ok ? (size_t)kp : 0;
+      pa::cp16(cod + k * 256 + swz(k, c) * 16, a.ckv.kv + e * (kHead / 2) + c * 16, ok);
+      if (c < 2) pa::cp16(scl + k * 32 + c * 16, a.ckv.sc + e * 32 + c * 16, ok);
+      if (c == 0) val[k] = ok;
+    }
   }
 }
 
@@ -571,7 +578,8 @@ __device__ __forceinline__ void issue_tab64(const P64Args& a, uint8_t* sm, int p
 __device__ __forceinline__ void load_q64(const P64Args& a, uint8_t* sm, const float2* tb, int r, int hg, int kg,
                                          int dg, uint32_t (&qa_reg)[kQReg64][4]) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const uint16_t* qg = a.q + (size_t)hg * a.grp_stride + (size_t)r * kHeads * kHead;
+  // A hardware group spans two rank slices at TP=8.
+  const uint16_t* qg = a.q + (size_t)hg * (kHeads / attn::kHeads) * a.grp_stride + (size_t)r * attn::kHeads * kHead;
   uint4* qhi_base = reinterpret_cast<uint4*>(sm + kOffQhi64) + ((hg * 2 + dg) * kQHi64) * 32;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -581,7 +589,7 @@ __device__ __forceinline__ void load_q64(const P64Args& a, uint8_t* sm, const fl
     for (int hh = 0; hh < 2; ++hh) {
       const int h = g + 8 * hh;
       const int c = 32 * dg + 8 * t + i, d0 = 8 * c;
-      const uint4 v = __ldg(reinterpret_cast<const uint4*>(qg + h * kHead + d0));
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(qg + (h / attn::kHeads) * a.grp_stride + (h % attn::kHeads) * kHead + d0));
       float x[8];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -619,57 +627,76 @@ __device__ __forceinline__ void load_q64(const P64Args& a, uint8_t* sm, const fl
   }
 }
 
-template <bool FP8>
-__device__ __forceinline__ void qk_block64(const uint8_t* cod, const uint8_t* scl, const uint4* qhi_base, int kg,
-                                           int dg, const uint32_t (&qa_reg)[kQReg64][4], float (&acc)[2][4]) {
+__device__ __forceinline__ void qk_block64_fp8(const uint8_t* cod, const uint8_t* scl, const uint4* qhi_base, int kg,
+                                               int dg, const uint32_t (&qa_reg)[kQReg64][4], float (&acc)[2][4]) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  uint32_t h0[2], h1[2];
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
     const int k = 16 * kg + 8 * j + g;
-    const uint8_t* row = cod + k * 512;
-    if constexpr (FP8) {
-      uint4 c[4];
+    const uint32_t e2 = *reinterpret_cast<const uint16_t*>(scl + k * 32 + 8 * dg + 2 * t);
+    uint32_t a0 = pa::ue8m0_h(e2 & 0xff), a1 = pa::ue8m0_h(e2 >> 8);
+    h0[j] = a0 | (a0 << 16);
+    h1[j] = a1 | (a1 << 16);
+  }
+#pragma unroll 1
+  for (int q = 0; q < 4; ++q) {
+    uint4 c[2];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) c[i] = *reinterpret_cast<const uint4*>(row + swz(k, 16 * dg + 4 * t + i) * 16);
-      const uint32_t e2 = *reinterpret_cast<const uint16_t*>(scl + k * 32 + 8 * dg + 2 * t);
-      uint32_t h0 = pa::ue8m0_h(e2 & 0xff), h1 = pa::ue8m0_h(e2 >> 8);
-      h0 |= h0 << 16;
-      h1 |= h1 << 16;
+    for (int j = 0; j < 2; ++j) {
+      const int k = 16 * kg + 8 * j + g;
+      c[j] = *reinterpret_cast<const uint4*>(cod + k * 512 + swz(k, 16 * dg + 4 * t + q) * 16);
+    }
 #pragma unroll
-      for (int s = 0; s < 16; ++s) {
-        const uint32_t wd = pa::word_of(c[s >> 2], s & 3), hs = s < 8 ? h0 : h1;
-        uint32_t qv[4];
-        if (s < kQReg64) {
-          qv[0] = qa_reg[s][0]; qv[1] = qa_reg[s][1]; qv[2] = qa_reg[s][2]; qv[3] = qa_reg[s][3];
-        } else {
-          const uint4 u = qhi_base[(s - kQReg64) * 32 + lane];
-          qv[0] = u.x; qv[1] = u.y; qv[2] = u.z; qv[3] = u.w;
-        }
+    for (int r = 0; r < 4; ++r) {
+      uint32_t qv[4];
+      if (q == 0) {
+        qv[0] = qa_reg[r][0]; qv[1] = qa_reg[r][1]; qv[2] = qa_reg[r][2]; qv[3] = qa_reg[r][3];
+      } else {
+        const uint4 u = qhi_base[(4 * q + r - kQReg64) * 32 + lane];
+        qv[0] = u.x; qv[1] = u.y; qv[2] = u.z; qv[3] = u.w;
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t wd = pa::word_of(c[j], r), hs = q < 2 ? h0[j] : h1[j];
         pa::mma_f16(acc[j], qv, pa::hmul2(pa::e4m3x2_h2(wd), hs), pa::hmul2(pa::e4m3x2_h2(wd >> 16), hs));
       }
-    } else {
-      uint4 c[2];
+    }
+  }
+}
+
+// 16-key FP4 half-block (2 tiles of 8 keys starting at k0): s-outer shares Q_hi 2x with zero register spill!
+__device__ __forceinline__ void qk_block64_fp4_half(const uint8_t* cod, const uint8_t* scl, const uint4* qhi_base,
+                                                    int k0, int dg, const uint32_t (&qa_reg)[kQReg64][4],
+                                                    float (&acc)[2][4]) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
-      for (int i = 0; i < 2; ++i) c[i] = *reinterpret_cast<const uint4*>(row + swz(k, 8 * dg + 2 * t + i) * 16);
-      const uint32_t e4 = *reinterpret_cast<const uint32_t*>(scl + k * 32 + 16 * dg + 4 * t);
-      uint32_t hs[4];
+  for (int j = 0; j < 2; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+#pragma unroll 1
+  for (int q = 0; q < 4; ++q) {
+    uint2 c2[2];
+    uint32_t hs[2];
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t b = (e4 >> (8 * q)) & 0xff;
-        hs[q] = pa::e4m3x2_h2(b | (b << 8));
+    for (int j = 0; j < 2; ++j) {
+      const int k = k0 + 8 * j + g;
+      c2[j] = *reinterpret_cast<const uint2*>(cod + k * 256 + swz(k, 8 * dg + 2 * t + (q >> 1)) * 16 + (q & 1) * 8);
+      const uint32_t b = scl[k * 32 + 16 * dg + 4 * t + q];
+      hs[j] = pa::e4m3x2_h2(b | (b << 8));
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      uint32_t qv[4];
+      if (q == 0) {
+        qv[0] = qa_reg[r][0]; qv[1] = qa_reg[r][1]; qv[2] = qa_reg[r][2]; qv[3] = qa_reg[r][3];
+      } else {
+        const uint4 u = qhi_base[(4 * q + r - kQReg64) * 32 + lane];
+        qv[0] = u.x; qv[1] = u.y; qv[2] = u.z; qv[3] = u.w;
       }
 #pragma unroll
-      for (int s = 0; s < 16; ++s) {
-        const uint32_t wd = pa::word_of(c[s >> 3], (s & 7) >> 1) >> (16 * (s & 1));
-        uint32_t qv[4];
-        if (s < kQReg64) {
-          qv[0] = qa_reg[s][0]; qv[1] = qa_reg[s][1]; qv[2] = qa_reg[s][2]; qv[3] = qa_reg[s][3];
-        } else {
-          const uint4 u = qhi_base[(s - kQReg64) * 32 + lane];
-          qv[0] = u.x; qv[1] = u.y; qv[2] = u.z; qv[3] = u.w;
-        }
-        pa::mma_f16(acc[j], qv, pa::hmul2(pa::e2m1x2_h2(wd), hs[s >> 2]), pa::hmul2(pa::e2m1x2_h2(wd >> 8), hs[s >> 2]));
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t wd = ((r & 2) ? c2[j].y : c2[j].x) >> (16 * (r & 1));
+        pa::mma_f16(acc[j], qv, pa::hmul2(pa::e2m1x2_h2(wd), hs[j]), pa::hmul2(pa::e2m1x2_h2(wd >> 8), hs[j]));
       }
     }
   }
@@ -679,8 +706,9 @@ template <bool FP8>
 __device__ __forceinline__ void pv_block64(const uint8_t* cod, const uint8_t* scl, const uint16_t* ps, int w_dim,
                                            float (&o)[8][4]) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-#pragma unroll
-  for (int s = 0; s < kBlk64 / 16; ++s) {
+  constexpr int kNSteps = (FP8 ? kBlk64 : kBlk64Fp4) / 16;
+#pragma unroll 1
+  for (int s = 0; s < kNSteps; ++s) {
     uint32_t af[4];
     pa::ldsm_x4(af, ps + (lane & 15) * kPS64 + 16 * s + (lane >> 4) * 8);
     const int k0 = 16 * s + 2 * t;
@@ -707,7 +735,7 @@ __device__ __forceinline__ void pv_block64(const uint8_t* cod, const uint8_t* sc
       uint32_t v[4], sb[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        v[i] = *reinterpret_cast<const uint32_t*>(cod + ks[i] * 512 + swz(ks[i], c) * 16 + off);
+        v[i] = *reinterpret_cast<const uint32_t*>(cod + ks[i] * 256 + swz(ks[i], c) * 16 + off);
         sb[i] = scl[ks[i] * 32 + 4 * w_dim + (g >> 1)];
       }
       const uint32_t s01 = pa::e4m3x2_h2(sb[0] | sb[1] << 8), s23 = pa::e4m3x2_h2(sb[2] | sb[3] << 8);
@@ -729,11 +757,11 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const int hg = w >> 2, lw = w & 3, kg = lw >> 1, dg = lw & 1, g = lane >> 2, t = lane & 3;
-  float* sx = reinterpret_cast<float*>(sm + kOffSx64);
-  float* red_m = reinterpret_cast<float*>(sm + kOffRed64) + hg * 4 * kHeads;
-  float* red_l = red_m + 2 * kHeads;
-  // Each hg's P (1280 B) sits inside hg's own 2048 B Sx slice -> zero cross-group aliasing!
-  uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffSx64 + hg * 2048);
+  // Each hg owns its own 2304 B slice for both Sx (2048 B) and P (2304 B) -> zero cross-group aliasing!
+  float* sx_hg = reinterpret_cast<float*>(sm + kOffSx64 + hg * kHgPSBytes64);
+  float* red_m = reinterpret_cast<float*>(sm + kOffRed64) + hg * 8 * kHeads;
+  float* red_l = red_m + 4 * kHeads;
+  uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffSx64 + hg * kHgPSBytes64);
   uint32_t* upd = reinterpret_cast<uint32_t*>(sm + kOffUpd64);
   const uint4* qhi_base = reinterpret_cast<const uint4*>(sm + kOffQhi64) + ((hg * 2 + dg) * kQHi64) * 32;
 
@@ -777,16 +805,15 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
 
     const uint8_t* cod = sm + kOffCode64 + st * kCodeB64;
     const uint8_t* scl = sm + kOffScl64 + st * kSclB64;
-    const uint8_t* val = sm + kOffVal64 + st * kBlk64;
+    const uint8_t* val = sm + kOffVal64 + st * kBlk64Fp4;
     float s[2][4];
-    if (b < 4)
-      qk_block64<true>(cod, scl, qhi_base, kg, dg, qa_reg, s);
-    else
-      qk_block64<false>(cod, scl, qhi_base, kg, dg, qa_reg, s);
-    // Asymmetric score exchange: dg==1 publishes both j=0,1 into hg's 2048 B Sx slice, 1 pair barrier (down from 4!),
-    // and only dg==0 computes scaled/masked scores, block maxima, and softmax probabilities P.
-    {
-      float* slot_kg = sx + (hg * 4 + kg * 2) * 128;
+    const bool is_fp8 = (b < 4);
+    const bool active_sm = is_fp8 ? (dg == 0) : true;
+    const int k_base = is_fp8 ? (16 * kg) : (16 * lw);
+    const int red_slot = is_fp8 ? kg : lw;
+    if (is_fp8) {
+      qk_block64_fp8(cod, scl, qhi_base, kg, dg, qa_reg, s);
+      float* slot_kg = sx_hg + kg * 256;
       if (dg == 1) {
         *reinterpret_cast<float4*>(slot_kg + lane * 4) = make_float4(s[0][0], s[0][1], s[0][2], s[0][3]);
         *reinterpret_cast<float4*>(slot_kg + (32 + lane) * 4) = make_float4(s[1][0], s[1][1], s[1][2], s[1][3]);
@@ -795,23 +822,51 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
       if (dg == 0) {
         const float4 p0 = *reinterpret_cast<const float4*>(slot_kg + lane * 4);
         const float4 p1 = *reinterpret_cast<const float4*>(slot_kg + (32 + lane) * 4);
-        s[0][0] = __fadd_rn(s[0][0], p0.x);
-        s[0][1] = __fadd_rn(s[0][1], p0.y);
-        s[0][2] = __fadd_rn(s[0][2], p0.z);
-        s[0][3] = __fadd_rn(s[0][3], p0.w);
-        s[1][0] = __fadd_rn(s[1][0], p1.x);
-        s[1][1] = __fadd_rn(s[1][1], p1.y);
-        s[1][2] = __fadd_rn(s[1][2], p1.z);
-        s[1][3] = __fadd_rn(s[1][3], p1.w);
+        s[0][0] = __fadd_rn(s[0][0], p0.x); s[0][1] = __fadd_rn(s[0][1], p0.y);
+        s[0][2] = __fadd_rn(s[0][2], p0.z); s[0][3] = __fadd_rn(s[0][3], p0.w);
+        s[1][0] = __fadd_rn(s[1][0], p1.x); s[1][1] = __fadd_rn(s[1][1], p1.y);
+        s[1][2] = __fadd_rn(s[1][2], p1.z); s[1][3] = __fadd_rn(s[1][3], p1.w);
+      }
+    } else {
+      float* slot_kg = sx_hg + kg * 256;
+      // Half 0 (keys 32*kg + 0..15) -> dg==0 keeps result; Half 1 (keys 32*kg + 16..31) -> dg==1 keeps result!
+      float t0[2][4];
+      qk_block64_fp4_half(cod, scl, qhi_base, 32 * kg, dg, qa_reg, t0);
+      if (dg == 1) {
+        *reinterpret_cast<float4*>(slot_kg + lane * 4) = make_float4(t0[0][0], t0[0][1], t0[0][2], t0[0][3]);
+        *reinterpret_cast<float4*>(slot_kg + (32 + lane) * 4) = make_float4(t0[1][0], t0[1][1], t0[1][2], t0[1][3]);
+      }
+      pa::bar_sync(1 + hg * 2 + kg, 64);
+      if (dg == 0) {
+        const float4 p0 = *reinterpret_cast<const float4*>(slot_kg + lane * 4);
+        const float4 p1 = *reinterpret_cast<const float4*>(slot_kg + (32 + lane) * 4);
+        s[0][0] = __fadd_rn(t0[0][0], p0.x); s[0][1] = __fadd_rn(t0[0][1], p0.y);
+        s[0][2] = __fadd_rn(t0[0][2], p0.z); s[0][3] = __fadd_rn(t0[0][3], p0.w);
+        s[1][0] = __fadd_rn(t0[1][0], p1.x); s[1][1] = __fadd_rn(t0[1][1], p1.y);
+        s[1][2] = __fadd_rn(t0[1][2], p1.z); s[1][3] = __fadd_rn(t0[1][3], p1.w);
+      }
+      qk_block64_fp4_half(cod, scl, qhi_base, 32 * kg + 16, dg, qa_reg, t0);
+      if (dg == 0) {
+        *reinterpret_cast<float4*>(slot_kg + lane * 4) = make_float4(t0[0][0], t0[0][1], t0[0][2], t0[0][3]);
+        *reinterpret_cast<float4*>(slot_kg + (32 + lane) * 4) = make_float4(t0[1][0], t0[1][1], t0[1][2], t0[1][3]);
+      }
+      pa::bar_sync(1 + hg * 2 + kg, 64);
+      if (dg == 1) {
+        const float4 p2 = *reinterpret_cast<const float4*>(slot_kg + lane * 4);
+        const float4 p3 = *reinterpret_cast<const float4*>(slot_kg + (32 + lane) * 4);
+        s[0][0] = __fadd_rn(t0[0][0], p2.x); s[0][1] = __fadd_rn(t0[0][1], p2.y);
+        s[0][2] = __fadd_rn(t0[0][2], p2.z); s[0][3] = __fadd_rn(t0[0][3], p2.w);
+        s[1][0] = __fadd_rn(t0[1][0], p3.x); s[1][1] = __fadd_rn(t0[1][1], p3.y);
+        s[1][2] = __fadd_rn(t0[1][2], p3.z); s[1][3] = __fadd_rn(t0[1][3], p3.w);
       }
     }
     float mx0 = -INFINITY, mx1 = -INFINITY;
-    if (dg == 0) {
+    if (active_sm) {
 #pragma unroll
       for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-          const int key = 16 * kg + 8 * j + 2 * t + (e & 1);
+          const int key = k_base + 8 * j + 2 * t + (e & 1);
           s[j][e] = val[key] ? __fmul_rn(s[j][e], a.scale) : -INFINITY;
           if (e < 2) mx0 = fmaxf(mx0, s[j][e]);
           else mx1 = fmaxf(mx1, s[j][e]);
@@ -822,8 +877,8 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, x));
       }
       if (t == 0) {
-        red_m[kg * kHeads + g] = mx0;
-        red_m[kg * kHeads + g + 8] = mx1;
+        red_m[red_slot * kHeads + g] = mx0;
+        red_m[red_slot * kHeads + g + 8] = mx1;
       }
     }
     if (lw == 0 && lane == 0) upd[hg] = 0u;
@@ -836,7 +891,7 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
         const float p2 = attn::bfround(expf(__fsub_rn(s[j][2], mm1))), p3 = attn::bfround(expf(__fsub_rn(s[j][3], mm1)));
         sum0 = __fadd_rn(__fadd_rn(sum0, p0), p1);
         sum1 = __fadd_rn(__fadd_rn(sum1, p2), p3);
-        const int col = 16 * kg + 8 * j + 2 * t;
+        const int col = k_base + 8 * j + 2 * t;
         *reinterpret_cast<uint32_t*>(ps + g * kPS64 + col) = pa::pack_h2(p0, p1);
         *reinterpret_cast<uint32_t*>(ps + (g + 8) * kPS64 + col) = pa::pack_h2(p2, p3);
       }
@@ -846,19 +901,23 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
         sum1 = __fadd_rn(sum1, __shfl_xor_sync(0xffffffffu, sum1, x));
       }
       if (t == 0) {
-        red_l[kg * kHeads + g] = sum0;
-        red_l[kg * kHeads + g + 8] = sum1;
+        red_l[red_slot * kHeads + g] = sum0;
+        red_l[red_slot * kHeads + g + 8] = sum1;
       }
     };
-    if (dg == 0) {
+    if (active_sm) {
       if (b > 0) make_p(m0, m1);
       const bool need_upd = (b == 0 || mx0 > m0 + kLazy || mx1 > m1 + kLazy);
       if (__any_sync(0xffffffffu, need_upd) && lane == 0) atomicOr(&upd[hg], 1u);
     }
     pa::bar_sync(9 + hg, 128);
     if (upd[hg]) {
-      const float bm0 = fmaxf(red_m[g], red_m[kHeads + g]);
-      const float bm1 = fmaxf(red_m[g + 8], red_m[kHeads + g + 8]);
+      float bm0 = fmaxf(red_m[g], red_m[kHeads + g]);
+      float bm1 = fmaxf(red_m[g + 8], red_m[kHeads + g + 8]);
+      if (!is_fp8) {
+        bm0 = fmaxf(bm0, fmaxf(red_m[2 * kHeads + g], red_m[3 * kHeads + g]));
+        bm1 = fmaxf(bm1, fmaxf(red_m[2 * kHeads + g + 8], red_m[3 * kHeads + g + 8]));
+      }
       const float mn0 = fmaxf(m0, bm0), mn1 = fmaxf(m1, bm1);
       const float al0 = expf(__fsub_rn(m0, mn0)), al1 = expf(__fsub_rn(m1, mn1));
       l0 = __fmul_rn(l0, al0);
@@ -872,15 +931,19 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
       }
       m0 = mn0;
       m1 = mn1;
-      if (dg == 0) make_p(m0, m1);
+      if (active_sm) make_p(m0, m1);
       pa::bar_sync(9 + hg, 128);
     }
-    l0 = __fadd_rn(l0, __fadd_rn(red_l[g], red_l[kHeads + g]));
-    l1 = __fadd_rn(l1, __fadd_rn(red_l[g + 8], red_l[kHeads + g + 8]));
-    if (b < 4) {
+    if (is_fp8) {
+      l0 = __fadd_rn(l0, __fadd_rn(red_l[g], red_l[kHeads + g]));
+      l1 = __fadd_rn(l1, __fadd_rn(red_l[g + 8], red_l[kHeads + g + 8]));
       pv_block64<true>(cod, scl, ps, 2 * lw, o0);
       pv_block64<true>(cod, scl, ps, 2 * lw + 1, o1);
     } else {
+      l0 = __fadd_rn(l0, __fadd_rn(__fadd_rn(__fadd_rn(red_l[g], red_l[kHeads + g]), red_l[2 * kHeads + g]),
+                                   red_l[3 * kHeads + g]));
+      l1 = __fadd_rn(l1, __fadd_rn(__fadd_rn(__fadd_rn(red_l[g + 8], red_l[kHeads + g + 8]), red_l[2 * kHeads + g + 8]),
+                                   red_l[3 * kHeads + g + 8]));
       pv_block64<false>(cod, scl, ps, 2 * lw, o0);
       pv_block64<false>(cod, scl, ps, 2 * lw + 1, o1);
     }
@@ -889,11 +952,13 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
       const float* sk = a.sink + hg * kHeads;
       const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(sk + g), m0)));
       const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(sk + g + 8), m1)));
-      uint16_t* out_g = a.out + (size_t)hg * a.grp_stride;
       auto store_half = [&](int w_dim, const float (&oh)[8][4]) {
         const int dbase = 64 * w_dim + 16 * t;
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
+          const int head = hg * kHeads + 8 * hh + g;
+          const size_t offset = (head / attn::kHeads) * a.grp_stride +
+                                ((size_t)r * attn::kHeads + head % attn::kHeads) * kHead + dbase;
           const float dd = hh ? d1 : d0;
           uint32_t wv[8];
 #pragma unroll
@@ -922,13 +987,11 @@ __global__ void __launch_bounds__(kThreads64, 1) attn_p64_kernel(P64Args a) {
               asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p1) : "f"(fv[4 * i + 3] * inv), "f"(fv[4 * i + 2] * inv));
               q4[i] = (uint32_t)p0 | ((uint32_t)p1 << 16);
             }
-            uint8_t* oq_g = a.out_q + (size_t)hg * a.grp_stride;
-            uint8_t* os_g = a.out_s + (size_t)hg * (a.grp_stride >> 5);
-            *reinterpret_cast<uint4*>(oq_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase) =
+            *reinterpret_cast<uint4*>(a.out_q + offset) =
                 make_uint4(q4[0], q4[1], q4[2], q4[3]);
-            if ((t & 1) == 0) os_g[((size_t)r * kHeads + g + 8 * hh) * (kHead >> 5) + (dbase >> 5)] = (uint8_t)ex;
+            if ((t & 1) == 0) a.out_s[offset >> 5] = (uint8_t)ex;
           } else {
-            uint4* dst = reinterpret_cast<uint4*>(out_g + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
+            uint4* dst = reinterpret_cast<uint4*>(a.out + offset);
             dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
             dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
           }
@@ -953,7 +1016,7 @@ void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, i
     CUDA_CHECK(cudaFuncSetAttribute(attn_p64_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem64));
     return n;
   }();
-  if (kmax % kBlk64 || kmax > kMaxK || (kmax > 0 && !topk) || win_lo < 0) die("sparse_attn_p64: kmax %d", kmax);
+  if (kmax % kBlk64Fp4 || kmax > kMaxK || (kmax > 0 && !topk) || win_lo < 0) die("sparse_attn_p64: kmax %d", kmax);
   if (rows <= 0) return;
   P64Args a{};
   a.q = q_pre;
@@ -965,7 +1028,7 @@ void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, i
   a.ckv = ckv;
   a.topk = topk;
   a.kmax = kmax;
-  a.nb = 4 + kmax / kBlk64;
+  a.nb = 4 + kmax / kBlk64Fp4;
   a.win_lo = win_lo;
   a.sink = sink64;
   a.scale = (float)std::pow(512.0, -0.5);

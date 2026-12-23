@@ -346,7 +346,7 @@ struct Model::Impl {
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
-  void engram_apply_p(int L, int M, int set);
+  void engram_apply_p(int L, int M, int set, int next_set_ag = -1);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
   void index_p(int L, int a, int M, bool prepped = false, bool wpf_ready = false, bool async_ag = false);
@@ -355,11 +355,14 @@ struct Model::Impl {
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
+  void ffn_front_ab_p(int L, int M, bool leave_ag1_async = false, const uint8_t* sh0_yq = nullptr,
+                      const uint8_t* sh0_ys = nullptr, int sh0_M0 = 0, int sh0_M1 = 0);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s = nullptr);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
                    int lbeg = 0, int lend = 0);
+  uint64_t prefill_paired(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps);
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,
                               int lbeg = 0, int lend = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last

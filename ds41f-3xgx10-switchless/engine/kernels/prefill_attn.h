@@ -83,6 +83,7 @@ struct HcBoundary {
   uint8_t *xq = nullptr, *xs = nullptr;  // e4m3 [rows][5120], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
+  bool skip_x_write = false;          // when true and xq != nullptr, skip normalized x_out DRAM write & discard L2
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

@@ -37,7 +37,9 @@ enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kNumWait };
 
 // Buffer sets: collective s uses set s % kSlots.
-constexpr int kSlots = 3;
+constexpr int kDmrDepth = 3;
+constexpr int kSlots = 6;
+static_assert(kDmrDepth >= 2 && kSlots >= 2 * kDmrDepth);
 
 // What a kernel needs to take part in collectives. Plain data, passed by value.
 struct DevChannel {

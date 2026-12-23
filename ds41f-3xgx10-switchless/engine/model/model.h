@@ -298,6 +298,7 @@ class Model {
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   bool token_owner_attention() const;  // effective mode after the cross-rank memory check
+  int prefill_paired_rows() const;     // effective max chunk rows when idle CED paired 2-chunk W1/W3 is active
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, int lbeg = 0, int lend = 0);
   // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20

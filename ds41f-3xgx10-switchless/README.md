@@ -2,7 +2,7 @@
 
 Native C++/CUDA **TP=3 full-mesh (`K3`)** inference engine for **DeepSeek-V4.1-Flash-1214** on **3× DGX Spark / ASUS Ascent GX10 (`GB10`, `sm_121a`)** connected directly with **3× 200G QSFP56 cables** (zero switch, zero 2-hop relay).
 
-> **Scope & base:** This directory is a self-contained TP=3 engine built on top of `MiaAI-Lab` **v1.5** (`d391d1e`) so `ds41f-4xgx10-switchless/` (`v1.6`) remains completely untouched. It reuses the topology-agnostic Rust frontend (`../ds41f-4xgx10-switchless/frontend/`) and vision encoder (`../ds41f-4xgx10-switchless/tools/vision/`) rather than duplicating them. Porting the v1.6 TP=4 micro-optimizations to K3 is left for follow-up PRs.
+> **Scope & base:** This directory is a self-contained TP=3 engine originally authored by [`@aleka07`](https://github.com/aleka07) on top of `MiaAI-Lab` **v1.5** (`d391d1e`) so `ds41f-4xgx10-switchless/` remains completely untouched, and subsequently upgraded with the strictly lossless (0-ULP) prefill and decode optimizations (paired 2-chunk encoder W1/W3 prefill, ragged `AB_FFN`, `SwaGather`, `kDmrDepth=3`, 64-key FP4 `sparse_attn_p64`, persistent 48-CTA mHC + `skip_x_write`, 1024t rank-order RS, `k_moe_down_rg_compact64`, and `gemv_fp8_r16_mt2`). It reuses the topology-agnostic Rust frontend (`../ds41f-4xgx10-switchless/frontend/`) and vision encoder (`../ds41f-4xgx10-switchless/tools/vision/`) rather than duplicating them.
 
 ## Why a 3-node K3 triangle?
 
@@ -19,7 +19,11 @@ Native C++/CUDA **TP=3 full-mesh (`K3`)** inference engine for **DeepSeek-V4.1-F
 
 ## Hardware & cabling
 
-Connect 3 GB10 boxes in a triangle using 3× 200G QSFP56 cables (`MTU 9000`, two `/24` subnets per cable — one per PCIe domain `rocep1s0f*` and `roceP2p1s0f*`). Copy [fleet/k3-example.conf](fleet/k3-example.conf) and set each box's `HOSTNAME`, `SSH`, RDMA device names (`RANK<r>_NEXT_DEV*` / `RANK<r>_PREV_DEV*`), link IPs, and paths.
+Supports both:
+- **Switchless 3-cable triangle:** Connect 3 GB10 boxes directly with 3× 200G QSFP56 cables (`MTU 9000`, two `/24` subnets per cable — one per PCIe domain `rocep1s0f*` and `roceP2p1s0f*`). Copy [fleet/k3-example.conf](fleet/k3-example.conf) to `~/fleet-tp3.conf`.
+- **Switched 200G RoCE fabric:** Connect all 3 GB10 boxes to a standard 200G RoCE switch (`NEXT_DEV{0,1}` = `PREV_DEV{0,1}`, `NEXT_IP{0,1}` = `PREV_IP{0,1}`). Copy [fleet/k3-switch-example.conf](fleet/k3-switch-example.conf) to `~/fleet-tp3.conf`.
+
+Edit `HOSTNAME`, `SSH`, RDMA device names, link IPs, and paths for your three nodes.
 
 ## Build & host tests
 
@@ -60,7 +64,7 @@ export DSGB10_ADDR=127.0.0.1
 export DSGB10_PORT=8888
 export DSGB10_PROD=1
 export DSGB10_FRONT_BIN="$(pwd)/ds41f-4xgx10-switchless/frontend/target/release/dsfront"
-export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --kv-blocks 32 --session-gib 0.5 --weave-rows 7680 --ring-cap 8 --engram-cache 512 --disk-gib 32 --setenv DSGB10_DRAFT1=4 --setenv DSGB10_COMPACT_SCALES=1"
+export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --kv-blocks 32 --session-gib 0.5 --prefill-rows 16320 --weave-rows 8160 --ring-cap 16777216 --engram-cache-mib 512 --disk-gib 32 --setenv DSGB10_DRAFT1=5 --setenv DSGB10_WIDE=64 --setenv DSGB10_COMPACT_SCALES=1"
 
 ds41f-3xgx10-switchless/engine/server/service.sh start
 ```
@@ -82,3 +86,11 @@ Measured directly on a 3× ASUS Ascent GX10 (`GB10`) full-mesh K3 triangle (`--s
 Verification also included:
 - All 13 CTest host checks + ASan/UBSan sweep over 100,000 block-pool layouts + CUDA memcheck on overlapping KV relocations, snapshot trimming, restore, and slot recycling.
 - 14 deterministic replays matching baseline token probabilities and tool calls (excluding random call IDs), concurrent SSE streaming, vision, and 7 reasoning modes.
+
+## Credits
+
+- **Native TP=3 K3 engine (`ds41f-3xgx10-switchless/`):** authored by [`@aleka07`](https://github.com/aleka07) (aligned uneven TP=3 sharding, DSW v3 TOC verifier, exact compact routed scales, dynamic shared KV block pool, startup execution contract, and K3 test suite).
+- **Core GB10 engine, kernels, RoCE ring, drafter, and multi-user serving:** Andy Shu ([`@blaesus`](https://github.com/blaesus), [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10), MIT) and Pico / Patrick Moorhead ([`@Picom-code`](https://github.com/Picom-code), [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4), MIT).
+- **Prefill, decode, and collective optimization techniques ported to TP=3:** Zbigniew Majewski ([`@knapcio`](https://github.com/knapcio), [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast), MIT — paired 2-chunk encoder prefill, ragged `AB_FFN`, `SwaGather`, pipelined Direct-MR W2 `kDmrDepth=3`, `L2_MISS_NORM=2` + L2 discard, 64-key FP4 `sparse_attn_p64`, persistent 48-CTA mHC, 1024-thread 4×-unrolled RS, single-wave `k_moe_down_rg_compact64`, and `gemv_fp8_r16_mt2`) and Michael ([`@michaeldeblok`](https://github.com/michaeldeblok)) / Bonelli Systems ([`@bonellisystems`](https://github.com/bonellisystems), `skip_x_write` dead BF16 store skip).
+- **Display-carveout memory lending (`SPARK_ATTIC=1`):** Bertholomus ([`@bertholomus`](https://github.com/bertholomus), [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic)).
+- **TP=3 launcher (`start-tp3.sh`) and K3 lossless optimization port:** Mia's AI Lab ([`@MiaAI-Lab`](https://github.com/MiaAI-Lab)). See root [`CREDITS.md`](../CREDITS.md) and [`NOTICE`](../NOTICE).

@@ -56,11 +56,13 @@ void reduce_scatter_rows_f32(const DevChannel& ch, const float* in, size_t ld_in
                              int cols, cudaStream_t st, int blocks = 16);
 
 // All-gather of several buffers in one pipelined collective: for each segment, out = [in_0 | in_1 |
-// in_2] of `bytes` each (a multiple of 16). in may be out + rank * bytes (in place).
+// in_2] of `bytes` each (a multiple of 16). With out_stride, leave gaps between ranks.
+// in may be out + rank * stride (in place). All destinations must be disjoint.
 struct AgSeg {
   const void* in;
   void* out;
   size_t bytes;
+  size_t out_stride = 0;  // bytes between rank starts, zero for packed output
 };
 constexpr int kMaxAgSegs = 10;
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16);
