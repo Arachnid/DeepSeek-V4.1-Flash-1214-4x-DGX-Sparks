@@ -253,7 +253,7 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, int pos0, int pos_stride) {
-  static const bool enabled = !std::getenv("DSGB10_PF_IDX_HIST") || std::atoi(std::getenv("DSGB10_PF_IDX_HIST"));
+  static const bool enabled = std::getenv("DSGB10_PF_IDX_HIST") && std::atoi(std::getenv("DSGB10_PF_IDX_HIST")) != 0;
   // Carve scratch out of the existing key buffer, in uint16_t units. No
   // allocation, cross-stream lifetime or change to the pool's pinned keys.
   uint32_t* hist = nullptr;

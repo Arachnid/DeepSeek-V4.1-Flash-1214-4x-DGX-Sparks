@@ -105,12 +105,18 @@ struct Prefill {
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
   bool toa = false;           // token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20)
   bool swa_boundary = false;  // unanimous TOA startup vote
+  bool paired = false;        // paired 2-chunk W1/W3 prefill (DSGB10_PF_PAIRED, TP=4 L < 20)
   SwaGather swa;              // computed once per chunk and retained across layer slices
   // this rank's rows (row 0 = the chunk's row r0)
   bf16 *x, *mid, *y, *yraw, *sub;
+  // paired 2nd chunk rank-local state (when paired == true)
+  bf16 *p2_x = nullptr, *p2_mid = nullptr, *p2_y = nullptr;
+  int* p2_topk = nullptr;
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
   // attention's pre (from mid)
   float *a_pre, *a_post, *a_comb, *pm, *f_post, *f_comb;
+  float *p2_a_pre = nullptr, *p2_a_post = nullptr, *p2_a_comb = nullptr;
+  float *p2_pm = nullptr, *p2_f_post = nullptr, *p2_f_comb = nullptr;
   float *ysum, *gl, *wpf, *wpf_all, *wpf_s;
   bf16 *iq, *e_kv;
   // every row

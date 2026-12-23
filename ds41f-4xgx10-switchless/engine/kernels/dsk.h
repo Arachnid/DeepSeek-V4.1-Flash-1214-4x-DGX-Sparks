@@ -408,6 +408,18 @@ bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_p
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
                        bool ab_remap = false, bool hq_perm = false);
+// Paired 2-chunk prefill MoE (M0 + M1 <= 2*cap): buckets C0 and C1 into contiguous per-expert sub-ranges
+// inside moe_prefill_workspace_bytes(cap, E), runs one joint W1/W3 overlapped with shared expert on `side`,
+// then runs separate L2-hot Direct-MR W2 + RS per chunk (0-ULP bit-identical to separate chunks).
+bool moe_prefill_paired_fits(int cap, int M0, int M1, int E);
+void moe_prefill_paired_shared_part(const uint8_t* xq, const uint8_t* xs, int M0, int M1, int part, int E,
+                                    const MoeWeights& w, void* ws, cudaStream_t st);
+void moe_prefill_paired_up(const uint8_t* xq, const uint8_t* xs, int M0, int M1, const int* idx, const float* wts,
+                           int E, const MoeWeights& w, void* ws, cudaStream_t st, cudaStream_t side, bool hq_perm,
+                           bool sh0_done = false, bool skip_sh = false);
+bool moe_down_p24a_dmr_paired(const comm::DevChannel& ch, void* ws, int M0, int M1, int part, int E, int rq,
+                              const MoeWeights& w, __nv_bfloat16* out, size_t ld_out, cudaStream_t st,
+                              cudaStream_t cs, int rs_blocks, bool ab_remap = false, bool hq_perm = false);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;
 // down done for them) fused into their reduce-scatter by rows over the ring. Rank k gets rows
 // [k rq, (k + 1) rq) (rows past M count as zeros): the four ranks' sums added in rank order and

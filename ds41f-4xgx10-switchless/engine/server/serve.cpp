@@ -1173,11 +1173,12 @@ class Server {
     if (had_decoders && did_prefill && o_.weave_ms > 0) yield_decode_ = true;
   }
 
-  // Adaptive chunk size: full prefill_rows when idle, bounded weave_rows when active decodes exist.
+  // Adaptive chunk size: full prefill_rows (or paired 2x when idle CED) vs bounded weave_rows while decoding.
   int active_chunk_rows(bool has_decoders) const {
-    return (o_.weave_ms > 0 && o_.ced && o_.weave_rows > 0 && has_decoders)
-               ? std::min(o_.weave_rows, o_.prefill_rows)
-               : o_.prefill_rows;
+    if (o_.weave_ms > 0 && o_.ced && o_.weave_rows > 0 && has_decoders)
+      return std::min(o_.weave_rows, o_.prefill_rows);
+    if (!has_decoders && o_.ced) return m_.prefill_paired_rows();
+    return o_.prefill_rows;
   }
 
   static int pf_slice_mask() {
