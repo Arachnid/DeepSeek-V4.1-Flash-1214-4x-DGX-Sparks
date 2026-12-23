@@ -1272,9 +1272,18 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // of the step running (run_rows: all may be accepted) and this step's drafts.
     if (copy && !given && (S == 1 || kn.shared > 0)) {  // DSGB10_COPY_SHARED=0 keeps shared steps as they are
       int cand[model::ops::kMaxSess], nc = 0;
+      // grammar, jump-forward (docs/structured-output.md): the tokens an entry's grammar forces after its last real
+      // one (each the only token its mask allows) are offered as a window too. They are verified as any draft, and
+      // a forced token IS its row's sample, so they are accepted and the tokens are those of a step without them.
+      int32_t gforced[model::ops::kMaxSess][model::ops::kCopyTok / 4];
+      int ngf[model::ops::kMaxSess] = {};
       for (int j = 0; j < n; ++j) {
         const int k = (j + n_launch) % n;
-        if (b.on[k] && !ending[k] && src[k] && src[k]->ready(kn.match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k;
+        if (!b.on[k] || ending[k]) continue;
+        if (gid[k]) ngf[k] = gram_forced(gid[k], gforced[k], model::ops::kCopyTok / 4);
+        if (ngf[k] > (ahead ? run_rows[k] : 0)) cand[nc++] = k;
+        else if (src[k] && src[k]->ready(kn.match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k, ngf[k] = 0;
+        else ngf[k] = 0;
       }
       nc = std::min(nc, (int)model::ops::kCopyWin);
       const int rows_all = std::min(S == 1 ? kn.rows : kn.shared, m.spec_batch_rows());
@@ -1282,14 +1291,21 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int off = 0, nw = 0;
       for (int j = 0; j < nc; ++j) {
         const int k = cand[j];
-        const int width = std::min(src[k]->width, std::max(1, (rows_all - S) / nc));
+        const bool gf = ngf[k] > 0;
+        const int width = std::min(gf ? ngf[k] : src[k]->width, std::max(1, (rows_all - S) / nc));
         const int a = ahead ? run_rows[k] : 0;
         const int room = model::ops::kCopyTok / nc;
         const int want = std::min(1 + a + width, room);
         b.copy_tok[off] = nx[k].tok[0];
-        const int got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
+        int got;
+        if (gf) {
+          got = 1 + std::min(ngf[k], want - 1);
+          std::copy(gforced[k], gforced[k] + got - 1, b.copy_tok + off + 1);
+        } else {
+          got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
+        }
         if (got < 2 + a) continue;  // nothing past the step running
-        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, kn.mode};
+        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, gf ? 0 : kn.mode};
         off += got;
         bound = std::max(bound, nx[k].pos0 + a + width);
       }
@@ -1491,7 +1507,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
       if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
-        src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
+        if (src[k]) src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));  // (not a grammar's forced window)
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
       } else {
         rate[k].add(c, er, sr);
