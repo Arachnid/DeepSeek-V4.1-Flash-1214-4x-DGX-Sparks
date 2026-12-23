@@ -2,6 +2,10 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased
+
+- **Per-request refusal edits (`EDIT_ABLIT_FILE`, `EDIT_DERISKED_FILE`, `DEFAULT_VARIANT`; [`docs/refusal-edits.md`](ds41f-4xgx10-switchless/docs/refusal-edits.md)):** the stock 1214 weights also serve mrfakename's abliteration (`MODEL_NAME-ablit`: `y -= 1.6·Q(Qᵀy)` on `wo_b` and the shared expert's `w2`, every layer) and Blackfrost's DERISKED edit (`MODEL_NAME-derisked`: a rank-1 term on `wo_b` of layers 14–37), applied inside the captured graphs on the rows of the requests that choose them; stock rows are never written. Edit files, tools and CPU checks in `ds41f-4xgx10-switchless/tools/edits/`; the variant rides in SUBMIT's flags and HELLO's features word; prefix reuse is keyed by variant. Compiled for sm_121a; the hardware runbook is [`docs/refusal-edits-hardware-test.md`](ds41f-4xgx10-switchless/docs/refusal-edits-hardware-test.md).
+
 ## v1.10 (2026-12-30)
 
 - **Strictly lossless TP=8 & TP=4 `v19–v24` prefill, prompt-packing, and decode optimizations (`73fb1d4`..`84fbfc6`):**
