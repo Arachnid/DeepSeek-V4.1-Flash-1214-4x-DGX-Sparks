@@ -2,6 +2,21 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.8 (2026-12-23)
+
+- **Strictly lossless (0-ULP) TP=4 prefill acceleration (`3771474`):**
+  - **Paired 2-chunk encoder prefill (`DSGB10_PF_PAIRED=1`):** Halves MoE W1/W3 weight reads across 2×16K chunks, hides `ag(B1)` behind `sh_w1w3(C0)`, overlaps `sh_w2(C0) + sh(C1)` and `L01`/`L14` Engram `wait_seq + allgather` on the comm stream behind joint `up2x`, isolates C0/C1 `topk`/`tok_h`/Engram dedup buffers, and prevents `prefill_lookup()` from overwriting in-flight paired Engram sets.
+  - **Direct-MR Reduce-Scatter & L2 persistence:** Upgraded `k_rs_finish_bf16_all` to 1,024 threads with 4×-unrolled rank-order FP32 fold, defaulted `DSGB10_PF_L2_MISS_NORM=2` (`hitRatio=1.0`, `Normal` miss policy), and updated TP=4 defaults to `PREFILL_ROWS=16384` + `DSGB10_PF_DMR_RSB=1`.
+  - **64-key FP4 `sparse_attn_p64`, persistent L2-hot mHC (`DSGB10_PF_MHC_PERS=1`), `HIST=0` + `batch=96` indexer (`DSGB10_PF_IDX_HIST=0`), fused Engram partial combine, and ragged `grouped_pq` WO fix.**
+  - **Measured sparkDash TP=4 performance (Prose / Prefill):**
+    - Prefill: **4K `14,290.7`** (`406 ms`), **8K `15,136.6`** (`661 ms`), **16K `14,585.1`** (`1.24 s`), **32K `14,920.5`** (`2.32 s`), **64K `12,960.5`** (`5.18 s`), **128K `12,992.9`** (`10.21 s`), **256K `12,822.7 tok/s`** (`20.56 s`).
+    - Decode (Prose, `T=1.0`, thinking on): **×1 `92.9`**, **×2 `129.6`** (`66.5/str`), **×4 `174.4`** (`46.4/str`), **×8 `228.8`** (`31.5/str`), **×16 `286.6 tok/s`** (`20.3/str`).
+- **Unified-memory GB10 gating fix (`94b1937`):**
+  - Uses `MemAvailable` via `effective_device_free()` on unified-memory GB10 for `PF_TOA` and session-store gating so Linux page cache does not falsely starve `PF_TOA` or the session store.
+- **Vision, frontend, & ops ports from 2× Spark (`12ff4b8`):**
+  - Vision encoder `pread`/streaming load, `POSIX_FADV_DONTNEED`, adaptive token cap (`VISION_ADAPTIVE_TOKENS`), idle unload (`VISION_IDLE_UNLOAD_S`), malloc arena tuning (`VISION_MALLOC_TUNING`), and startup health ping.
+  - Prefix-preserving `tool_choice=none`, nested/unspaced/orphan DSML tool parsing, `408` request body timeout (`BODY_TIMEOUT_S`), RAM-only `SESSION_DISK=0` privacy mode, and configurable server default `TEMPERATURE` / `TOP_P`.
+
 ## v1.7 (2026-12-23)
 
 - **Multi-topology cluster support (TP=8 & TP=3):**

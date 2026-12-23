@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="CHANGELOG.md"><strong>v1.7</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><a href="CHANGELOG.md"><strong>v1.8</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -39,23 +39,23 @@ Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DG
 
 | Concurrency | Aggregate | Per stream | TTFT |
 |---:|---:|---:|---:|
-| **×1** | **99.1 tok/s** | 99.1 tok/s | 54 ms |
-| **×2** | **126.0 tok/s** | 64.1 tok/s | 219 ms |
-| **×4** | **176.1 tok/s** | 45.9 tok/s | 380 ms |
-| **×8** | **226.3 tok/s** | 30.1 tok/s | 596 ms |
-| **×16** | **276.9 tok/s** | 18.8 tok/s | 993 ms |
+| **×1** | **92.9 tok/s** | 92.9 tok/s | 48 ms |
+| **×2** | **129.6 tok/s** | 66.5 tok/s | 60 ms |
+| **×4** | **174.4 tok/s** | 46.4 tok/s | 546 ms |
+| **×8** | **228.8 tok/s** | 31.5 tok/s | 1.14 s |
+| **×16** | **286.6 tok/s** | 20.3 tok/s | 2.46 s |
 
 ### Prefill
 
 | Context | Prefill | TTFT | Tokens |
 |---:|---:|---:|---:|
-| **4K** | **11,464.9 tok/s** | 476 ms | 4,112 |
-| **8K** | **10,717.0 tok/s** | 884 ms | 8,212 |
-| **16K** | **10,983.9 tok/s** | 1.61 s | 16,401 |
-| **32K** | **10,826.8 tok/s** | 3.15 s | 32,787 |
-| **64K** | **10,827.1 tok/s** | 6.17 s | 65,556 |
-| **128K** | **10,737.9 tok/s** | 12.33 s | 131,095 |
-| **256K** | **10,588.9 tok/s** | 24.88 s | 262,165 |
+| **4K** | **14,290.7 tok/s** | 406 ms | 4,115 |
+| **8K** | **15,136.6 tok/s** | 661 ms | 8,211 |
+| **16K** | **14,585.1 tok/s** | 1.24 s | 16,404 |
+| **32K** | **14,920.5 tok/s** | 2.32 s | 32,791 |
+| **64K** | **12,960.5 tok/s** | 5.18 s | 65,557 |
+| **128K** | **12,992.9 tok/s** | 10.21 s | 131,091 |
+| **256K** | **12,822.7 tok/s** | 20.56 s | 262,161 |
 
 ### Quality & optional `OEA=4,12,9` (16 concurrent streams, `temperature=0`)
 
