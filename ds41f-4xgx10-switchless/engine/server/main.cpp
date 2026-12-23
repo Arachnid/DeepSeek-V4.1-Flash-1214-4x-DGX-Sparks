@@ -1070,6 +1070,15 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
+    // On unified-memory GPUs (e.g. GB10, cudaDevAttrIntegrated == 1), cudaMemGetInfo() reflects
+    // Linux MemFree and excludes reclaimable Inactive(file) page cache. Use max(dfree, avail)
+    // capped at dtotal so stale file cache on one rank cannot collapse the session store to 0 GiB.
+    int dev = 0, integrated = 0;
+    const size_t eff_dfree =
+        (cudaGetDevice(&dev) == cudaSuccess &&
+         cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated)
+            ? std::min(dtotal, std::max(dfree, avail))
+            : dfree;
     const size_t cache_total = (a.no_engram || a.engram_ram) ? 0 : (size_t)a.engram_cache_mib << 20;
     // a prefaulted cache is already committed, so it is already missing from MemAvailable
     const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
@@ -1080,7 +1089,7 @@ int main(int argc, char** argv) {
     struct Offer {
       uint64_t device, host, usable, attic, margin, limit;
     };
-    const Offer mine{dfree, avail, std::min(dfree, avail > cache ? avail - cache : 0),
+    const Offer mine{eff_dfree, avail, std::min(eff_dfree, avail > cache ? avail - cache : 0),
                      attic_avail, margin, uint64_t(a.session_gib * gib)};
     Offer all[comm::kRanks];
     ring.allgather_host(&mine, all, sizeof mine);

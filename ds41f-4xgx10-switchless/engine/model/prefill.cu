@@ -44,6 +44,32 @@ namespace model {
 
 using namespace detail;
 
+namespace {
+
+// On unified-memory GPUs (e.g. GB10, cudaDevAttrIntegrated == 1), cudaMemGetInfo() reports Linux
+// MemFree and ignores reclaimable Inactive(file) page cache even though cudaMalloc reclaims it
+// transparently. Return max(dfree, MemAvailable) (capped at dtotal) so stale page cache on any
+// rank never falsely skips DSGB10_PF_TOA=1.
+size_t effective_device_free(size_t dfree, size_t dtotal) {
+  int dev = 0, integrated = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess || !integrated) {
+    return dfree;
+  }
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return dfree;
+  char line[256];
+  size_t kb = 0;
+  while (std::fgets(line, sizeof line, f)) {
+    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+  }
+  std::fclose(f);
+  const size_t avail = kb << 10;
+  return std::min(dtotal, std::max(dfree, avail));
+}
+
+}  // namespace
+
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
   dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
@@ -236,14 +262,16 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   sync();
   CUDA_CHECK(cudaFree(tmp));
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
-  std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free)\n", rank,
-              M, (double)(free0 - free1) / 1073741824.0, free1 / 1073741824.0);
+  const size_t eff_free1 = effective_device_free(free1, total);
+  const double delta_gib = free0 >= free1 ? (double)(free0 - free1) / 1073741824.0 : 0.0;
+  std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free, %.2f GiB avail)\n",
+              rank, M, delta_gib, free1 / 1073741824.0, eff_free1 / 1073741824.0);
   // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): replicate wq_b, wo_a, and attn_sink across
-  // all ranks (~1.06 GiB/rank) when every rank has >= 6.5 GiB free, eliminating all 20 WO-A all-to-alls and
-  // 17 of 20 Q-LoRA all-gathers while preserving bit-identical rank-order WO-B partials.
+  // all ranks (~1.06 GiB/rank) when every rank has >= 10.0 GiB effective free memory, eliminating all 20
+  // WO-A all-to-alls and 17 of 20 Q-LoRA all-gathers while preserving bit-identical rank-order WO-B partials.
   static const bool want_toa = !std::getenv("DSGB10_PF_TOA") || std::atoi(std::getenv("DSGB10_PF_TOA")) != 0;
   if (want_toa && opt.n_layers >= 20) {
-    uint64_t f_loc[2] = {(uint64_t)free1, 0};
+    uint64_t f_loc[2] = {(uint64_t)eff_free1, 0};
     // Reuse the spare word in the TOA vote. A disabled or older rank votes
     // zero, so all ranks keep the full KV gather in that case.
     {
