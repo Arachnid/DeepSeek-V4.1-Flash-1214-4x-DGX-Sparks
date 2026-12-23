@@ -1449,8 +1449,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // grammar: this step's tokens into the matchers, then the queued step's masks, BEFORE anything below that may
     // wait on the stream (a window snapshot can block on the spill writer, which waits behind the queued step, and
     // that step's sampler waits for these masks). gbad[k]: the first of entry k's tokens its grammar does not take
-    // (-1: none). Tokens past where the emission below stops (a stop id, max_new, a cancel) are committed too: the
-    // request ends there, so its matcher no longer matters.
+    // (-1: none). Exactly the tokens the emission below emits are committed (gram.h rule 1): it stops after a cancel,
+    // a stop id or max_new, so this loop stops at the same token. (Committing past it fed tokens to a matcher that had
+    // already reached the grammar's end, each logged as a false fault.)
     std::vector<int> gbad(n, -1);
     if (garm.on) {
       for (int k = 0; k < n; ++k) {
@@ -1459,10 +1460,16 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         if (er < 1 || r0 < 0 || r0 + er > model::kMaxRows) continue;  // (the loop below dies on it)
         for (int j = 0; j < er; ++j) {
           if (o.row[r0 + j].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) break;
-          if (!gram_commit(gid[k], o.row[r0 + j].token)) {
+          const int32_t t = o.row[r0 + j].token;
+          if (!gram_commit(gid[k], t)) {
             gbad[k] = j;
             break;
           }
+          // where the emission below stops (after this token): a cancel, a stop id, max_new
+          if (solo ? (o.ctl & kCtlCancel) != 0 : (o.ctl & (1u << e[k].slot)) != 0) break;
+          bool at_stop = false;
+          for (int q2 = 0; !at_stop && q2 < e[k].n_stop; ++q2) at_stop = t == e[k].stop[q2];
+          if (at_stop || end[k].sampled + j + 1 >= e[k].max_new) break;
         }
       }
       if (!q.empty()) gfill(q.front());
