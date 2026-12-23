@@ -255,11 +255,14 @@ def cmd_tools(a):
             validate(f"auto+strict T={temp}", r["choices"][0]["message"]["tool_calls"], set(params), False)
     code, r = chat(messages=[{"role": "user", "content": "Say hello, do not call any tool."}], tools=strict, tool_choice="auto", temperature=0, max_tokens=200, **think(False))
     check(code == 200 and r["choices"][0]["finish_reason"] in ("stop", "tool_calls", "length"), f"auto+strict plain reply: {code}")
-    # the round trip: the call's result goes back, the model answers in text
-    code, r = chat(messages=msg, tools=TOOLS, tool_choice={"type": "function", "function": {"name": "get_weather"}}, parallel_tool_calls=False, temperature=0, max_tokens=800, **think(False))
+    # the round trip: the call's result goes back, the model answers in text. It asks for the weather only: with
+    # the two-tool prompt above, forcing one call leaves the model wanting the other, and tool_choice "none" then
+    # (as in v1.9) turns that second call into an empty reply -- a test artefact, not the feature under test.
+    rt_msg = [{"role": "user", "content": "What is the weather in Paris for the next 3 days?"}]
+    code, r = chat(messages=rt_msg, tools=TOOLS, tool_choice={"type": "function", "function": {"name": "get_weather"}}, parallel_tool_calls=False, temperature=0, max_tokens=800, **think(False))
     if check(code == 200 and r["choices"][0]["finish_reason"] == "tool_calls", f"round trip, the call: {code} {str(r)[:200]}"):
         call = r["choices"][0]["message"]["tool_calls"][0]
-        hist = msg + [{"role": "assistant", "content": r["choices"][0]["message"].get("content") or "", "tool_calls": r["choices"][0]["message"]["tool_calls"]},
+        hist = rt_msg + [{"role": "assistant", "content": r["choices"][0]["message"].get("content") or "", "tool_calls": r["choices"][0]["message"]["tool_calls"]},
                       {"role": "tool", "tool_call_id": call.get("id", "call_0"), "content": json.dumps({"forecast": "sunny", "high_c": 24})}]
         code, r2 = chat(messages=hist, tools=TOOLS, tool_choice="none", temperature=0, max_tokens=300, **think(False))
         check(code == 200 and r2["choices"][0]["finish_reason"] in ("stop", "length") and (r2["choices"][0]["message"].get("content") or "").strip(), f"round trip, the answer: {code} {str(r2)[:300]}")
