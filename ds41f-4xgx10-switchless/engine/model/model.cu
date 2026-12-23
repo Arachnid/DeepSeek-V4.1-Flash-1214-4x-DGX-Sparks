@@ -1631,9 +1631,21 @@ __device__ __forceinline__ float cert_gumbel(uint64_t h) {
 // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
 // lower bound of a logit (Mode 0 greedy & Mode 2 top-p) or Gumbel-perturbed logit/T (Mode 1 untruncated Gumbel).
 // Block 0 clears the CTA mask and counts the step.
+//
+// Grammar masks (docs/structured-output.md, "The certified head under a mask"): for a constrained row the threshold is
+// the largest lower bound over the row's ALLOWED tokens only, and (k_cert_mask) a block is a contender only through
+// an allowed token of it: a token the mask does not allow takes no part in either. The winner of masked exact sampling
+// is an allowed token, its upper bound is at least the threshold, so its block is always computed exactly; the sampler
+// then applies the mask inside the contender blocks. The kernel is the first reader of the step's masks on this
+// path, so it waits for them here.
+__device__ __forceinline__ uint32_t cert_ld_acquire_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
 __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x, const float* B, const ops::StepIn* in,
                                                   int R, int vocab0, float* xn, comm::ArgMax* cand, uint8_t* mask,
-                                                  uint32_t* stats, float bscale) {
+                                                  uint32_t* stats, float bscale, ops::GrammarMask gm) {
   __shared__ float sv[32];
   __shared__ int si[32];
   const int b = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -1644,6 +1656,21 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
   if (b >= R) {
     if (t == 0) cand[b] = comm::ArgMax{-INFINITY, INT_MAX};
     return;
+  }
+  const bool mask_on = gm.hdr != nullptr && in->any_masked != 0;
+  if (mask_on) {
+    if (t == 0) {
+      const uint32_t* flag = &gm.hdr[in->mask_slot % grammar::kMaskSlots].seq;
+      const uint32_t want = in->mask_seq;
+      while (cert_ld_acquire_u32(flag) != want) __nanosleep(100);
+    }
+    __syncthreads();
+  }
+  const uint32_t* mrow = mask_on ? ops::mask_row(gm, in, b) : nullptr;
+  const uint32_t* mw = mrow ? mrow + vocab0 / 32 : nullptr;  // this rank's slice
+  if (gm.chk && t == 0) {
+    grammar::MaskCheck& ck = gm.chk[in->step % ops::kOutSlots];
+    atomicOr(reinterpret_cast<unsigned long long*>(mw ? &ck.cert_applied : &ck.cert_unapplied), 1ull << b);
   }
   float s = 0.f;
   for (int i = t; i < kDim; i += 1024) {
@@ -1679,6 +1706,7 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
   int mi = INT_MAX;
   if (mode1) {
     for (int i = t; i < kVocabPart; i += 1024) {
+      if (!ops::mask_ok(mw, i)) continue;
       const int id = vocab0 + i;
       const float g = cert_gumbel(cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
       const float lo = (c[i] - n * B[i]) * invT + g;
@@ -1686,6 +1714,7 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
     }
   } else {
     for (int i = t; i < kVocabPart; i += 1024) {
+      if (!ops::mask_ok(mw, i)) continue;
       const float lo = c[i] - n * B[i];
       if (lo > m) m = lo, mi = vocab0 + i;
     }
@@ -1717,9 +1746,12 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
 __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float* B, const float* xn,
                                                     const comm::ArgMax* g, const ops::StepIn* in, int R, int vocab0,
                                                     float* logits, uint8_t* mask, uint32_t* stats, int force,
-                                                    float delta_scale) {
+                                                    float delta_scale, ops::GrammarMask gm) {
   const int b = blockIdx.x, t = threadIdx.x;
   if (b >= R) return;
+  // grammar: the row's mask, this rank's slice (k_cert_lo waited for the slot); nullptr: unconstrained
+  const uint32_t* mrow = ops::mask_row(gm, in, b);
+  const uint32_t* mw = mrow ? mrow + vocab0 / 32 : nullptr;
   const float T = g[b].v, n = xn[b];
   const bool forced = force > 0 && stats[0] % (uint32_t)force == 0;
   const bool all = forced || !(fabsf(T) < INFINITY) || !(n < INFINITY);
@@ -1747,7 +1779,7 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
         l[i] = -INFINITY;
         if (all) {
           hit = true;
-        } else {
+        } else if (ops::mask_ok(mw, i)) {  // a token the mask does not allow never makes its block a contender
           const int id = vocab0 + i;
           const float gval = cert_gumbel(cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
           hit = !((c[i] + n * B[i]) * invT + gval + slack < T);
@@ -1766,7 +1798,7 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
       bool hit = false;
       if (in_b) {
         l[i] = -INFINITY;
-        hit = all || !(c[i] + n * B[i] + 1e-3f < thresh);
+        hit = all || (ops::mask_ok(mw, i) && !(c[i] + n * B[i] + 1e-3f < thresh));
       }
       if (__any_sync(half_mask, hit) && (lane & 15) == 0 && in_b) {
         const int grp = i / kCertRowsCta;
@@ -1782,7 +1814,8 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
 // where this rank's two maxima agree. Also the largest |coarse - exact| / (xn B) (stats[4], float bits), the CTAs set.
 __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const float* l2, const float* C, const float* B,
                                                      const float* xn, int R, const uint8_t* mask, uint32_t* stats,
-                                                     const comm::ArgMax* g) {
+                                                     const comm::ArgMax* g, const ops::StepIn* in, int vocab0,
+                                                     ops::GrammarMask gm) {
   __shared__ float sv[1024], sw[1024], sr[1024];
   __shared__ int si[1024], sj[1024];
   const int b = blockIdx.x, t = threadIdx.x;
@@ -1806,9 +1839,14 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
   const float n = xn[b];
   float m1 = -INFINITY, m2 = -INFINITY, rt = 0.f;
   int i1 = INT_MAX, i2 = INT_MAX;
+  // grammar: the two heads' maxima over the row's ALLOWED tokens (the sampler's winner under the mask)
+  const uint32_t* mrow = ops::mask_row(gm, in, b);
+  const uint32_t* mw = mrow ? mrow + vocab0 / 32 : nullptr;
   for (int i = t; i < kVocabPart; i += 1024) {
-    if (a[i] > m1) m1 = a[i], i1 = i;
-    if (e[i] > m2) m2 = e[i], i2 = i;
+    if (ops::mask_ok(mw, i)) {
+      if (a[i] > m1) m1 = a[i], i1 = i;
+      if (e[i] > m2) m2 = e[i], i2 = i;
+    }
     rt = fmaxf(rt, fabsf(c[i] - e[i]) / (n * B[i]));
   }
   sv[t] = m1, si[t] = i1, sw[t] = m2, sj[t] = i2, sr[t] = rt;
@@ -1860,11 +1898,11 @@ void Model::Impl::cert_head(int R) {
     dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)Bptr, (const ops::StepIn*)in_d, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask,
-               cert.stats, cert.bscale);
+               cert.stats, cert.bscale, gmask());
   comm::argmax_rows(ch, cert.cand, cert.gcand, ncand, st);  // COLLECTIVE: each row's threshold over the ranks
   attn::launch(k_cert_mask, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)Bptr,
                (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, (const ops::StepIn*)in_d, R, kVocabPart * rank,
-               logits, cert.mask, cert.stats, cert.force, cert.delta_scale);
+               logits, cert.mask, cert.stats, cert.force, cert.delta_scale, gmask());
   static const bool reuse_hfin = !getenv("DSGB10_CERT_REUSE_HFIN") || atoi(getenv("DSGB10_CERT_REUSE_HFIN")) != 0;
   if (reuse_hfin)
     dsk::gemv_bf16x_masked(hfin, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
@@ -1874,7 +1912,7 @@ void Model::Impl::cert_head(int R) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
     attn::launch(k_cert_check, dim3(ncand), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
                  (const float*)cert.clog, (const float*)Bptr, (const float*)cert.xn, R, (const uint8_t*)cert.mask,
-                 cert.stats, (const comm::ArgMax*)cert.gcand);
+                 cert.stats, (const comm::ArgMax*)cert.gcand, (const ops::StepIn*)in_d, kVocabPart * rank, gmask());
   }
 }
 
@@ -2102,6 +2140,50 @@ bool Model::final_ready(uint64_t n) const {
   return __atomic_load_n(&d_->out_h[n % ops::kOutSlots].seq, __ATOMIC_ACQUIRE) == want;
 }
 void Model::set_ctl(uint32_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
+bool Model::grammar_on() const { return d_->mask_hdr_h != nullptr; }
+bool Model::grammar_check() const { return d_->mask_chk_h != nullptr; }
+void Model::mask_arm(bool on) { d_->mask_armed = on && d_->mask_hdr_h != nullptr; }
+bool Model::mask_armed() const { return d_->mask_armed; }
+uint64_t Model::next_step() const { return d_->n_steps; }
+grammar::MaskHdr* Model::mask_begin(uint64_t n, uint32_t** bits) { return d_->mask_begin(n, bits); }
+void Model::mask_publish(uint64_t n, int rows) { d_->mask_publish(n, rows); }
+uint64_t Model::mask_missed() const { return d_->mask_missed; }
+void Model::mask_cancel(uint64_t n) {
+  if (d_->mask_hdr_h && n >= d_->n_steps)
+    __atomic_store_n(&d_->mask_hdr_h[n % grammar::kMaskSlots].seq, (uint32_t)n, __ATOMIC_RELEASE);  // step n - 1's: never n's
+}
+ops::MaskStall Model::mask_stall() const { return d_->mask_stall_h ? *d_->mask_stall_h : ops::MaskStall{}; }
+// DSGB10_GRAMMAR_CHECK=1: what the device did with step n's masks against what the host published for it.
+int Model::mask_check(uint64_t n, std::string* why) const {
+  const Impl& I = *d_;
+  if (!I.mask_chk_h || !I.mask_hdr_h) return 0;
+  const int slot = (int)(n % grammar::kMaskSlots);
+  const ops::StepIn& in = I.in_h[n % ops::kInSlots];
+  if (in.step != (uint32_t)n) return 0;  // its slot was reused: checked too late
+  const grammar::MaskCheck c = I.mask_chk_h[slot];
+  const grammar::MaskHdr& h = I.mask_hdr_h[slot];
+  const ops::SampleOut& o = I.out_h[n % ops::kOutSlots];
+  const int R = std::max(1, std::min<int>(in.spec == ops::kSpecOff ? o.rows : o.step_rows, kMaxRows));
+  uint64_t want = 0;
+  if (in.any_masked)
+    for (int r = 0; r < R; ++r)
+      if (h.row[r] >= 0) want |= 1ull << r;
+  const uint64_t rows = R >= 64 ? ~0ull : (1ull << R) - 1;
+  char buf[256];
+  const char* bad = nullptr;
+  if (c.hash_bad) bad = "the ranks' mask hashes differ";
+  else if (c.seq_bad) bad = "a sampler ran before the step's masks were published";
+  else if ((c.applied & rows) != want) bad = "the rows sampled under a mask are not the rows published";
+  else if (c.unapplied & want) bad = "a sampler pass sampled a constrained row without its mask";
+  else if (c.cert_unapplied & want) bad = "the certified head selected for a constrained row without its mask";
+  else if ((c.cert_applied & rows) & ~want) bad = "the certified head masked an unconstrained row";
+  if (!bad) return 0;
+  std::snprintf(buf, sizeof buf, "step %llu (%d rows): %s (published %016llx, applied %016llx, unapplied %016llx, cert %016llx / %016llx)",
+                (unsigned long long)n, R, bad, (unsigned long long)want, (unsigned long long)c.applied,
+                (unsigned long long)c.unapplied, (unsigned long long)c.cert_applied, (unsigned long long)c.cert_unapplied);
+  if (why) *why = buf;
+  return 1;
+}
 void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   Sampling sp;
   sp.temperature = c.temperature;
