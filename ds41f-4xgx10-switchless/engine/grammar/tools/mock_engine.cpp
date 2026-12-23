@@ -22,6 +22,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/frontend_protocol.h"
@@ -79,7 +80,24 @@ struct Opt {
 struct Fake {
   const Engine& e;
   std::vector<float> bias;  // per token: short punctuation is likely, long tokens are not
+  std::unordered_map<std::string, int> spell;  // the tool view's texts
+  // A tool call's raw-text values end only at their closing tags, which noise never writes: the fake model leans
+  // towards the next piece of a DSML closer, more with every token, and strongly once one is begun.
+  void closers(const std::string& tail, int emitted, float* l) const {
+    static const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+    for (const std::string& target : {"</" + D + " parameter>\n", "</" + D + " invoke>\n", "</" + D + " calls>"}) {
+      size_t k = std::min(tail.size(), target.size() - 1);
+      while (k > 0 && tail.compare(tail.size() - k, k, target, 0, k) != 0) --k;
+      const float b = k > 0 ? 30.f : std::min(6.f, -3.f + 0.2f * (float)emitted);
+      for (size_t n = 1; n <= target.size() - k; ++n) {
+        const auto it = spell.find(target.substr(k, n));
+        if (it != spell.end()) l[it->second] += b + (float)n;
+      }
+    }
+  }
   explicit Fake(const Engine& eng) : e(eng), bias(eng.vocab(), 0.f) {
+    for (int t = 0; t < e.vocab(); ++t)
+      if (!e.token_text(t, true).empty()) spell.emplace(e.token_text(t, true), t);
     for (int t = 0; t < e.vocab(); ++t) {
       const std::string& s = e.token_text(t);
       if (s.empty()) bias[t] = -4.f;
@@ -129,7 +147,8 @@ struct Conn {
     if (!stops.empty()) std::memcpy(stops.data(), p.data() + sizeof h, stops.size() * 4);
     if (!prompt.empty()) std::memcpy(prompt.data(), p.data() + sizeof h + stops.size() * 4, prompt.size() * 4);
     std::unique_ptr<State> st;
-    bool thinking = false;
+    bool thinking = false, tool = false;
+    std::string tail;
     if (h.flags & fe::kFlagGrammar) {
       if (!hub) return done(h, fe::kGrammarInvalid, 0, "structured output not supported by this engine build");
       Spec s;
@@ -139,6 +158,7 @@ struct Conn {
       std::shared_ptr<const Compiled> g = hub->engine().compile(s, &err, &ms);
       if (!g) return done(h, fe::kGrammarInvalid, 0, "grammar rejected: " + err);
       thinking = (s.flags & kAfterThink) != 0;
+      tool = s.kind == kStructuralTag;
       st = std::make_unique<State>(g, hub->engine(), thinking, stops.data(), (int)stops.size());
       std::printf("mock: request %llu: grammar kind %d flags %d hash %s, compiled in %.1f ms\n", (unsigned long long)h.req_id, (int)s.kind,
                   (int)s.flags, hex(s.hash).c_str(), ms);
@@ -167,6 +187,7 @@ struct Conn {
       for (int j = 0; j <= nd && !stop && sent < h.max_new_tokens; ++j) {
         const bool th = st ? st->phase() == kThinking : false;
         fake->logits(sp.seed, (int)(h.n_prompt + sent), in, (int)sent, stops, th && thinking, l.data());
+        if (tool) fake->closers(tail, (int)sent, l.data());
         sp.pos = (int)(h.n_prompt + sent);
         if (st && kind[j] == kRowDead) {
           reason = fe::kGrammarError, stop = true;
@@ -181,6 +202,10 @@ struct Conn {
         fe::TokensHeader th2{h.req_id, 1, 0};
         if (!Frame(fe::kTokens).add(&th2).add(&id).send(fd)) return;
         ++sent, in = r.token;
+        if (tool) {
+          tail += hub->engine().token_text(r.token, true);
+          if (tail.size() > 64) tail.erase(0, tail.size() - 64);
+        }
         for (int32_t s : stops)
           if (s == r.token) reason = fe::kStop, stop = true;
         if (j < nd && d[j] != r.token) break;  // the draft was wrong: the rows behind it are not this reply's
