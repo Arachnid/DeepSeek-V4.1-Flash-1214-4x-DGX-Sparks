@@ -752,6 +752,18 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
   }
 }
 
+void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
+                      cudaStream_t st) {
+  if (!cfg.tiled || M <= kLowRows || M > kMaxRows || K <= 0 || K % 64 || nseg < 1 || nseg > kMaxSegs ||
+      cfg.wn <= 0 || cfg.wk <= 0 || cfg.wn * cfg.wk > 16)
+    die("gemv_fp8_r16_mt2: unsupported call tiled=%d M=%d K=%d nseg=%d wn=%d wk=%d", cfg.tiled, M, K, nseg, cfg.wn, cfg.wk);
+  Segs segs{};
+  segs.n = nseg;
+  segs.row0[0] = 0;
+  for (int i = 0; i < nseg; ++i) segs.s[i] = seg[i], segs.row0[i + 1] = segs.row0[i] + seg[i].N;
+  launch_fp8_rg<true, 1, 2>(xq, xs, M, segs, K, cfg, st);
+}
+
 void gemv_fp8_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const Fp8Seg* seg, int nseg,
                    int K, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* y_out, uint8_t* q_out, uint8_t* qs_out) {
   dispatch_fp8<true>(nullptr, nullptr, M, seg, nseg, K, cfg, NormIn{x, norm_w, eps, y_out, q_out, qs_out}, st);

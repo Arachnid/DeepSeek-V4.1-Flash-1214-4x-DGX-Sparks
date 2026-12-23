@@ -150,34 +150,75 @@ __global__ void k_engram_partial(const bf16* x, const bf16* kv, const float* w, 
   }
 }
 
-// grid (R, 4): one copy of one row.
+// Fused all-rank engram_partial: grid (R, 5, kRanks) — 0-ULP bit-identical to kRanks separate calls (uneven TP=3 safe).
+__global__ void k_engram_partial_all(const bf16* __restrict__ x, const bf16* __restrict__ kv_all, size_t kv_rank_stride,
+                                     const float* __restrict__ w, int R, uint8_t* __restrict__ out_all,
+                                     const int* __restrict__ kv_idx) {
+  __shared__ float red[32];
+  const int p = blockIdx.x, c = blockIdx.y, rank = blockIdx.z;
+  const int kp = kv_idx ? __ldg(kv_idx + p) : p;
+  const int seg = engram_n(rank), lo = engram_lo(rank);
+  const bf16* kvp = kv_all + (size_t)rank * kv_rank_stride + (size_t)kp * (5 * seg);
+  uint8_t* o = out_all + ((size_t)rank * R + p) * kEngramPartBytes;
+  if (c == 4) {
+    uint4* vo = reinterpret_cast<uint4*>(o + 32);
+    const uint4* vi = reinterpret_cast<const uint4*>(kvp + 4 * seg);
+    for (int j = threadIdx.x; j < (seg * 2) / 16; j += blockDim.x) vo[j] = __ldg(vi + j);
+    return;
+  }
+  const bf16* h = x + ((size_t)p * kHc + c) * kDim + lo;
+  const float* wc = w + (size_t)c * kDim + lo;
+  float dot = 0.f, sq = 0.f;
+  for (int j = threadIdx.x; j < seg; j += blockDim.x) {
+    const float k = bf(__ldg(kvp + c * seg + j));
+    dot = fmaf(__fmul_rn(bf(__ldg(h + j)), __ldg(wc + j)), k, dot);
+    sq = fmaf(k, k, sq);
+  }
+  dot = block_sum(dot, red);
+  sq = block_sum(sq, red);
+  if (threadIdx.x == 0) {
+    reinterpret_cast<float*>(o)[c] = dot;
+    reinterpret_cast<float*>(o)[4 + c] = sq;
+  }
+}
+
+// grid (R, 4): one copy of one row. Keeps h in registers across norm + combine (0-ULP bit-exact, 2x less x traffic).
 __global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y) {
   static_assert((kDim - 1) / kEngramSeg == kRanks - 1, "uniform-prefix engram cut");
+  static_assert(kDim == 5120, "k_engram_combine register cache assumes kDim=5120");
   __shared__ float red[32];
-  const int p = blockIdx.x, c = blockIdx.y;
+  const int p = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
   const bf16* h = x + ((size_t)p * kHc + c) * kDim;
+  float hv[20];
   float hs = 0.f;
-  for (int j = threadIdx.x; j < kDim; j += blockDim.x) {
-    const float v = bf(h[j]);
+#pragma unroll
+  for (int k = 0; k < 20; ++k) {
+    const float v = bf(h[tid + 256 * k]);
+    hv[k] = v;
     hs = fmaf(v, v, hs);
   }
   hs = block_sum(hs, red);
   float dot = 0.f, ks = 0.f;
+  const bf16* vp[kRanks];
+#pragma unroll
   for (int r = 0; r < kRanks; ++r) {  // rank order: identical on every rank
-    const float* f = reinterpret_cast<const float*>(gath + ((size_t)r * R + p) * kEngramPartBytes);
+    const uint8_t* gp = gath + ((size_t)r * R + p) * kEngramPartBytes;
+    const float* f = reinterpret_cast<const float*>(gp);
     dot = r ? __fadd_rn(dot, f[c]) : f[c];
     ks = r ? __fadd_rn(ks, f[4 + c]) : f[4 + c];
+    vp[r] = reinterpret_cast<const bf16*>(gp + 32);
   }
   const float rstd = __fmul_rn(rsqrtf(__fadd_rn(__fdiv_rn(hs, (float)kDim), kNormEps)),
                                rsqrtf(__fadd_rn(__fdiv_rn(ks, (float)kDim), kNormEps)));
   const float d = __fmul_rn(__fmul_rn(dot, rstd), 0.013975424859373685f);  // dim ** -0.5
   const float g = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
   bf16* yo = y + ((size_t)p * kHc + c) * kDim;
-  __syncthreads();  // every h read above happened before y (which may alias x) is written
-  for (int j = threadIdx.x; j < kDim; j += blockDim.x) {
+#pragma unroll
+  for (int k = 0; k < 20; ++k) {
+    const int j = tid + 256 * k;
     const int r = j / kEngramSeg;
-    const bf16* v = reinterpret_cast<const bf16*>(gath + ((size_t)r * R + p) * kEngramPartBytes + 32);
-    yo[j] = __float2bfloat16_rn(__fadd_rn(bf(h[j]), __fmul_rn(g, bf(v[j % kEngramSeg]))));
+    const int off = j - r * kEngramSeg;
+    yo[j] = __float2bfloat16_rn(__fadd_rn(hv[k], __fmul_rn(g, bf(__ldg(vp[r] + off)))));
   }
 }
 
@@ -258,6 +299,12 @@ void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, u
 void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s,
                     const int* kv_idx) {
   k_engram_partial<<<dim3(R, 5), 256, 0, s>>>(x, kv, w, rank, out, kv_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void engram_partial_all(const bf16* x, const bf16* kv, size_t kv_rank_stride, const float* w, int R, uint8_t* out,
+                        cudaStream_t s, const int* kv_idx) {
+  k_engram_partial_all<<<dim3(R, 5, kRanks), 256, 0, s>>>(x, kv, kv_rank_stride, w, R, out, kv_idx);
   CUDA_CHECK(cudaGetLastError());
 }
 

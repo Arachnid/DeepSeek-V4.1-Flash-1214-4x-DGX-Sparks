@@ -177,6 +177,8 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1).
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
                    cudaStream_t st);
+void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
+                      cudaStream_t st);
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st);
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q = nullptr, uint8_t* qs = nullptr);
@@ -317,6 +319,8 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // row slots a pass up to 32 rows, 4 above), or 2 / 4; + 16: read the raw scales even when w carries their 1-bit code
 // (c1 / c3, c2; the same bits either way).
 size_t moe_rows_workspace_bytes();
+// Per-device attribute setup for compact MoE kernels (safe to call ahead of CUDA graph capture).
+void moe_init();
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
               float* y, cudaStream_t st, int gq = 0, bool top3 = false);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
@@ -415,6 +419,18 @@ bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq);
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
                        __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
                        bool ab_remap = false, bool hq_perm = false);
+// Paired 2-chunk prefill MoE (M0 + M1 <= 2*cap): buckets C0 and C1 into contiguous per-expert sub-ranges
+// inside moe_prefill_workspace_bytes(cap, E), runs one joint W1/W3 overlapped with shared expert on `side`,
+// then runs separate L2-hot Direct-MR W2 + RS per chunk (0-ULP bit-identical to separate chunks).
+bool moe_prefill_paired_fits(int cap, int M0, int M1, int E);
+void moe_prefill_paired_shared_part(const uint8_t* xq, const uint8_t* xs, int M0, int M1, int part, int E,
+                                    const MoeWeights& w, void* ws, cudaStream_t st);
+void moe_prefill_paired_up(const uint8_t* xq, const uint8_t* xs, int M0, int M1, const int* idx, const float* wts,
+                           int E, const MoeWeights& w, void* ws, cudaStream_t st, cudaStream_t side, bool hq_perm,
+                           bool sh0_done = false, bool skip_sh = false);
+bool moe_down_p24a_dmr_paired(const comm::DevChannel& ch, void* ws, int M0, int M1, int part, int E, int rq,
+                              const MoeWeights& w, __nv_bfloat16* out, size_t ld_out, cudaStream_t st,
+                              cudaStream_t cs, int rs_blocks, bool ab_remap = false, bool hq_perm = false);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;
 // down done for them) fused into their reduce-scatter by rows over the ring. Rank k gets rows
 // [k rq, (k + 1) rq) (rows past M count as zeros): the four ranks' sums added in rank order and

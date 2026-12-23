@@ -16,6 +16,9 @@
 // CTAs pulls hc_fn's parts (cold: each boundary has its own) and res from DRAM only a block or two ahead.
 // hc_post, hc_pre, the norm and the Sinkhorn are attn's op for op (bit-identical); the projection
 // differs from attn::hc_partial (and cuBLAS) in summation order only.
+#include <algorithm>
+#include <cstdlib>
+
 #include "attn/attn_common.cuh"
 #include "common/check.h"
 #include "kernels/common.cuh"
@@ -108,63 +111,65 @@ __global__ void hc_fn_parts_kernel(const float* __restrict__ fn, uint32_t* __res
   }
 }
 
-template <int R, bool POST>
+template <int R, bool POST, bool PERS = false>
 __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, int rows, int pfd) {
   constexpr int kBRows = R, kBStages = BSmem<R>::S, kMT = BSmem<R>::MT, kRowsP = 16 * kMT;
   constexpr int kSubBytes = kBRows * kBCols * 2;  // sub per block
   extern __shared__ __align__(16) uint8_t smem_raw[];
   BSmem<R>& sm = *reinterpret_cast<BSmem<R>*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int r0 = blockIdx.x * kBRows, nr = min(kBRows, rows - r0);
   const bool proj = a.fn_parts != nullptr;
-  for (int i = tid; i < kBRows * 24; i += kBThreads) {
-    const int rr = i / 24, k = i % 24, r = r0 + rr;
-    float v = 0.f;
-    if (rr < nr) v = k < 4 ? a.pre[r * 4 + k] : !POST ? 0.f : k < 8 ? a.post[r * 4 + k - 4] : a.comb[r * 16 + k - 8];
-    sm.mix[rr][k] = v;
-  }
+  const bool skip_xw = a.skip_x_write && a.xq != nullptr;
   if constexpr (kBRows < kRowsP)  // the m16 tile's rows past R: zeros, never read back
     for (int i = tid; i < (kRowsP - kBRows) * kYStride / 16; i += kBThreads)
       reinterpret_cast<uint4*>(sm.ytile + kBRows * kYStride)[i] = make_uint4(0, 0, 0, 0);
   const uint64_t pol_stream = policy_evict_first();
-  auto load = [&](int cb, int st) {
-    uint8_t* s0 = sm.stage[st];
-    constexpr int kSubChunks = kBRows * kEPerRow;
-#pragma unroll
-    for (int i = POST ? tid : tid + kSubChunks; i < 5 * kSubChunks; i += kBThreads) {
-      if (i < kSubChunks) {
-        const int rr = i / kEPerRow, c = i % kEPerRow;
-        const bool ok = rr < nr;
-        cp16_pol(s0 + rr * (kBCols * 2) + c * 16, a.sub + (size_t)(ok ? r0 + rr : 0) * kDim + cb * kBCols + c * 8, ok,
-                 pol_stream);
-      } else {
-        const int i2 = i - kSubChunks, rr = i2 / (4 * kEPerRow), j = (i2 / kEPerRow) & 3, c = i2 % kEPerRow;
-        const bool ok = rr < nr;
-        cp16_pol(s0 + kSubBytes + (rr * 4 + j) * (kBCols * 2) + c * 16,
-                 a.res + (size_t)(ok ? r0 + rr : 0) * kHcDim + j * kDim + cb * kBCols + c * 8, ok, pol_stream);
-      }
-    }
-  };
-
-  // elementwise slot: row er (a warp has 4 rows), columns 8 ec .. 8 ec + 7 of each block; projection slot:
-  // warp w takes copy w / 2, columns 32 (w & 1) .. + 31 of each block (a pair of k16 steps), both m16 tiles
   const int er = tid / kEPerRow, ec = tid % kEPerRow, pj = warp >> 1, ph = warp & 1;
-  const bool erow = er < nr;
-  uint4 fr[kFnU4];  // the warp's parts for the current block
-  auto fn_load = [&](int cb) {
-    const uint4* fp = reinterpret_cast<const uint4*>(a.fn_parts) +
-                      (size_t)((pj * kDim + cb * kBCols + ph * 32) >> 5) * kFnU4 * 32 + lane;
+  const int ntiles = PERS ? (rows + kBRows - 1) / kBRows : ((int)blockIdx.x + 1);
+  for (int tile = (int)blockIdx.x; tile < ntiles; tile += (int)gridDim.x) {
+    const int r0 = tile * kBRows, nr = min(kBRows, rows - r0);
+    const int x_r0 = (PERS && skip_xw) ? ((int)blockIdx.x * kBRows) : r0;
+    const bool erow = er < nr;
+    for (int i = tid; i < kBRows * 24; i += kBThreads) {
+      const int rr = i / 24, k = i % 24, r = r0 + rr;
+      float v = 0.f;
+      if (rr < nr) v = k < 4 ? a.pre[r * 4 + k] : !POST ? 0.f : k < 8 ? a.post[r * 4 + k - 4] : a.comb[r * 16 + k - 8];
+      sm.mix[rr][k] = v;
+    }
+    auto load = [&](int cb, int st) {
+      uint8_t* s0 = sm.stage[st];
+      constexpr int kSubChunks = kBRows * kEPerRow;
 #pragma unroll
-    for (int i = 0; i < kFnU4; ++i) fr[i] = __ldg(fp + i * 32);
-  };
-  if (proj) fn_load(0);
-  float acc[kMT][3][4] = {};
-  float ssy = 0.f, sx[4][8] = {};  // y^2; x^2 by column class, the current block's first (the norm's order)
+      for (int i = POST ? tid : tid + kSubChunks; i < 5 * kSubChunks; i += kBThreads) {
+        if (i < kSubChunks) {
+          const int rr = i / kEPerRow, c = i % kEPerRow;
+          const bool ok = rr < nr;
+          cp16_pol(s0 + rr * (kBCols * 2) + c * 16, a.sub + (size_t)(ok ? r0 + rr : 0) * kDim + cb * kBCols + c * 8, ok,
+                   pol_stream);
+        } else {
+          const int i2 = i - kSubChunks, rr = i2 / (4 * kEPerRow), j = (i2 / kEPerRow) & 3, c = i2 % kEPerRow;
+          const bool ok = rr < nr;
+          cp16_pol(s0 + kSubBytes + (rr * 4 + j) * (kBCols * 2) + c * 16,
+                   a.res + (size_t)(ok ? r0 + rr : 0) * kHcDim + j * kDim + cb * kBCols + c * 8, ok, pol_stream);
+        }
+      }
+    };
+
+    uint4 fr[kFnU4];  // the warp's parts for the current block
+    auto fn_load = [&](int cb) {
+      const uint4* fp = reinterpret_cast<const uint4*>(a.fn_parts) +
+                        (size_t)((pj * kDim + cb * kBCols + ph * 32) >> 5) * kFnU4 * 32 + lane;
 #pragma unroll
-  for (int s = 0; s < kBStages - 1; ++s) {
-    load(s, s);
-    pa::cp_commit();
-  }
+      for (int i = 0; i < kFnU4; ++i) fr[i] = __ldg(fp + i * 32);
+    };
+    if (proj) fn_load(0);
+    float acc[kMT][3][4] = {};
+    float ssy = 0.f, sx[4][8] = {};  // y^2; x^2 by column class, the current block's first (the norm's order)
+#pragma unroll
+    for (int s = 0; s < kBStages - 1; ++s) {
+      load(s, s);
+      pa::cp_commit();
+    }
 #pragma unroll 1
   for (int cb = 0; cb < kNBlk; ++cb) {
     pa::cp_wait<kBStages - 2>();
@@ -229,7 +234,7 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
         const float s3 = sx[0][e];
         sx[0][e] = sx[1][e], sx[1][e] = sx[2][e], sx[2][e] = sx[3][e], sx[3][e] = s3;
       }
-      if (erow) *reinterpret_cast<uint4*>(a.x_out + (size_t)(r0 + er) * kDim + cb * kBCols + ec * 8) = pack8(xv);
+      if (erow) *reinterpret_cast<uint4*>(a.x_out + (size_t)(x_r0 + er) * kDim + cb * kBCols + ec * 8) = pack8(xv);
     }
     if (!proj) continue;
     __syncthreads();
@@ -375,10 +380,16 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
       const float rs = __shfl_sync(0xffffffffu, rsx, kEPerRow * k);
       if (rr >= nr) break;
       const size_t ro = (size_t)(r0 + rr) * kDim;
-      uint4* xr = reinterpret_cast<uint4*>(a.x_out + ro);
+      const size_t xro = (size_t)(x_r0 + rr) * kDim;
+      uint4* xr = reinterpret_cast<uint4*>(a.x_out + xro);
       uint4 xv[kDim / 256];
 #pragma unroll
       for (int i = 0; i < kDim / 256; ++i) xv[i] = __ldcg(xr + lane + 32 * i);
+      if (skip_xw && (!PERS || tile + (int)gridDim.x >= ntiles)) {
+        __syncwarp();
+        for (int i = lane; i < (kDim * 2) / 128; i += 32)
+          asm volatile("discard.global.L2 [%0], 128;" ::"l"(a.x_out + xro + i * 64) : "memory");
+      }
 #pragma unroll
       for (int i = 0; i < kDim / 256; ++i) {
         const int c = lane + 32 * i;
@@ -387,7 +398,7 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
         unpack8(__ldg(nw + c), w);
 #pragma unroll
         for (int e = 0; e < 8; ++e) o[e] = attn::bf2f(attn::f2bf(__fmul_rn(w[e], __fmul_rn(v[e], rs))));
-        xr[c] = pack8(o);
+        if (!skip_xw) xr[c] = pack8(o);
         if (a.xq) {
           float mx = 0.f;
 #pragma unroll
@@ -407,6 +418,10 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
         }
       }
     }
+  }
+  if constexpr (PERS) {
+    if (tile + (int)gridDim.x < ntiles) __syncthreads();
+  }
   }
 }
 
@@ -700,6 +715,12 @@ __global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int 
       uint4 xv[kDim / 256];
 #pragma unroll
       for (int i = 0; i < kDim / 256; ++i) xv[i] = __ldcg(xr + lane + 32 * i);
+      const bool skip_xw = a.skip_x_write && a.xq != nullptr;
+      if (skip_xw) {
+        __syncwarp();
+        for (int i = lane; i < (kDim * 2) / 128; i += 32)
+          asm volatile("discard.global.L2 [%0], 128;" ::"l"(a.x_out + ro + i * 64) : "memory");
+      }
 #pragma unroll
       for (int i = 0; i < kDim / 256; ++i) {
         const int c = lane + 32 * i;
@@ -708,7 +729,7 @@ __global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int 
         unpack8(__ldg(nw + c), w);
 #pragma unroll
         for (int e = 0; e < 8; ++e) o[e] = attn::bf2f(attn::f2bf(__fmul_rn(w[e], __fmul_rn(v[e], rs))));
-        xr[c] = pack8(o);
+        if (!skip_xw) xr[c] = pack8(o);
         if (a.xq) {
           float mx = 0.f;
 #pragma unroll
@@ -748,20 +769,27 @@ constexpr bool kHcRowsByChunk = false;
 constexpr int kHcPrefetch = 0;
 int g_hc_rows = 0, g_hc_pf = -1;  // hc_boundary_tuning: 0 / -1 the defaults
 
-template <int R>
+template <int R, bool PERS = false>
 void launch_boundary(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
   const size_t smem = sizeof(BSmem<R>);
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, true, PERS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, false, PERS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     attr = true;
   }
-  const dim3 grid((rows + R - 1) / R);
+  static const int nsm = [] {
+    int d, v;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d));
+    return v;
+  }();
+  const int ntiles = (rows + R - 1) / R;
+  const dim3 grid(PERS ? std::min(ntiles, nsm) : ntiles);
   if (a.sub)
-    hc_boundary_kernel<R, true><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
+    hc_boundary_kernel<R, true, PERS><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
   else
-    hc_boundary_kernel<R, false><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
+    hc_boundary_kernel<R, false, PERS><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
   CUDA_CHECK(cudaGetLastError());
 }
 float* g_split_scr = nullptr;  // hc_boundary_split: the partials (kSMaxRows rows) and a counter per row group
@@ -809,6 +837,15 @@ void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s) {
     if (r == 4) launch_bsplit<4>(a, rows, s);
     else if (r == 8) launch_bsplit<8>(a, rows, s);
     else launch_bsplit<16>(a, rows, s);
+    return;
+  }
+  // Persistent 48-CTA R=16 keeps live x_out at 7.68 MiB (< 11 MiB normal L2), eliminates tail waves,
+  // and reuses an L2-hot 7.68 MiB scratch slice when skip_x_write && xq (0-ULP bit-identical).
+  static const bool mhc_pers = !std::getenv("DSGB10_PF_MHC_PERS") || std::atoi(std::getenv("DSGB10_PF_MHC_PERS")) != 0;
+  if (mhc_pers && g_hc_rows == 0 && rows >= 1536) {
+    const int pfd = g_hc_pf >= 0 ? g_hc_pf : 4;
+    if (pfd < 0 || pfd >= kNBlk) die("hc_boundary_p: prefetch distance %d", pfd);
+    launch_boundary<16, true>(a, rows, pfd, s);
     return;
   }
   // small chunks: CTAs of fewer rows, so that more SMs stream

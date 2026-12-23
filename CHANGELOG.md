@@ -2,6 +2,19 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.9 (2026-12-23)
+
+- **Strictly lossless (0-ULP) TP=3 K3 prefill & decode acceleration (`ds41f-3xgx10-switchless/`, `start-tp3.sh`):**
+  - **Paired 2-chunk encoder prefill (`DSGB10_PF_PAIRED=1`) & ragged `AB_FFN`:** Ported paired 2-chunk W1/W3 prefill (up to `32,640` rows at `PREFILL_ROWS=16320`, reading all 384 routed W1/W3 experts once across 2 chunks with separate L2-hot Direct-MR W2 per chunk), ragged `AB_FFN`, `SwaGather` boundary-only SWA KV AllGather (`AgSeg::out_stride`), `kSlots = 6` / `kDmrDepth = 3` pipelined Direct-MR bands, 64-key FP4 `sparse_attn_p64`, persistent 48-CTA `R=16` L2-hot `hc_boundary_p` + `skip_x_write`, 1024-thread 4×-unrolled rank-order `k_rs_finish_bf16_all` (`DSGB10_PF_DMR_RSB=1`, `DSGB10_PF_L2_MISS_NORM=2`, DMR L2 discard), and TP=3-aware `engram_partial_all`.
+  - **Lossless multi-stream decode kernels:** Ported single-wave 46-CTA `k_moe_down_rg_compact64` (`DSGB10_DOWN_RG64=1`, `DSGB10_DRAFT_RG64=1`) with 12-bit packed scale flags for TP=3 (`kP2=12`, `99,024 B <= 101,376 B` smem) for `M = 33..64`, plus `gemv_fp8_r16_mt2` + `DSGB10_TARGET_MT2=227` for `wq_b` and `wo_b` across `R = 9..32`.
+  - **`start-tp3.sh` fixes & production defaults:** Fixed `--engram-cache` → `--engram-cache-mib` and `RING_CAP=8` (bytes) → `16777216` (16 MiB); enabled `PREFILL_ROWS=16320`, `WEAVE_ROWS=8160`, `DSGB10_WIDE=64`, `DSGB10_WIDE_SH=1`, `DSGB10_WIDE_AR=2`, `--draft-head4`, `--draft-markov8`, `DSGB10_HEAD4_C1=1`, `DSGB10_CF_MLP`, `DSGB10_CERT=1`, `DSGB10_TOP2`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_L2PF`, `DSGB10_PF_TUNE=hc,small,down=2560`, and `SPARK_ATTIC=1`.
+  - **Switched & switchless TP=3 support:** Added `ds41f-3xgx10-switchless/fleet/k3-switch-example.conf` for standard 200G ConnectX-7 RoCE switch fabrics alongside the switchless 3-cable triangle template (`k3-example.conf`).
+  - **Measured TP=3 K3 performance (`3× DGX Spark`, CUDA 13.0, `OEA=off`, 0-ULP lossless):**
+    - Cold prefill: **8K `10,477`**, **16K `11,433`** (+64%), **32K `11,846`**, **64K `12,153`** (+80–180%), **128K `12,199`**, **256K `11,951 tok/s`**.
+    - Decode (512 tok, Prose, `T=1.0`, thinking on): **×1 `66.2`** (`125.3 tok/s` Code `thinking=off`), **×2 `91.9`** (`51.0/str`), **×4 `123.0`** (`32.5/str`), **×8 `174.4`** (`24.0/str`), **×16 `224.7 tok/s`** (`16.3/str`).
+  - **Verification:** 0-ULP cold prefill & `C=1` vs `C=16` greedy decode parity, 13/13 K3 CTests, `test_pattn` (`0` failing checks), `k3_dmr_test`, and 14/14 concurrent mixed live stress test passed with `0` restarts.
+  - **Credits:** Updated `README.md`, `CREDITS.md`, and `ds41f-3xgx10-switchless/README.md` with full attribution to `@aleka07`, Zbigniew Majewski (`@knapcio` / `knapcio/ds41-fast`), Michael (`@michaeldeblok` / Bonelli Systems), Bertholomus (`@bertholomus` / `spark-attic`), Andy Shu (`@blaesus`), and Pico (`@Picom-code`).
+
 ## v1.8 (2026-12-23)
 
 - **Strictly lossless (0-ULP) TP=4 prefill acceleration (`3771474`):**

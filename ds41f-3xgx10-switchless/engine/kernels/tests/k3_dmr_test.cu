@@ -14,7 +14,7 @@
 
 namespace {
 constexpr int D = 5120, I = dsk::kInter, E = 384, bands = D / 256;
-static_assert(comm::kSlots == 3 && comm::kRanks == 3 && I == 768);
+static_assert(comm::kSlots >= 2 * comm::kDmrDepth && comm::kRanks == 3 && I == 768);
 
 struct Buffers {
   std::vector<void*> dev, host;

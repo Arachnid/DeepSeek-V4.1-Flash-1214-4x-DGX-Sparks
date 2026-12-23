@@ -61,7 +61,7 @@ struct PrefillPlan {
 struct PrefillMode {
   int toa = -1;
   bool split = true, dmr = true, up96 = true, attn64 = true;
-  bool ab_wo = false, ab_wob3 = true, sum4 = true;
+  bool ab_wo = false, ab_wob3 = true, sum4 = true, ab_ragged = true;
   bool strided = true, local_pair = false, pack_qkv = true, wpf_fuse = true;
   bool wqb_overlap = true, idx_overlap = false, woa_fp8 = true, woa_pq = true;
   bool ldsm = true, sh_overlap = false, engram_dedup = true;
@@ -70,11 +70,13 @@ struct PrefillMode {
     return local_pair && (pos & 7) == 0 && rows >= 64 && (rows & 1) == 0;
   }
 
-  // Incomplete rank groups must use the regular path. A delayed projection
-  // belongs to exactly one producer (attention) or consumer (split FFN).
+  // Incomplete rank groups are allowed when only the last rank's second half
+  // carries padding (kRanks * q - rows < q / 2). A delayed projection belongs
+  // to exactly one producer (attention) or consumer (split FFN).
   PrefillPlan plan(int rows, int q, bool dmr_ready, bool token_owner, int layer, bool probe) const {
     using Projection = PrefillPlan::Projection;
-    const bool ab = split && dmr && up96 && dmr_ready && rows == kRanks * q && q >= 2048 && q % 2 == 0;
+    const bool shape_ok = ab_ragged ? (rows <= kRanks * q && (kRanks * q - rows) < (q / 2)) : (rows == kRanks * q);
+    const bool ab = split && dmr && up96 && dmr_ready && shape_ok && q >= 1360 && q % 2 == 0;
     if (!ab || !token_owner || !attn64 || probe || layer >= 20)
       return {ab, Projection::immediate};
     if (ab_wo) return {true, Projection::defer_all};
@@ -95,6 +97,7 @@ inline const PrefillMode& prefill_mode() {
     flag("DSGB10_PF_ATTN64", m.attn64);
     flag("DSGB10_PF_AB_WO", m.ab_wo);
     flag("DSGB10_PF_AB_WOB3", m.ab_wob3);
+    flag("DSGB10_PF_AB_RAGGED", m.ab_ragged);
     flag("DSGB10_PF_SUM4_FUSE", m.sum4);
     flag("DSGB10_PF_IDX_STRIDE", m.strided);
     flag("DSGB10_PF_LOCAL_PAIR", m.local_pair);
