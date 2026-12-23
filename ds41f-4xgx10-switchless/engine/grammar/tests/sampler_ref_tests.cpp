@@ -1,4 +1,4 @@
-// The reference sampler's own checks, and the fuzz of property 2 (docs/structured-output.md): for the same logits,
+// The reference sampler's own checks, and the fuzz of the certified head's claim (docs/structured-output.md): for the same logits,
 // mask and seed, the certified head under the mask picks the token of exact sampling under the mask.
 //   sampler_ref_tests [cases = 1000000] [threads = hardware]
 // Per case: random exact logits, a coarse copy within random per-token error bounds, a random mask (singleton, sparse

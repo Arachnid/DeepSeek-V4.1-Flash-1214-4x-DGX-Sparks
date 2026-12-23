@@ -129,9 +129,9 @@ which works on all-gathered logits, reads the full mask. The layout is xgrammar'
 `grammar_tests` asserts it.
 
 `StepIn` gained three fields, independent of every other field: `mask_slot`, `mask_seq` and `any_masked`.
-**Deviation from the spec's sketch:** the per-row table (`mask_row`: −1 unconstrained, else the row's mask) is in the
-slot's header (`MaskHdr::row`), not in `StepIn`. A verify step's row layout is chosen on the device after the host
-wrote `StepIn`, so the table can only be written later, with the masks.
+The per-row table (−1 unconstrained, else the row's mask) is in the slot's header (`MaskHdr::row`), not in `StepIn`,
+where a per-step input would normally go. A verify step's row layout is chosen on the device after the host wrote
+`StepIn`, so the table can only be written later, with the masks.
 
 ### Waiting for masks without re-capturing
 
@@ -140,8 +140,8 @@ place: `k_cert_lo` on the certified path, `k_sample` always. The wait spins on t
 the host, an acquire load on the device), as the Engram wait does, and happens **only if `any_masked`**. A step
 without constrained rows loads one byte it already had in cache and reads no mask.
 
-**Deviation from the spec's sketch:** the spec asked for a wait node before the LM head. A node there would sit
-between the last all-reduce and the head's GEMV, which start each other early (programmatic dependent launch); an
+A separate wait node before the LM head, as the Engram wait has before its layers, was considered and rejected. A node
+there would sit between the last all-reduce and the head's GEMV, which start each other early (programmatic dependent launch); an
 extra kernel in between costs that overlap on every step, constrained or not. Waiting inside the first consumer costs
 unconstrained steps nothing and leaves the host the whole forward pass plus the head.
 
@@ -177,8 +177,8 @@ instead of emitting anything invalid. With `DSGB10_GRAMMAR_CHECK=1` this is fata
 - **Termination**: once the grammar is complete the mask allows only the request's stop ids; the stop token ends the
   request through the normal stop handling.
 - **Dead end**: a state that allows no token is found when its mask is filled (every rank, the same step). Its row
-  goes unmasked, and whatever it samples fails the commit. The spec proposed rank 0's control-word cancel; it is not
-  needed, because every rank reaches the same verdict from the same state at the same token.
+  goes unmasked, and whatever it samples fails the commit. Rank 0's control-word cancel is not
+  used for this, because every rank reaches the same verdict from the same state at the same token.
 - **Pause, resume, time slices, a session losing its slot**: the matcher belongs to the request (by grammar id), not
   to a slot. It is dropped when the request finishes. Kept sessions never hold grammar state.
 
@@ -246,16 +246,16 @@ through the copy-draft windows (`CopyWin`), so it needs `COPY_DRAFTS=1` (the def
 **Finding, not measured on hardware:** with this byte-level BPE vocabulary a singleton mask is rare. Forced *text*
 is almost never a forced *token*, because several tokens spell the start of any text (`<`, `<<`, `<<f`, ...). In the
 unit tests the forced opening of a tool call yields a singleton chain of **0** tokens. So `DSGB10_GRAMMAR_FORCE=1`
-(the default, the spec's rule) is expected to add little.
+(the default: singleton masks only) is expected to add little.
 
 `DSGB10_GRAMMAR_FORCE=2` also offers the longest token that spells the start of xgrammar's jump-forward string (11
-tokens for the same call opening). That token is a guess at the model's tokenization, which is what the spec warned
-against committing. Here it is only a draft: verification accepts it if and only if it is the masked sample, so the
-stream is unchanged either way; a wrong guess costs rows. It is off by default because the spec ruled it out and it
-is unmeasured; the runbook measures both.
+tokens for the same call opening). That token is a guess at the model's tokenization: committing it unverified would not be
+lossless, because the model might have cut the same text into other tokens. Here it is only a draft: verification
+accepts it if and only if it is the masked sample, so the stream is unchanged either way; a wrong guess costs rows.
+It is off by default because it is unmeasured; the runbook measures all three settings.
 
-Not done: the one-session speculative loop (`spec_loop`) does not offer forced chains; a single request gets them
-only while the copy loop has it in batch steps. See the PR description.
+Not done: the one-session speculative loop (`spec_loop`) does not offer forced chains (it launches ahead and has no
+window mechanism); a single request gets them only while the copy loop has it in batch steps.
 
 ## Tool calls
 

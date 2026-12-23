@@ -13,10 +13,10 @@ Common: --base http://127.0.0.1:18890 (the API), API_KEY in the environment when
 Every subcommand prints a summary and exits non-zero on failure. Stdlib plus `jsonschema` (schemas, tools,
 concurrency).
 
-record/compare carry two properties: with `record` on the stock build and on this build (same settings, no
---constrained) `compare` is property 1 (unconstrained requests are bit-identical); with `record --constrained` on
-this build with drafts and the certified head on, and again with them off, it is property 3 (drafts and
-certification change no token). Streams are compared as text and as logprob-free token counts: the API does not
+record/compare carry two checks: with `record` on the stock build and on this build (same settings, no
+--constrained) `compare` shows that unconstrained requests are bit-identical; with `record --constrained` on
+this build with drafts and the certified head on, and again with them off, it shows that drafts and
+certification change no token. Streams are compared as text and as logprob-free token counts: the API does not
 expose token ids, and with a fixed seed equal text of equal token count is what a client can observe.
 """
 import argparse, concurrent.futures as cf, hashlib, json, os, sys, time, urllib.request, urllib.error

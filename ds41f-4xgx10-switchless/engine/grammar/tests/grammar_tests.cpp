@@ -508,7 +508,7 @@ static void test_hub(const std::string& path, const Greedy& tok) {
   CHECK(!hub.has(7) && hub.stats().requests == 3 && hub.stats().compile_fail == 1);
 }
 
-// Property 3 at the host's level: a constrained stream decoded with drafts (rows masked by the walk, a draft accepted
+// Drafts are lossless under a grammar, at the host's level: a constrained stream decoded with drafts (rows masked by the walk, a draft accepted
 // when it is the sample of the row before it, the rows behind the first rejected draft dropped) is, token for token,
 // the stream decoded one row a step. The "model" is a hash of (seed, position, token before); the sampler is the
 // reference sampler; drafts are the right tokens most of the time and wrong ones the rest, including drafts the grammar
