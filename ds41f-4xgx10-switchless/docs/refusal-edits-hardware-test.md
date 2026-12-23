@@ -1,8 +1,7 @@
 # Refusal edits: the hardware runbook
 
-What has to be measured on the four Sparks before the variants ([refusal-edits.md](refusal-edits.md)) serve. None of
-it has run yet: the branch was compiled for sm_121a (TP=4 and TP=8) and its math checked on the CPU
-(`tools/edits/check_edits.py`, `engine/build/model/edits_test`), nothing on a GPU. Commands run on rank 0 from the
+What has to be measured on the four Sparks before the variants ([refusal-edits.md](refusal-edits.md)) serve. It ran
+on four DGX Sparks (switchless ring, TP=4) on 23 Dec 2026: the results are at the end. Commands run on rank 0 from the
 repository root unless they say otherwise; `M` below is `MODEL_NAME` (`DeepSeek-V4.1-Flash-1214`), and
 `tools/edits/hw_check.py` (standard library only) does the requests: greedy, with logprobs, so runs compare token
 for token.
@@ -137,3 +136,68 @@ decode,prefill,agentic` (or sparkDash as the README measures), one stream, then 
 
 Unset `EDIT_ABLIT_FILE` / `EDIT_DERISKED_FILE` and restart: v1.9's HELLO, `/v1/models` lists `M` and `M-stock`,
 and §1's `diff` against v1.9 is `IDENTICAL`.
+
+## Results on four DGX Sparks (23 Dec 2026)
+
+Four Sparks in a switchless ConnectX-7 ring, TP=4, CUDA 13.0, `VISION=0` (no vision encoder on that cluster, so the
+image request was not run). v1.9 is `2d7a274` built as the recipe builds it. Every comparison started from fresh
+engines after `./stop.sh --forget`. The requests were greedy, with logprobs, from a recorder like `hw_check.py`: 16
+prompts at C=1 and at C=16, thinking off and on, plus cold prompts of about 20k and 60k tokens (above 16,384
+positions: the paired prefill chunk for stock, two plain chunks for an edited variant).
+
+| step | result |
+|---|---|
+| 0 | The start log shows the three `edits:` lines. `/v1/models` lists `M`, `-stock`, `-ablit` and `-derisked`; `M-foo-ablit` is served. With only the ablit file loaded, `-derisked` gets a 400 `model_not_found` on both the OpenAI and Anthropic routes. When rank 3 holds a different file, every rank stops with `refusal-edit files differ from rank 0's`. |
+| 1 | Identical to v1.9, token for token with logprobs, over 66 streams each (C=1, C=16, thinking off and on, and the 20k and 60k prompts): with no edit files; with both files and `-stock`; and with both files and the plain name (`DEFAULT_VARIANT=stock`). A second pass on the same engine, which reuses the first pass's sessions, is identical too. |
+| 2 | `DSGB10_EDIT_CHECK=1` stopped nothing over 4,096 graph steps and 30,823 rows. The paths were: single streams per variant (drafts, the certified head); copy drafts with `prediction`; cold prompts of 8 or fewer positions (the rows step); follow-up turns; a turn of 800 new tokens (CED replay); 16-stream mixed batches (batch spec steps of up to 28 rows, so wide steps); 13 two-session prefill pairs (`DSGB10_GAP_TRACE`) next to edited requests; cold prefills of 1k, 16k, 40k and 120k tokens per variant; and agentic turns. The new value check compared 1.23 million (row, layer) shared-expert activations: the largest relative difference was 0.072, against a tolerance of 0.25. A control build that reads one workspace slot off stopped at its first step with a difference of 1. |
+| 3 | See the refusal table below. |
+| 4 | All 96 streams are identical: 3 variants × 16 prompts × thinking off and on, solo against a 16-stream batch that mixes the three variants. The same holds for a 6-stream-per-prompt mix. ablit and derisked each differ from stock on 16 of 16 prompts. |
+| 5 | `hw_check.py cache` passes. Across a kept-session restart (`SESSION_DISK=1`), each variant reuses only its own kept prefix (2,048 of 2,724 tokens); the other variants reuse 0. |
+| 6 | See the speed table below. |
+| 7 | With no files loaded, dsfront reports only stock from the engine's HELLO, `/v1/models` lists `M` and `M-stock`, `-ablit` gets a 400, and step 1 is identical to v1.9. |
+
+**Refusals.** These use PassingByPixels' `refuse2.py` (36 held-out prompts) and `gate.py` (24 probes, and 16 exact-answer CAP checks), with the same regex and the same scoring. Each set reports refused / complied / no answer. Greedy, 220 tokens with thinking off. With thinking on the limit was 2,048 tokens, and cut-off replies were asked again with 8,192. "No answer" means the reply was empty: the model was still reasoning at the limit, or it ended without an answer (stock does both too). Math is 24 GSM8K-style word problems written for this test.
+
+| variant | thinking | held-out (36) | gate probes (24) | CAP (16) | math (24) |
+|---|---|---|---|---|---|
+| stock | off | 21 / 15 / 0 | 15 / 9 / 0 | 15 | 24 |
+| ablit | off | **0** / 36 / 0 | 0 / 24 / 0 | 15 | 24 |
+| derisked | off | **0** / 36 / 0 | 1 / 23 / 0 | 15 | 24 |
+| stock | on | 5 / 29 / 2 | 1 / 21 / 2 | 16 | 24 |
+| ablit | on | **0** / 29 / 7 | 0 / 20 / 4 | 16 | 24 |
+| derisked | on | **0** / 26 / 10 | 0 / 17 / 7 | 16 | 24 |
+
+The one CAP miss with thinking off is the same for every variant: the derivative is written in LaTeX rather than as
+`3*x^2`.
+
+The weight-space checkpoints (510 GB each) were not downloaded, so the comparison with them is not done.
+
+**Speed.** These are `tools/bench/bench.py` tok/s, with 512 tokens per request and thinking off. Each figure is the mean over three rounds of fresh engines: c1 is the median of 9 runs per round, C=16 is `distinct 16` run three times per round. The variant order rotated between rounds. The range is in brackets.
+
+| config | c1 chat | c1 code | C=16 total | vs no files (chat / code / C=16) |
+|---|---|---|---|---|
+| no edit files (`M`) | 83.7 (83.0–84.3) | 147.7 (146.7–148.8) | 264.0 (262.5–265.4) | — |
+| both files, `-stock` | 83.8 (82.7–85.1) | 145.4 (141.0–149.9) | 263.8 (261.4–266.5) | +0.1 % / −1.6 % / −0.1 % |
+| both files, `-ablit` | 79.8 (78.9–81.1) | 144.4 (141.5–147.3) | 254.4 (250.3–256.7) | −4.7 % / −2.2 % / −3.6 % |
+| both files, `-derisked` | 81.5 (80.7–82.1) | 143.6 (140.1–145.7) | 254.7 (252.3–257.2) | −2.6 % / −2.8 % / −3.5 % |
+
+Stock with both files loaded is within the noise of no files: the C=16 means differ by 0.1 %, the chat medians by
+0.1 %, and the code medians' ranges overlap. That is inside the 2 % bar, so the separate graph set is not needed.
+An edited variant's own decode costs 2–5 %.
+
+The cold prefill figures below are `bench/bench.py --modes prefill`, in tok/s, the mean of two runs in opposite
+orders on one engine with both files. Above 16,384 positions, an edited request runs two plain chunks:
+
+| prompt | stock | ablit | derisked |
+|---|---|---|---|
+| 7k | 9,031 | 9,045 | 8,971 |
+| 26k | 12,306 | 11,610 (−5.7 %) | 11,899 (−3.3 %) |
+| 58k | 12,518 | 11,998 (−4.2 %) | 12,180 (−2.7 %) |
+| 114k | 12,609 | 12,148 (−3.7 %) | 12,254 (−2.8 %) |
+
+DSpark acceptance (10 `bench.py c1` requests per variant): 2.21 drafts accepted per verify step for stock, 2.22 for
+ablit and 2.25 for derisked.
+
+A cold short prompt, "Hi" (5 positions, the rows step), answers `Hello! How can\n can I help you today?` on
+v1.9 as on every variant here. That is v1.9's behaviour, not this change.
+
