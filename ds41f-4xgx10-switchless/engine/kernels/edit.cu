@@ -152,7 +152,38 @@ __global__ void k_edit_expect(EditRows rows, int32_t* exp) {
   exp[r] = rows.nrows && r >= *rows.nrows ? -1 : row_var(rows, r);
 }
 
+__global__ void __launch_bounds__(kT) k_edit_check_h(SharedH h, const uint8_t* ref, const uint8_t* refs, EditRows rows,
+                                                     uint32_t* out) {
+  const int r = blockIdx.x, t = threadIdx.x;
+  if (rows.nrows && rows.row0 + r >= *rows.nrows) return;  // padding: not a row of the step
+  const uint8_t* hq = h.q + (size_t)r * h.q_ld;
+  const uint8_t* hs = h.s + (size_t)r * h.s_ld;
+  const uint8_t* fq = ref + (size_t)r * model::kInterTile;
+  const uint8_t* fs = refs + (size_t)r * (model::kInterTile / 32);
+  __shared__ float red[kW][kEditMaxK];
+  float a[2] = {0.f, 0.f};  // sum (h - ref)^2, sum ref^2
+  for (int j = t; j < model::kInterTile; j += kT) {
+    const float x = edit_e4m3(hq[j]) * edit_ue8m0(hs[j >> 5]), y = edit_e4m3(fq[j]) * edit_ue8m0(fs[j >> 5]);
+    a[0] += (x - y) * (x - y), a[1] += y * y;
+  }
+  cta_sums(a, 2, red);
+  if (t != 0) return;
+  const float d = a[1] > 0.f ? sqrtf(a[0] / a[1]) : (a[0] > 0.f ? 1.f : 0.f);
+  uint32_t* o = out + (rows.step ? (size_t)(*rows.step % kEditSlots) * kEditHOut : 0);
+  atomicAdd(o, 1u);
+  if (!(d <= kEditHTol)) atomicAdd(o + 1, 1u);  // NaN counts as over
+  atomicMax(o + 2, __float_as_uint(d == d ? d : 1e30f));
+}
+
 }  // namespace
+
+void edit_check_h(const SharedH& h, const uint8_t* ref, const uint8_t* refs, int R, const EditRows& rows, uint32_t* out,
+                  cudaStream_t st) {
+  if (R <= 0) return;
+  if (!h.q || !h.s || !ref || !refs || !out) die("edit_check_h: no activations");
+  k_edit_check_h<<<R, kT, 0, st>>>(h, ref, refs, rows, out);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void edit_rows_bf16(__nv_bfloat16* y, int ld, int R, const EditSite& site, const EditRows& rows, bool proj,
                     const uint8_t* xq, const uint8_t* xs, int kx, int x0, cudaStream_t st, bool pdl) {

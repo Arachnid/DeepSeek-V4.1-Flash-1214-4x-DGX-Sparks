@@ -99,5 +99,15 @@ void edit_shared_h(float* y, int R, const SharedH& h, const EditSite& site, cons
 // debug: exp [kMaxRows] (a ring as EditRows::count with rows.step) = the variant of each row of the step (-1 past
 // *rows): what the checks compare the counts with.
 void edit_expect(const EditRows& rows, int32_t* exp, cudaStream_t st);
+// debug (DSGB10_EDIT_CHECK): the values the shared expert's decode correction reads. h is where moe_shared_h /
+// moe_rows_shared_h say the decode MoE left its w2 input; ref [R][kInterTile] e4m3 and refs [R][kInterTile / 32] ue8m0
+// are the same activations computed again by the prefill GEMM (moe_shared_h_check). Per real row (rows.nrows), the
+// relative L2 difference of the dequantised values; out (a ring as EditRows::count with rows.step) [kEditSlots]
+// [kEditHOut]: rows checked, rows over kEditHTol, the largest difference (float bits). The two computations round
+// differently, so a correct h differs by FP8 rounding (a few %); h read from the wrong place differs by ~1.
+constexpr int kEditHOut = 4;
+constexpr float kEditHTol = 0.25f;
+void edit_check_h(const SharedH& h, const uint8_t* ref, const uint8_t* refs, int R, const EditRows& rows, uint32_t* out,
+                  cudaStream_t st);
 
 }  // namespace dsk

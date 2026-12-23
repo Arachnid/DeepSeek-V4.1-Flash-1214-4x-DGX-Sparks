@@ -1,7 +1,9 @@
 // Run-time refusal edits in the model (docs/refusal-edits.md): the variants' tables on this rank, each step's and
 // each prefill call's rows, and the debug check (DSGB10_EDIT_CHECK=1). The kernels are kernels/edit.cu; the hooks
 // are one line each where wo_b's and the shared expert's outputs are made (model.cu, prefill.cu, kernels/prefill.cu).
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 #include "model/impl.h"
 
@@ -79,6 +81,12 @@ void Model::Impl::load_edits(const std::string* paths) {
     ed.cnt = dalloc<uint32_t>((size_t)ops::kOutSlots * kMaxRows);
     ed.exp = dalloc<int32_t>((size_t)ops::kOutSlots * kMaxRows);
     ed.pf_cnt = dalloc<uint32_t>((size_t)kLayers * 2);
+    if (ed.loaded >> kVarAblit & 1) {  // the shared expert's decode correction: its activations' values too
+      ed.chk_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(kMaxRows, kExperts));
+      ed.chk = dalloc<uint32_t>((size_t)ops::kOutSlots * dsk::kEditHOut);
+      ed.chk_h = halloc<uint32_t>((size_t)ops::kOutSlots * dsk::kEditHOut);
+      CUDA_CHECK(cudaMemset(ed.chk, 0, (size_t)ops::kOutSlots * dsk::kEditHOut * 4));
+    }
     ed.cnt_h = halloc<uint32_t>((size_t)ops::kOutSlots * kMaxRows);
     ed.exp_h = halloc<int32_t>((size_t)ops::kOutSlots * kMaxRows);
     for (auto& e : ed.ev) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -113,6 +121,9 @@ void Model::Impl::edit_shared_step(int L, int r0, int m, const dsk::SharedH& h) 
   const dsk::EditSite& e = ed.shexp[L];
   if (!e.mask) return;
   dsk::edit_shared_h(ymoe + (size_t)r0 * kDim, m, h, e, edit_step_rows(r0), st);
+  if (ed.chk)  // debug: h against the same activations from the prefill GEMM, every row (stock rows too)
+    dsk::moe_shared_h_check(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, kExperts, lw[L].moe, ed.chk_ws, h,
+                            edit_step_rows(r0), ed.chk, st);
 }
 
 const dsk::EditHook* Model::Impl::edit_shared_hook(int L, bool step) {
@@ -149,6 +160,11 @@ void Model::Impl::edit_check_launch(uint64_t n) {
   CUDA_CHECK(cudaMemcpyAsync(ed.exp_h + off, ed.exp + off, kMaxRows * 4, cudaMemcpyDeviceToHost, st));
   CUDA_CHECK(cudaMemsetAsync(ed.cnt + off, 0, kMaxRows * 4, st));
   CUDA_CHECK(cudaMemsetAsync(ed.exp + off, 0xff, kMaxRows * 4, st));
+  if (ed.chk) {
+    const size_t ho = (size_t)slot * dsk::kEditHOut;
+    CUDA_CHECK(cudaMemcpyAsync(ed.chk_h + ho, ed.chk + ho, dsk::kEditHOut * 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemsetAsync(ed.chk + ho, 0, dsk::kEditHOut * 4, st));
+  }
   CUDA_CHECK(cudaEventRecord(ed.ev[slot], st));
   ed.pending[slot] = true;
   g_pend_step[slot] = n;
@@ -170,10 +186,25 @@ void Model::Impl::edit_check_wait(uint64_t n) {
           r, v < 0 ? "none (padding)" : variant_name(v), c[r], want);
     if (v >= 0) ++ed.rows;
   }
+  if (ed.chk) {
+    const uint32_t* k = ed.chk_h + (size_t)slot * dsk::kEditHOut;
+    float dmax;
+    std::memcpy(&dmax, &k[2], 4);
+    if (k[1])
+      die("edits: check: rank %d step %llu: %u of %u (row, layer) shared-expert activations differ from the prefill GEMM's "
+          "(largest relative difference %.3g, tolerance %.2f): the decode correction reads the wrong h",
+          rank, (unsigned long long)n, k[1], k[0], dmax, dsk::kEditHTol);
+    ed.h_rows += k[0];
+    if (k[0]) ed.h_max = std::max(ed.h_max, dmax);
+  }
   ++ed.steps;
-  if ((ed.steps & (ed.steps - 1)) == 0 && rank == 0)
-    std::printf("edits: check: %llu steps, %llu rows as expected\n", (unsigned long long)ed.steps,
-                (unsigned long long)ed.rows);
+  if ((ed.steps & (ed.steps - 1)) == 0 && rank == 0) {
+    std::printf("edits: check: %llu steps, %llu rows as expected", (unsigned long long)ed.steps, (unsigned long long)ed.rows);
+    if (ed.chk)
+      std::printf("; shared-expert activations: %llu (row, layer) pairs checked, largest relative difference %.4f",
+                  (unsigned long long)ed.h_rows, ed.h_max);
+    std::printf("\n");
+  }
 }
 
 void Model::Impl::pf_edit_begin() {

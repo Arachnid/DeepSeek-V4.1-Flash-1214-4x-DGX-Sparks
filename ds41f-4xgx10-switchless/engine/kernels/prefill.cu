@@ -4030,6 +4030,13 @@ void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_sl
   }
 }
 
+void moe_shared_h_check(const uint8_t* xq, const uint8_t* xs, int M, int E, const MoeWeights& w, void* ws,
+                        const SharedH& h, const EditRows& rows, uint32_t* out, cudaStream_t st) {
+  const MoePWs b = carve(ws, M, E);
+  gemm_fp8_swiglu_p(xq, xs, M, w.sh_w1, w.sh_s1, w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, st);
+  edit_check_h(h, b.shq, b.shs, M, rows, out, st);
+}
+
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm) {
   static const int pf_dmr = [] {
     const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING");

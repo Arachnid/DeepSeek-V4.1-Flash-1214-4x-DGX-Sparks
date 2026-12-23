@@ -109,7 +109,14 @@ rank 0 refuses to start if any rank's differs. The recipe: `EDIT_ABLIT_FILE`, `E
 `DSGB10_EDIT_CHECK=1` counts every correction: in graph steps per row (each launch adds 1 to the rows it corrects;
 `forward_body` records each row's variant), checked after `wait(n)` against the variant's edited sites (ablit 80,
 derisked 24, stock 0); in prefill per (layer, site), checked after the chunk against the layers the chunk ran.
-A mismatch stops the rank with the step, row, variant and counts. It synchronises; it is for the hardware runs.
+A mismatch stops the rank with the step, row, variant and counts. With ablit loaded it also checks the values that
+the decode shared-expert correction reads: after every decode MoE call of a graph step it computes the shared
+expert's w2 input again with the prefill GEMM (`moe_shared_h_check`) and compares it, row by row, with the
+activations at the workspace offsets `moe_shared_h` / `moe_rows_shared_h` give (relative L2 difference; the two
+round differently, so a correct read differs by FP8 rounding: at most 0.072 over 1.2 million (row, layer) pairs on
+the hardware run; a read one workspace slot off, built on purpose as a control, differs by 1 and stops the first
+step; the tolerance is 0.25). The log line at powers of two reports the largest difference. It synchronises; it is for
+the hardware runs.
 
 ## Known limits
 

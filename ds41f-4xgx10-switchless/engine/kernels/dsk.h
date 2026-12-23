@@ -405,6 +405,13 @@ bool moe_prefill_fuses(int M);
 bool moe_p24a_out_ptrs(void* ws, int M, int E, int rq, float** ymoe, float** ysum);
 void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,
                       const MoeWeights& w, void* ws, cudaStream_t st, const EditHook* edit = nullptr);
+// debug (run-time refusal edits, DSGB10_EDIT_CHECK): the shared expert's w2 input for M rows of xq computed by the
+// prefill GEMM into ws (moe_prefill_workspace_bytes(M, E)), then compared with h, where a decode MoE call left it
+// (kernels/edit.h edit_check_h; rows, out as there).
+struct SharedH;
+struct EditRows;
+void moe_shared_h_check(const uint8_t* xq, const uint8_t* xs, int M, int E, const MoeWeights& w, void* ws,
+                        const SharedH& h, const EditRows& rows, uint32_t* out, cudaStream_t st);
 // Select the up layout before bucketing. Both TP4 and TP8 UP96 producers can permute HQ.
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm = nullptr);
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,

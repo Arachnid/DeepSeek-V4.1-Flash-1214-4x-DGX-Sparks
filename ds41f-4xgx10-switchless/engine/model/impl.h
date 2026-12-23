@@ -323,6 +323,13 @@ struct Model::Impl {
     cudaEvent_t ev[ops::kOutSlots] = {};
     bool pending[ops::kOutSlots] = {};
     uint64_t steps = 0, rows = 0;  // checked
+    // and the values the shared expert's decode correction reads (kernels/edit.h edit_check_h): the prefill GEMM's
+    // activations in chk_ws, each step's results in chk ([kOutSlots][kEditHOut], a ring as cnt)
+    void* chk_ws = nullptr;
+    uint32_t* chk = nullptr;
+    uint32_t* chk_h = nullptr;
+    uint64_t h_rows = 0;
+    float h_max = 0.f;
     bool pf_ffn[kLayers] = {};     // the prefill call ran layer L's MoE (its shared expert)
   } ed;
   int32_t slot_edit[kMaxSlots] = {};  // the variant of the session each slot holds (Model::set_slot_edits)

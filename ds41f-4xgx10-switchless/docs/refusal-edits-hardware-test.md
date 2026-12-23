@@ -56,7 +56,9 @@ every path through it:
   an image request;
 - agentic turns (`bench/bench.py --modes agentic`).
 
-The log prints `edits: check: N steps, R rows as expected` at powers of two. No stop = pass. Then drop the flag
+The log prints `edits: check: N steps, R rows as expected` at powers of two (with ablit loaded, also the shared-expert
+activations checked and their largest relative difference from the prefill GEMM's: see refusal-edits.md, Checking).
+No stop = pass. Then drop the flag
 (it synchronises) for the rest.
 
 ## 3. Refusals
