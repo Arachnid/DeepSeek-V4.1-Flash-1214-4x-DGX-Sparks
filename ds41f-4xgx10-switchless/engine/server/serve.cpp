@@ -1147,6 +1147,14 @@ class Server {
   }
 
   void start(Request&& rq) {
+    // run-time refusal edits: a session's state is its variant's from the first edited layer on, so a request of
+    // another variant never continues it (the front-end keys its table by variant; this is the engine's own guard)
+    if (const Session* x = find(rq.h.session_id); x && x->edit != fe::submit_variant(rq.h.flags)) {
+      std::printf("serve: req %llu: session %016llx holds variant %s, the request is %s: its state is dropped\n",
+                  (unsigned long long)rq.h.req_id, (unsigned long long)rq.h.session_id, model::variant_name(x->edit),
+                  model::variant_name(fe::submit_variant(rq.h.flags)));
+      release(rq.h.session_id);
+    }
     Flight f;
     f.rq = std::move(rq);
     const fe::SubmitHeader& h = f.rq.h;
@@ -1165,14 +1173,6 @@ class Server {
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
-    // run-time refusal edits: a session's state is its variant's from the first edited layer on, so a request of
-    // another variant never continues it (the front-end keys its table by variant; this is the engine's own guard)
-    if (const Session* x = find(h.session_id); x && x->edit != fe::submit_variant(h.flags)) {
-      std::printf("serve: req %llu: session %016llx holds variant %s, the request is %s: its state is dropped\n",
-                  (unsigned long long)h.req_id, (unsigned long long)h.session_id, model::variant_name(x->edit),
-                  model::variant_name(fe::submit_variant(h.flags)));
-      release(h.session_id);
-    }
     flying_.insert(h.session_id);
     reads_.emplace_back();
     const auto it = std::prev(reads_.end());
