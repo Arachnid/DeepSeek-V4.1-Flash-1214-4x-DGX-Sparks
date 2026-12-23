@@ -4,7 +4,8 @@
 //! Script, from the decoded prompt: reasoning if the prompt ends in `<think>`; then, for the last
 //! user turn, `MOCK_TOOL <name> <json args>` → that tool call (if tools are in the prompt),
 //! `MOCK_LOOP` → a repeating sentence, `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
-//! quoting it, anything else → a reply quoting the user.
+//! quoting it, anything else → a reply quoting the user. A request for a variant other than stock
+//! (--variants) gets `[variant <name>] ` before its answer.
 //!
 //! Constrained decoding (a SUBMIT with a grammar section; docs/protocol.md): the mock advertises
 //! FEATURE_GRAMMAR (unless started without it) and answers with a scripted reply of the right shape:
@@ -22,9 +23,11 @@
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
 use crate::protocol::{
-    read_frame, Done, DoneReason, Frame, GrammarSpec, HelloEngine, Submit, Tokens, FEATURE_GRAMMAR, FLAG_KEEP, FLAG_LOGPROBS,
-    GRAMMAR_AFTER_THINK, GRAMMAR_JSON_OBJECT, GRAMMAR_JSON_SCHEMA, GRAMMAR_STRUCTURAL_TAG, VERSION,
+    read_frame, Done, DoneReason, Frame, GrammarSpec, HelloEngine, Submit, Tokens, FEATURE_GRAMMAR, FEATURE_VARIANTS,
+    FEATURE_VARIANT_SHIFT, FLAG_KEEP, FLAG_LOGPROBS, GRAMMAR_AFTER_THINK, GRAMMAR_JSON_OBJECT, GRAMMAR_JSON_SCHEMA,
+    GRAMMAR_STRUCTURAL_TAG, VERSION,
 };
+use crate::protocol::{variant_name, variant_of_flags};
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -47,9 +50,13 @@ pub struct MockConfig {
     pub max_context: u32,
     /// advertise FEATURE_GRAMMAR in HELLO; false stands in for an engine built without it
     pub grammar: bool,
+    /// refusal-edit variants served besides stock: bit v (bit 0, stock, implied); 1 = stock only, no
+    /// features word in HELLO (the v1.9 frame)
+    pub variants: u16,
 }
 
-type Sessions = Arc<Mutex<HashMap<u64, Vec<u32>>>>;
+/// Each session's variant and history: a session of another variant is never reused.
+type Sessions = Arc<Mutex<HashMap<u64, (u8, Vec<u32>)>>>;
 
 pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&cfg.socket);
@@ -84,7 +91,8 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         eos_id: 1,
         max_sessions: 64,
         name: "mock".into(),
-        features: if cfg.grammar { FEATURE_GRAMMAR } else { 0 },
+        features: if cfg.grammar { FEATURE_GRAMMAR } else { 0 }
+            | if cfg.variants & !1 != 0 { FEATURE_VARIANTS | ((cfg.variants as u32 | 1) << FEATURE_VARIANT_SHIFT) } else { 0 },
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -173,6 +181,12 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
         let _ = tx.send(Frame::Done(done).encode());
         return;
     }
+    let variant = variant_of_flags(s.flags);
+    if (cfg.variants | 1) >> variant & 1 == 0 {
+        done.error = format!("variant {} is not loaded", variant_name(variant));
+        let _ = tx.send(Frame::Done(done).encode());
+        return;
+    }
     // constrained decoding: the script is made before anything is generated, as rank 0 compiles the
     // grammar first; a spec the mock cannot script is refused the way the compiler refuses one
     let prompt_text = cfg.tok.decode(&s.prompt);
@@ -188,7 +202,7 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
             return;
         }
     }
-    let script = match script(&prompt_text, s.grammar.as_ref()) {
+    let mut script = match script(&prompt_text, s.grammar.as_ref()) {
         Ok(script) => script,
         Err(e) => {
             done.reason = DoneReason::GrammarInvalid;
@@ -199,8 +213,9 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     };
     let cached = {
         let ss = sessions.lock().unwrap();
-        let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
-        hist.map_or(0, |h| lcp(h, &s.prompt)).min(s.prompt.len() - 1)
+        let same = |id: &u64| ss.get(id).filter(|(v, _)| *v == variant);
+        let hist = same(&s.session_id).or_else(|| if s.base_session_id != 0 { same(&s.base_session_id) } else { None });
+        hist.map_or(0, |(_, h)| lcp(h, &s.prompt)).min(s.prompt.len() - 1)
     };
     done.cached_tokens = cached as u32;
     let todo = s.prompt.len() - cached;
@@ -210,6 +225,9 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     let t_first = Instant::now();
     done.prefill_us = (t_first - t0).as_micros() as u64;
 
+    if variant != 0 {
+        script.body.insert_str(0, &format!("[variant {}] ", variant_name(variant)));
+    }
     let pre = cfg.tok.encode(&script.prefix);
     let mut body = cfg.tok.encode(&script.body);
     if !script.endless {
@@ -252,7 +270,7 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
         // the last sampled id has no KV yet
         let mut hist = s.prompt.clone();
         hist.extend_from_slice(&generated[..generated.len().saturating_sub(1)]);
-        sessions.lock().unwrap().insert(s.session_id, hist);
+        sessions.lock().unwrap().insert(s.session_id, (variant, hist));
     } else {
         sessions.lock().unwrap().remove(&s.session_id);
     }

@@ -1,0 +1,157 @@
+-- The CXX compiler identification is GNU 13.3.0
+-- The CUDA compiler identification is NVIDIA 13.0.88
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Detecting CUDA compiler ABI info
+-- Detecting CUDA compiler ABI info - done
+-- Check for working CUDA compiler: /usr/local/cuda-13.0/bin/nvcc - skipped
+-- Detecting CUDA compile features
+-- Detecting CUDA compile features - done
+-- Found CUDAToolkit: /usr/local/cuda-13.0/targets/sbsa-linux/include (found version "13.0.88") 
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE  
+-- xgrammar: fixed the bounded-string character class (control characters)
+-- Configuring done (6.5s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/arachnid/ds1214-serve/ds41f-4xgx10-switchless/engine/build
+[  4%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/gemv_fp8.cu.o
+[  4%] Building CXX object comm/CMakeFiles/dsgb10_comm.dir/fleet.cpp.o
+[  4%] Building CUDA object comm/CMakeFiles/dsgb10_comm.dir/collectives.cu.o
+[  4%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/act_quant.cu.o
+[  8%] Building CUDA object attn/CMakeFiles/dsattn.dir/gemv.cu.o
+[  8%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/moe.cu.o
+[  8%] Building CUDA object attn/CMakeFiles/dsattn.dir/prep.cu.o
+[ 10%] Building CXX object weights/CMakeFiles/dsw_host.dir/plan.cpp.o
+[ 10%] Building CXX object weights/CMakeFiles/dsw_host.dir/safetensors.cpp.o
+[ 10%] Building CUDA object attn/CMakeFiles/dsattn.dir/rope.cu.o
+[ 16%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/gemv16.cu.o
+[ 16%] Building CUDA object attn/CMakeFiles/dsattn.dir/compressor.cu.o
+[ 16%] Building CUDA object attn/CMakeFiles/dsattn.dir/indexer.cu.o
+[ 16%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/gemv_fp4.cu.o
+[ 18%] Building CXX object comm/CMakeFiles/dsgb10_comm.dir/ring.cpp.o
+[ 16%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/compiled_grammar.cc.o
+[ 18%] Building CUDA object attn/CMakeFiles/dsattn.dir/sparse_attn.cu.o
+[ 20%] Building CUDA object attn/CMakeFiles/dsattn.dir/mhc.cu.o
+[ 22%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/config.cc.o
+[ 24%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/cohere.cc.o
+[ 26%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/l2pf.cu.o
+[ 28%] Linking CXX static library libdsw_host.a
+[ 28%] Built target dsw_host
+[ 28%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/deepseek.cc.o
+[ 30%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/glm.cc.o
+[ 30%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/kimi_k3.cc.o
+[ 32%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/minimax.cc.o
+[ 32%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/minimax_m3.cc.o
+[ 34%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/converter_ext/qwen.cc.o
+[ 36%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/earley_parser.cc.o
+[ 36%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/fsm.cc.o
+[ 36%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/norm_router.cu.o
+[ 38%] Linking CXX static library libdsgb10_comm.a
+[ 38%] Built target dsgb10_comm
+[ 40%] Building CXX object engram/CMakeFiles/engram.dir/hash.cpp.o
+[ 42%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/fsm_builder.cc.o
+[ 42%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar.cc.o
+[ 44%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar_builder.cc.o
+[ 44%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar_compiler.cc.o
+[ 44%] Building CXX object weights/CMakeFiles/dsw_loader.dir/loader.cpp.o
+[ 44%] Building CXX object engram/CMakeFiles/engram.dir/store.cpp.o
+[ 46%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar_functor.cc.o
+[ 48%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/prefill.cu.o
+[ 51%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar_matcher.cc.o
+[ 53%] Linking CXX static library libdsw_loader.a
+[ 53%] Built target dsw_loader
+[ 53%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar_parser.cc.o
+[ 55%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/grammar_printer.cc.o
+[ 55%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/json_schema_converter.cc.o
+[ 57%] Linking CXX static library libengram.a
+[ 57%] Built target engram
+[ 59%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/lark_converter.cc.o
+[ 59%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/regex_converter.cc.o
+[ 61%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/structural_tag.cc.o
+[ 61%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/suffix_automata.cc.o
+[ 63%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/support/logging.cc.o
+[ 65%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/support/recursion_guard.cc.o
+[ 65%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/testing.cc.o
+[ 67%] Building CXX object grammar/CMakeFiles/dsgb10_xgrammar.dir/__/_deps/xgrammar_src-src/cpp/tokenizer_info.cc.o
+[ 67%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/prefill_attn.cu.o
+[ 69%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/prefill_index.cu.o
+[ 71%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/prefill_comp.cu.o
+[ 71%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/prefill_mhc.cu.o
+[ 73%] Building CUDA object kernels/CMakeFiles/dsk_kernels.dir/edit.cu.o
+[ 73%] Linking CXX static library libdsgb10_xgrammar.a
+[ 73%] Built target dsgb10_xgrammar
+[ 73%] Building CXX object grammar/CMakeFiles/dsgb10_grammar.dir/grammar.cpp.o
+[ 75%] Linking CXX static library libdsgb10_grammar.a
+[ 75%] Built target dsgb10_grammar
+[ 75%] Linking CUDA static library libdsattn.a
+[ 75%] Built target dsattn
+[ 75%] Linking CUDA static library libdsk_kernels.a
+[ 75%] Built target dsk_kernels
+[ 75%] Building CUDA object dspark/CMakeFiles/dspark.dir/dspark.cu.o
+[ 77%] Linking CXX static library libdspark.a
+[ 77%] Built target dspark
+[ 81%] Building CUDA object model/CMakeFiles/dsmodel.dir/model.cu.o
+[ 81%] Building CUDA object model/CMakeFiles/dsmodel.dir/fused.cu.o
+[ 85%] Building CUDA object model/CMakeFiles/dsmodel.dir/prefill.cu.o
+[ 85%] Building CUDA object model/CMakeFiles/dsmodel.dir/state.cu.o
+[ 85%] Building CUDA object model/CMakeFiles/dsmodel.dir/sample.cu.o
+[ 85%] Building CUDA object model/CMakeFiles/dsmodel.dir/spec.cu.o
+[ 85%] Building CXX object model/CMakeFiles/dsmodel.dir/spill.cpp.o
+[ 87%] Building CUDA object model/CMakeFiles/dsmodel.dir/edit_step.cu.o
+[ 85%] Building CUDA object model/CMakeFiles/dsmodel.dir/ops.cu.o
+[ 89%] Building CUDA object model/CMakeFiles/dsmodel.dir/wave_probe.cu.o
+[ 91%] Building CXX object model/CMakeFiles/dsmodel.dir/attic.cpp.o
+[ 91%] Building CXX object model/CMakeFiles/dsmodel.dir/edits.cpp.o
+[ 93%] Linking CXX static library libdsmodel.a
+[ 93%] Built target dsmodel
+[ 93%] Building CXX object server/CMakeFiles/dsgb10_rank.dir/cmd.cpp.o
+[ 93%] Building CXX object server/CMakeFiles/dsgb10_rank.dir/gram.cpp.o
+[ 95%] Building CXX object server/CMakeFiles/dsgb10_rank.dir/main.cpp.o
+[ 97%] Building CXX object server/CMakeFiles/dsgb10_rank.dir/serve.cpp.o
+[100%] Linking CXX executable dsgb10_rank
+[100%] Built target dsgb10_rank
+[ 18%] Built target dsw_host
+[ 90%] Built target dsk_kernels
+[ 90%] Building CXX object weights/CMakeFiles/dsw_convert.dir/convert.cpp.o
+[100%] Linking CXX executable dsw_convert
+[100%] Built target dsw_convert
+[ 40%] Built target dsw_host
+[ 80%] Built target engram
+[ 80%] Building CXX object engram/CMakeFiles/engram_pack.dir/tools/pack.cpp.o
+[100%] Linking CXX executable engram_pack
+[100%] Built target engram_pack
+[ 50%] Built target dsw_host
+[ 75%] Building CXX object weights/CMakeFiles/dsw_verify.dir/verify.cpp.o
+[100%] Linking CXX executable dsw_verify
+[100%] Built target dsw_verify
+[ 50%] Built target dsw_host
+[ 75%] Built target dsw_loader
+[ 75%] Building CXX object weights/CMakeFiles/dsw_load.dir/load_main.cpp.o
+[100%] Linking CXX executable dsw_load
+[100%] Built target dsw_load
+[100%] Building CXX object model/CMakeFiles/edits_test.dir/edits.cpp.o
+[100%] Building CXX object model/CMakeFiles/edits_test.dir/tests/edits_test.cpp.o
+[100%] Linking CXX executable edits_test
+[100%] Built target edits_test
+[  9%] Built target dsgb10_comm
+[ 16%] Built target dsw_host
+[ 41%] Built target dsk_kernels
+[ 54%] Built target dsattn
+[ 58%] Built target dsw_loader
+[ 64%] Built target engram
+[ 67%] Built target dspark
+[ 93%] Built target dsmodel
+[ 96%] Building CUDA object model/CMakeFiles/mask_tests.dir/tests/mask_tests.cu.o
+/home/arachnid/ds1214-serve/ds41f-4xgx10-switchless/engine/grammar/ref_sampler.h(211): warning #550-D: variable "mk" was set but never used
+    const uint32_t* mk = mask_aware ? mask : nullptr;
+                    ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+[100%] Linking CXX executable mask_tests
+[100%] Built target mask_tests
+BUILD_RC=0

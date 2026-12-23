@@ -636,6 +636,7 @@ mod tests {
             prefill_tok_per_s: 0.0,
             max_context: 1 << 20,
             grammar: engine_grammar,
+            variants: 1,
         };
         let mut tasks = vec![tokio::spawn(async move {
             let _ = crate::mock::run(mock).await;

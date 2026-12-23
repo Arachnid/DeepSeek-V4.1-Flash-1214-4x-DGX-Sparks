@@ -70,6 +70,7 @@ def metrics():
             "# TYPE tensorfold:session_table_tokens gauge",
             "# TYPE tensorfold:constrained_requests_total counter",
             "# TYPE tensorfold:max_context_tokens gauge",
+            "# TYPE dsfront:requests_variant_total counter",
         }, f"unexpected Prometheus types: {types}"
         return {name.removeprefix("tensorfold:"): float(value)
                 for line in lines if line.startswith("tensorfold:")
