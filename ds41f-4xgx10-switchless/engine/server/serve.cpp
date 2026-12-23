@@ -2053,6 +2053,7 @@ class Server {
         if (use_rows_step) {
           r.all_pf = false;
           c.op = kCmdRows;
+          if (pos + R != n) c.gram = 0;  // (never: a rows step is the read's last; only its sample is the request's token)
           std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
           issue(c);
           const uint64_t k = run_rows(m_, c);

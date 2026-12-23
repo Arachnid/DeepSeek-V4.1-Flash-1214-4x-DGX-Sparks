@@ -19,6 +19,7 @@ import jsonschema
 
 FAILS = []
 PASSES = 0
+COMPLETE = [0]  # forced tool replies that ran to their end (the rest were cut by max_tokens)
 
 
 def check(cond, what):
@@ -114,10 +115,11 @@ def suite(base, tag):
             if code != 200:
                 continue
             ch = r["choices"][0]
-            streams[(json.dumps(choice), par, temp)] = json.dumps(ch["message"].get("tool_calls"))
+            streams[(json.dumps(choice), par, temp)] = json.dumps([c["function"] for c in ch["message"].get("tool_calls") or []])  # (not the calls' random ids)
             if ch["finish_reason"] in ("length", "error"):
                 check(True, "")
                 continue
+            COMPLETE[0] += 1
             calls = ch["message"].get("tool_calls") or []
             check(ch["finish_reason"] == "tool_calls" and len(calls) >= 1, f"{what}: finish {ch['finish_reason']}, {len(calls)} calls: {str(ch)[:300]}")
             check(par or len(calls) == 1, f"{what}: {len(calls)} calls with parallel_tool_calls false")
@@ -204,7 +206,8 @@ def main():
     finally:
         for p in procs:
             p.terminate()
-    print(f"\n{PASSES} checks passed, {len(FAILS)} failed")
+    check(COMPLETE[0] >= 6, f"only {COMPLETE[0]} forced tool replies ran to their end: the tool checks tested little")
+    print(f"\n{PASSES} checks passed, {len(FAILS)} failed ({COMPLETE[0]} forced tool replies complete)")
     for f in FAILS:
         print("  FAIL:", f)
     sys.exit(1 if FAILS else 0)

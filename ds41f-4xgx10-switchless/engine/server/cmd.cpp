@@ -1130,6 +1130,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     int32_t ltok[model::kMaxRows] = {};
     int8_t lent[model::kMaxRows] = {};
     bool gfilled = false;
+    char gwin[model::ops::kMaxSess] = {};  // entry k's copy window is a grammar's forced chain, not a copy source's
   };
   // grammar: step s's masks from its layout: each entry's run of rows (its token after the committed ones, then its
   // drafts) walked by its matcher. Called once the tokens before the step's rows are committed.
@@ -1306,6 +1307,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         }
         if (got < 2 + a) continue;  // nothing past the step running
         b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, gf ? 0 : kn.mode};
+        s.gwin[k] = gf ? 1 : 0;
         off += got;
         bound = std::max(bound, nx[k].pos0 + a + width);
       }
@@ -1444,6 +1446,27 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       std::copy(o.next_stok[k], o.next_stok[k] + model::ops::kSessTok, nx[k].tok);
     }
     if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
+    // grammar: this step's tokens into the matchers, then the queued step's masks, BEFORE anything below that may
+    // wait on the stream (a window snapshot can block on the spill writer, which waits behind the queued step, and
+    // that step's sampler waits for these masks). gbad[k]: the first of entry k's tokens its grammar does not take
+    // (-1: none). Tokens past where the emission below stops (a stop id, max_new, a cancel) are committed too: the
+    // request ends there, so its matcher no longer matters.
+    std::vector<int> gbad(n, -1);
+    if (garm.on) {
+      for (int k = 0; k < n; ++k) {
+        if (!s.on[k] || !gid[k] || ending[k]) continue;
+        const int er = o.sess_rows[k], r0 = o.sess_row0[k];
+        if (er < 1 || r0 < 0 || r0 + er > model::kMaxRows) continue;  // (the loop below dies on it)
+        for (int j = 0; j < er; ++j) {
+          if (o.row[r0 + j].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) break;
+          if (!gram_commit(gid[k], o.row[r0 + j].token)) {
+            gbad[k] = j;
+            break;
+          }
+        }
+      }
+      if (!q.empty()) gfill(q.front());
+    }
     g_t_late.push_back(now_s());
     static const bool weave_timing =
         std::getenv("DSGB10_WEAVE_TIMING") && std::atoi(std::getenv("DSGB10_WEAVE_TIMING")) != 0;
@@ -1507,7 +1530,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
       if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
-        if (src[k]) src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));  // (not a grammar's forced window)
+        if (src[k] && !s.gwin[k]) src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));  // (not a grammar's forced window)
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
       } else {
         rate[k].add(c, er, sr);
@@ -1528,7 +1551,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           break;
         }
         const int32_t t = o.row[r].token;
-        if (gid[k] && !gram_commit(gid[k], t)) {  // not the grammar's: not emitted, the entry ends
+        if (gid[k] && j == gbad[k]) {  // not the grammar's (committed above): not emitted, the entry ends
           stop = true, d.why = kEndGrammar;
           break;
         }

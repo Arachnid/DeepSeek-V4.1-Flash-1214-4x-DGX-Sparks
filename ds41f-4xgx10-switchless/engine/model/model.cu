@@ -1316,7 +1316,8 @@ void Model::Impl::mask_in(ops::StepIn& in, uint64_t n) {
 
 grammar::MaskHdr* Model::Impl::mask_begin(uint64_t n, uint32_t** bits) {
   if (!mask_hdr_h) die("model: mask_begin without grammar support (DSGB10_GRAMMAR=0)");
-  if (n > n_steps || n + grammar::kMaskSlots < n_steps + 1)
+  // (n_steps + 1: the second sample of a paired prefill, published ahead with the first)
+  if (n > n_steps + 1 || n + grammar::kMaskSlots < n_steps + 1)
     die("model: mask_begin of step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   // the step that used the slot before has read it (a launched step's StepIn slot was freed the same way)
   if (n >= (uint64_t)grammar::kMaskSlots) wait_done(n - grammar::kMaskSlots);

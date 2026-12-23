@@ -560,7 +560,11 @@ int State::walk(const int32_t* d, int nd, uint32_t* words, int8_t* kind) {
   } catch (const std::exception&) {
     // a matcher fault mid-walk: the rows not reached stay free; a committed token that reaches it faults in commit()
   }
-  if (acc) d_->m.Rollback(acc);
+  try {
+    if (acc) d_->m.Rollback(acc);  // (xgrammar keeps the whole history: no rollback limit)
+  } catch (const std::exception& ex) {
+    fail(std::string("rollback failed: ") + ex.what());
+  }
   return masked;
 }
 

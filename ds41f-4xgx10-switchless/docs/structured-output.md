@@ -163,8 +163,9 @@ A step launched ahead is filled when the step before it reports, i.e. during its
 the host knows before launch (the first token sampled by a prefill chunk, a short prompt run as one step, a resumed
 run) are filled before they launch.
 
-If a loop ever waits for an armed step it did not fill, `Model::wait` publishes "no row masked" and logs an error
-rather than hang. The tokens of such a step are still checked by rule 1, so the request ends with a grammar error
+If a loop ever waits for an armed step it did not fill, `Model::wait` (and so `wait_done`) publishes "no row masked"
+and logs an error rather than hang. That net covers waits for the step itself, not other host calls that block on
+the stream behind it; the loops therefore fill the queued step before anything that can (window snapshots). The tokens of such a step are still checked by rule 1, so the request ends with a grammar error
 instead of emitting anything invalid. With `DSGB10_GRAMMAR_CHECK=1` this is fatal instead.
 
 ### Matcher lifecycle
@@ -285,10 +286,11 @@ Run in the development container (no GPU):
 
 | What | How | Result |
 |---|---|---|
-| Grammar subsystem: bit layout and slices, spec and hash, cache (keying, eviction in use), matcher (commit, `</think>`, termination, faults), draft walk, forced chains, determinism across two engines, tool grammars, compile time, drafted = undrafted on a simulated model | `cmake -S engine/grammar -B build-grammar && cmake --build build-grammar -j && DSGB10_TOKENIZER=<checkpoint>/tokenizer.json ctest --test-dir build-grammar` | 1,792 checks pass; a 30-property depth-5 schema compiles in ~30 ms on x86 |
+| Grammar subsystem: bit layout and slices, spec and hash, cache (keying, eviction in use), matcher (commit, `</think>`, termination, faults), draft walk, forced chains, determinism across two engines, tool grammars, compile time, drafted = undrafted on a simulated model | `cmake -S engine/grammar -B build-grammar && cmake --build build-grammar -j && DSGB10_TOKENIZER=<checkpoint>/tokenizer.json ctest --test-dir build-grammar` | 1,807 checks pass; a 30-property depth-5 schema compiles in ~30 ms on x86 |
 | Masked certification = masked exact, on the CPU reference | `build-grammar/sampler_ref_tests 1000000` | 10⁶ cases, 0 mismatches; negative control fails as it must |
 | Front-end | `cd frontend && cargo test` | 108 + 2 pass |
-| End to end through dsfront with a real matcher and no model | `tools/grammar/e2e_mock.py` | 94 checks pass |
+| End to end through dsfront with a real matcher and no model | `tools/grammar/e2e_mock.py` | 135 checks pass (12 forced tool calls run to their end and validate; drafts on = drafts off) |
+| The runbook's schema suite against the same mock | `tools/grammar/hwcheck.py schemas` | 42 schemas, 328 replies, 910 checks pass |
 | Device code | `nvcc` 13.0, `-gencode arch=compute_121a,code=sm_121a`, every touched `.cu`, TP=4 and TP=8 | compiles; **not run** |
 
 Needs the hardware: everything in [structured-output-hardware-test.md](structured-output-hardware-test.md).
