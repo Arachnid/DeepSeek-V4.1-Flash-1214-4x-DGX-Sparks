@@ -173,11 +173,11 @@ pub struct App {
     eos_id: Option<u32>,
     dsml_id: Option<u32>,
     counter: AtomicU64,
+    /// requests submitted, by refusal-edit variant
+    variant_requests: [AtomicU64; 16],
     completion_metrics: Mutex<CompletionMetrics>,
     /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
     context_tokens: Arc<AtomicU64>,
-    /// requests submitted, by refusal-edit variant
-    variant_requests: [AtomicU64; 16],
 }
 
 impl App {
@@ -210,9 +210,9 @@ impl App {
             eos_id,
             dsml_id,
             counter: AtomicU64::new(0),
+            variant_requests: Default::default(),
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
-            variant_requests: Default::default(),
         })
     }
 
@@ -586,16 +586,16 @@ pub struct Prepared {
     pub ignore_eos: bool,
     /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text
     pub images: Vec<Value>,
+    /// the refusal-edit variant (protocol.rs VARIANT_*) its model name selects, and that variant's name
+    /// (`canonical_model`), which the answer carries
+    pub variant: u8,
+    pub model: String,
     /// vision: this request's share of the image rows in flight (`hold_image_rows`), given back when
     /// the request ends, however it ends; None for text
     pub rows_held: Option<crate::vision::RowsHeld>,
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
-    /// the refusal-edit variant (protocol.rs VARIANT_*) its model name selects, and that variant's name
-    /// (`canonical_model`), which the answer carries
-    pub variant: u8,
-    pub model: String,
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -1496,10 +1496,10 @@ impl Drop for PlanGuard {
 
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
+    check_variant(p.variant, app.engine.variants_loaded())?;  // the HELLO's variants (the last one while the engine is down)
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
-    check_variant(p.variant, info.variants_loaded())?;
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
@@ -1574,14 +1574,11 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: flags_with_variant(
-            FLAG_KEEP
-                | if p.seed.is_some() { FLAG_SEED } else { 0 }
-                | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-                | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
-                | (burst_hint << crate::protocol::FLAG_BURST_SHIFT),
-            p.variant,
-        ),
+        flags: FLAG_KEEP
+            | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
+            | (burst_hint << crate::protocol::FLAG_BURST_SHIFT),
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -1589,10 +1586,11 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         images: None,
         prediction,
     };
+    let submit = Submit { flags: flags_with_variant(submit.flags, p.variant), ..submit };  // refusal-edit variant
+    app.variant_requests[p.variant as usize & 15].fetch_add(1, Ordering::Relaxed);
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
-            app.variant_requests[p.variant as usize & 15].fetch_add(1, Ordering::Relaxed);
             x
         }
         Err(e) => {
