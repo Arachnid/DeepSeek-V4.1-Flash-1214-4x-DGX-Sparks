@@ -120,8 +120,11 @@ the hardware runs.
 
 ## Known limits
 
-- Run time is untested on hardware here; see the runbook. Compiled for sm_121a (TP=4 and TP=8 builds).
-- ablit's 80 launches per step cost something even for stock rows once its file is loaded; if that shows above
-  the noise, the fallback is to capture a second graph set for steps with edited rows (not done).
+- Tested on the four Sparks at TP=4 (23 Dec 2026; the runbook has the results). The TP=8 build compiles but has
+  not run.
+- With the files loaded, stock rows still pass through ablit's 80 launches per step, which return at once. On the
+  Sparks this was within the noise (C=16: 263.8 against 264.0 tok/s without files), so the fallback of a second
+  graph set for steps with edited rows is not needed. An edited variant's own decode costs 2–5 %, and its prefill
+  above 16,384 positions costs 3–6 %.
 - `DSGB10_OEA` (lossy batch re-routing, off by default) couples rows of a batch, as it does without edits.
 - The TP=3 configuration (`ds41f-3xgx10-switchless`) and altar1 are not changed.
