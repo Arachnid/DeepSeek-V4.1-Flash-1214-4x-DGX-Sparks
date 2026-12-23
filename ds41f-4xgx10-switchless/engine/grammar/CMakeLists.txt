@@ -70,8 +70,8 @@ add_executable(grammar_tests tests/grammar_tests.cpp)
 target_link_libraries(grammar_tests dsgb10_grammar)
 add_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES SKIP_RETURN_CODE 77)
-# The CPU reference of the masked sampler and of masked certification, and the fuzz of property 2
-# (masked certification = masked exact). No tokenizer, no GPU.
+# The CPU reference of the masked sampler and of masked certification, and the fuzz of
+# masked certification = masked exact. No tokenizer, no GPU.
 add_executable(sampler_ref_tests tests/sampler_ref_tests.cpp)
 add_test(NAME sampler_ref_tests COMMAND sampler_ref_tests)
 # The CPU mock engine: rank 0's protocol with a real matcher and the reference sampler over synthetic logits

@@ -193,7 +193,7 @@ def main():
             for p in procs:
                 p.terminate()
         print(f"drafts={drafts}: logs in {d}", flush=True)
-    # property 3 at the mock's level: verifying drafts changes no token
+    # drafts are lossless, at the mock's level: verifying drafts changes no token
     for k in out[0]:
         check(out[5].get(k) == out[0][k], f"drafts=5 differs from drafts=0 on {k}")
     # an engine without the capability bit: 400, never a silently unconstrained reply

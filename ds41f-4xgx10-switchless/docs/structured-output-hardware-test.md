@@ -14,11 +14,12 @@ export B=http://127.0.0.1:8888
 
 ## 0. Record the baseline on the stock build (before building this branch)
 
-Property 1 compares this branch with `bf49b60`, so its streams must be recorded first, with the settings you will use
-afterwards (`GRAMMAR` does not exist there and is ignored).
+Step 2 checks that unconstrained requests give exactly the tokens of the build without this change, v1.9
+(`2d7a274`), so that build's streams must be recorded first, with the settings you will use afterwards (`GRAMMAR`
+does not exist there and is ignored).
 
 ```bash
-git stash -u 2>/dev/null; git checkout bf49b60
+git stash -u 2>/dev/null; git checkout 2d7a274
 ```
 
 ```bash
@@ -26,10 +27,10 @@ REBUILD=1 ./start-switchless.sh
 ```
 
 ```bash
-python3 tools/grammar/hwcheck.py --base $B record --out /tmp/base-bf49b60.json
+python3 tools/grammar/hwcheck.py --base $B record --out /tmp/base-v1.9.json
 ```
 
-`tools/grammar/hwcheck.py` does not exist at `bf49b60`: copy it from this branch first
+`tools/grammar/hwcheck.py` does not exist at `2d7a274`: copy it from this branch first
 (`git show <branch>:tools/grammar/hwcheck.py > /tmp/hwcheck.py` and run that copy).
 
 ## 1. Build this branch
@@ -61,14 +62,14 @@ DSGB10_TOKENIZER=$HOME/models/hf/DeepSeek-V4.1-Flash-1214/tokenizer.json ctest -
 The last line of `grammar_tests` prints the compile time of a 30-property schema: the requirement is under 50 ms on
 the Grace cores.
 
-## 2. Property 1: unconstrained requests are bit-identical
+## 2. Unconstrained requests are bit-identical to v1.9
 
 ```bash
 python3 tools/grammar/hwcheck.py --base $B record --out /tmp/new.json
 ```
 
 ```bash
-python3 tools/grammar/hwcheck.py compare /tmp/base-bf49b60.json /tmp/new.json
+python3 tools/grammar/hwcheck.py compare /tmp/base-v1.9.json /tmp/new.json
 ```
 
 It covers temperature 0 and temperature 1 with fixed seeds (with and without top-p), thinking on and off, at C=1 and
@@ -103,9 +104,10 @@ GRAMMAR=1 ENGINE_EXTRA_ARGS="--setenv DSGB10_GRAMMAR_CHECK=1 --setenv DSGB10_CER
 Merge your usual `ENGINE_EXTRA_ARGS` into that. With `DSGB10_GRAMMAR_CHECK=1` the engine aborts (all ranks) the
 moment a sampler or the certified head runs a constrained row without its mask, a step is waited for without masks,
 or the ranks' mask hashes differ. With `DSGB10_CERT_CHECK=1` each request's end logs
-`cert: ... mismatches N`: **N must be 0** (property 2 on real logits).
+`cert: ... mismatches N`: **N must be 0** (the certified head picks the exact head's token under a mask, on real
+logits).
 
-## 4. The schema suite (properties 4 and 5)
+## 4. The schema suite (every reply valid; the ranks' masks agree)
 
 With the check build from step 3 running:
 
@@ -152,7 +154,7 @@ SLOTS=4 BIG_SLOTS=4 ENGINE_EXTRA_ARGS="--setenv DSGB10_GRAMMAR_CHECK=1" ./start-
 Kept-session reuse: `python3 tools/validate/prompt_reuse.py` must still pass, and a second identical constrained
 request must report cached prompt tokens (`usage.prompt_tokens_details.cached_tokens`) and still validate.
 
-## 7. Property 3: drafts and the certified head change no token
+## 7. Drafts and the certified head change no token
 
 Record constrained streams with everything on, then with drafts and certification off, and compare. Use the normal
 build settings (no check flags) for the first recording.
@@ -190,7 +192,7 @@ A constrained reply after a ~200K-token prompt. Then read the `grammar:` line: t
 ```
 
 It reports whole-request tok/s (prefill and HTTP included), unconstrained JSON against the same prompt under a
-schema, at C=1 and C=16, and fails if C=1 constrained is under 85% of unconstrained. The target from the spec is
+schema, at C=1 and C=16, and fails if C=1 constrained is under 85% of unconstrained. The design target is
 ≥ 128 tok/s at C=1, temperature 0, thinking off; measure it with sparkDash or `tools/bench/bench.py` as the README's
 figures are.
 
