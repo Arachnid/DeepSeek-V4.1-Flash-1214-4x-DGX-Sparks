@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "common/mem.h"
 #include "kernels/prefill_attn.h"
 #include "dspark/dspark.h"
 #include "model/nvtx.h"
@@ -43,7 +44,7 @@ namespace model {
 
 using namespace detail;
 
-void Model::Impl::prefill_alloc(comm::Ring* ring) {
+void Model::Impl::prefill_alloc(comm::Ring* ring, dsw::WeightFile* wf) {
   if (pf) return;
   dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
   size_t free0 = 0, free1 = 0, total = 0;
@@ -131,27 +132,35 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
-  const size_t seg = (size_t)M * kEngramCols * kEngramRow;  // one rank may own every cell
-  for (int set = 0; set < 2; ++set)
-    for (int e = 0; e < 2; ++e) {
-      p.e_send[set][e] = halloc<uint8_t>(seg);
-      p.e_off[set][e] = halloc<uint32_t>((size_t)M * kEngramCols);
-    }
-  p.e_done = halloc<uint64_t>(4);
-  p.e_wait = halloc<uint64_t>(4);
-  p.e_gath = dalloc<uint8_t>(kRanks * seg);
-  p.e_xq = dalloc<uint8_t>((size_t)Q * kEngramK);
-  p.e_xs = dalloc<uint8_t>((size_t)Q * kEngramK / 32);
-  p.e_usrc = dalloc<int>((size_t)Q);
-  p.e_umap = dalloc<int>((size_t)Q);
-  p.e_usrc_h = halloc<int>((size_t)4 * Q);
-  p.e_umap_h = halloc<int>((size_t)4 * Q);
+  if (store && emap) {
+    // Tight static upper bound: each Engram column occupies a disjoint prime bucket, so no rank
+    // can ever own more than max_cols_per_rank() columns of a position (9 of 24 on TP=3).
+    const int e_cols = engram::max_cols_per_rank(*emap, store->split());
+    const size_t seg = ((size_t)M * e_cols * kEngramRow + 15) & ~size_t(15);
+    p.e_seg_cap = seg;
+    for (int set = 0; set < 2; ++set)
+      for (int e = 0; e < 2; ++e) {
+        p.e_send[set][e] = halloc<uint8_t>(seg);
+        p.e_off[set][e] = halloc<uint32_t>((size_t)M * kEngramCols);
+      }
+    p.e_done = halloc<uint64_t>(4);
+    p.e_wait = halloc<uint64_t>(4);
+    p.e_gath = dalloc<uint8_t>(kRanks * seg);
+    p.e_xq = dalloc<uint8_t>((size_t)Q * kEngramK);
+    p.e_xs = dalloc<uint8_t>((size_t)Q * kEngramK / 32);
+    p.e_usrc = dalloc<int>((size_t)Q);
+    p.e_umap = dalloc<int>((size_t)Q);
+    p.e_usrc_h = halloc<int>((size_t)4 * Q);
+    p.e_umap_h = halloc<int>((size_t)4 * Q);
+  }
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer).
   // Uneven TP=3 cuts (common/shard.h): stage each rank's valid bytes into a padded send buffer before
   // all-gathering so rank 2 never reads past its WeightFile arena and never overruns exact dest buffers.
   const size_t ewb = (size_t)kEngramN * kEngramK, esb = (size_t)kEngramN / 32 * (kEngramK / 32);
+  constexpr int kWobCols = (kTotalHeads / 8) * kOGroupRows;  // 8192 total cols (3072 + 3072 + 2048)
   const size_t wob_slot = (size_t)kDim * kOPart, sob_slot = (size_t)(kDim / 32) * (kOPart / 32);
+  const size_t wob_bytes = (size_t)kDim * kWobCols, sob_bytes = (size_t)(kDim / 32) * (kWobCols / 32);
   const size_t tmp_max = std::max<size_t>({(size_t)kQaPart * kDim, (size_t)kCompPart * kDim * 2, wob_slot, ewb});
   uint8_t* ag_s = dalloc<uint8_t>(tmp_max);
   uint8_t* ag_r = dalloc<uint8_t>(kRanks * tmp_max);
@@ -183,8 +192,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     g.sqa = dalloc<uint8_t>((size_t)kQLora / 32 * (kDim / 32));
     g.wkv = dalloc<uint8_t>((size_t)kHead * kDim);
     g.skv = dalloc<uint8_t>((size_t)kHead / 32 * (kDim / 32));
-    g.wob = dalloc<uint8_t>(kRanks * wob_slot);
-    g.sob = dalloc<uint8_t>(kRanks * sob_slot);
+    g.wob = dalloc<uint8_t>(wob_bytes);
+    g.sob = dalloc<uint8_t>(sob_bytes);
     if (kv_src(L)) {
       g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
       if (w.c_wgate) g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
@@ -203,8 +212,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     gather_padded(w.wkv, (size_t)kvn * kDim, (size_t)kKvPart * kDim, g.wkv, (size_t)kHead * kDim);
     gather_padded(w.skv, (size_t)kvn / 32 * (kDim / 32), (size_t)kKvPart / 32 * (kDim / 32), g.skv,
                   (size_t)kHead / 32 * (kDim / 32));
-    gather_padded(w.wob, (size_t)kDim * opn, wob_slot, g.wob, kRanks * wob_slot);
-    gather_padded(w.sob, (size_t)(kDim / 32) * (opn / 32), sob_slot, g.sob, kRanks * sob_slot);
+    gather_padded(w.wob, (size_t)kDim * opn, wob_slot, g.wob, wob_bytes);
+    gather_padded(w.sob, (size_t)(kDim / 32) * (opn / 32), sob_slot, g.sob, sob_bytes);
     if (kv_src(L)) {  // each rank's rows of compressor wkv/wgate, gathered, then tiled
       gather_padded(w.c_wkv, (size_t)cn * kDim * 2, (size_t)kCompPart * kDim * 2, ag_r, (size_t)kHead * kDim * 2);
       dsk::tile_fp8(ag_r, g.ckv, kHead, kDim * 2, st);
@@ -221,15 +230,51 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   sync();
   CUDA_CHECK(cudaFree(ag_s));
   CUDA_CHECK(cudaFree(ag_r));
+  // Redirect decode weights onto this rank's contiguous slice inside PLayer and release replaced slabs
+  // (only during startup prefill_init before any CUDA graph has captured raw LayerW addresses).
+  const bool can_release =
+      wf && opt.first_layer == 0 && opt.n_layers == kLayers && graphs.empty() && spec_graphs_empty();
+  uint64_t freed_base = 0;
+  if (can_release && wf->slab_bytes(dsw::Slab::PrefillBase) > 0) {
+    for (int L = 0; L < kLayers; ++L) {
+      LayerW& w = lw[L];
+      const PLayer& g = p.pl[L];
+      w.wqa = g.wqa + (size_t)qa_lo(rank) * kDim;
+      w.sqa = g.sqa + (size_t)(qa_lo(rank) / 32) * (kDim / 32);
+      w.wkv = g.wkv + (size_t)kv_lo(rank) * kDim;
+      w.skv = g.skv + (size_t)(kv_lo(rank) / 32) * (kDim / 32);
+      if (L >= 20) {
+        w.wob = g.wob + (size_t)rank * wob_slot;
+        w.sob = g.sob + (size_t)rank * sob_slot;
+      }
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    freed_base += wf->release_slab(dsw::Slab::PrefillBase);
+  }
+  if (can_release && wf->slab_bytes(dsw::Slab::PrefillEngram) > 0) {
+    for (int L = 0; L < kLayers; ++L) {
+      if (!engram_layer(L)) continue;
+      LayerW& w = lw[L];
+      const PLayer& g = p.pl[L];
+      w.e_wkv = store ? g.ewkv + (size_t)rank * ewb : nullptr;
+      w.e_skv = store ? g.eskv + (size_t)rank * esb : nullptr;
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    freed_base += wf->release_slab(dsw::Slab::PrefillEngram);
+  }
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
-  std::printf("rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB (%.2f GiB free)\n", rank,
-              M, (double)(free0 - free1) / 1073741824.0, free1 / 1073741824.0);
+  const size_t eff_free1 = common::effective_device_free(free1, total);
+  const double delta1_gib =
+      (free0 >= free1 ? (double)(free0 - free1) : -(double)(free1 - free0)) / 1073741824.0;
+  std::printf(
+      "rank %d: prefill buffers and gathered weights for %d-row chunks: %.2f GiB net (released %.1f MiB; %.2f GiB free, %.2f GiB avail)\n",
+      rank, M, delta1_gib, freed_base / 1048576.0, free1 / 1073741824.0, eff_free1 / 1073741824.0);
   // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): gather whole 64-head wq_b, wo_a, sink,
   // and re-pack wo_b into 4 canonical 16-head (2048-col) L1 slices so sparse_attn_p64 + gemm_woa_fp8_pq_p +
   // gemm_fp8_sum4_p(4) run natively on TP=3 with zero extra wo_b VRAM.
   const int toa_env = prefill_mode().toa;
   if (opt.n_layers >= 20) {
-    uint64_t f_loc[2] = {(uint64_t)free1, (uint64_t)(int64_t)toa_env};
+    uint64_t f_loc[2] = {(uint64_t)eff_free1, (uint64_t)(int64_t)toa_env};
     uint64_t f_all[kRanks][2] = {};
     CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, f_loc, 16, cudaMemcpyHostToDevice, st));
     comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
@@ -323,19 +368,36 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       sync();
       CUDA_CHECK(cudaFree(ts));
       CUDA_CHECK(cudaFree(tr));
+      uint64_t freed_toa = 0;
+      if (can_release && wf->slab_bytes(dsw::Slab::PrefillToa) > 0) {
+        for (int L = 0; L < 20; ++L) {
+          LayerW& w = lw[L];
+          const PLayer& g = p.pl[L];
+          w.wqb = g.wqb + (size_t)q_lo(rank) * kQLora;
+          w.sqb = g.sqb + (size_t)(q_lo(rank) / 32) * (kQLora / 32);
+          w.woa = g.woa + (size_t)opart_lo(rank) * kWoaK;
+          w.soa = g.soa + (size_t)(opart_lo(rank) / 32) * (kWoaK / 32);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        freed_toa = wf->release_slab(dsw::Slab::PrefillToa);
+      }
       p.toa = true;
       p.swa_boundary = !std::getenv("DSGB10_PF_SWA_BOUNDARY") || std::atoi(std::getenv("DSGB10_PF_SWA_BOUNDARY")) != 0;
       size_t free2 = 0;
       CUDA_CHECK(cudaMemGetInfo(&free2, &total));
+      const size_t eff_free2 = common::effective_device_free(free2, total);
+      const double delta2_gib =
+          (free1 >= free2 ? (double)(free1 - free2) : -(double)(free2 - free1)) / 1073741824.0;
       if (rank == 0)
-        std::printf("rank 0: prefill token-owner 64-head attention (DSGB10_PF_TOA=1): %.2f GiB (%.2f GiB free)\n",
-                    (double)(free1 - free2) / 1073741824.0, free2 / 1073741824.0);
+        std::printf(
+            "rank 0: prefill token-owner 64-head attention (DSGB10_PF_TOA=1): %.2f GiB net (released %.1f MiB; %.2f GiB free, %.2f GiB avail)\n",
+            delta2_gib, freed_toa / 1048576.0, free2 / 1073741824.0, eff_free2 / 1073741824.0);
       // Paired 2-chunk encoder W1/W3 (DSGB10_PF_PAIRED): holds two chunks' rank-local residual/mixes (~0.55 GiB)
       // so layers 0..19 read all 384 routed W1/W3 experts once across up to 2*cap rows while keeping Direct-MR
       // W2 separate per chunk (<= 13 MiB L2-hot). 0-ULP bit-identical to separate chunks.
       static const bool want_paired =
           !std::getenv("DSGB10_PF_PAIRED") || std::atoi(std::getenv("DSGB10_PF_PAIRED")) != 0;
-      uint64_t p_vote[2] = {(uint64_t)(want_paired && M >= 8192 && free2 >= (uint64_t)(2.5 * 1073741824.0)), 0};
+      uint64_t p_vote[2] = {(uint64_t)(want_paired && M >= 8192 && eff_free2 >= (uint64_t)(2.5 * 1073741824.0)), 0};
       uint64_t p_all[kRanks][2] = {};
       CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, p_vote, 16, cudaMemcpyHostToDevice, st));
       comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
@@ -486,6 +548,8 @@ void Model::Impl::prefill_engram(int a, int M, int set) {
     cm.build(store->split(), e, p.ids[set].data(), M);
     cm.offsets(p.e_off[set][e]);
     p.e_seg[set][e] = cm.seg_bytes();
+    if (p.e_seg[set][e] > p.e_seg_cap)
+      die("prefill: Engram segment %zu exceeds static cap %zu", p.e_seg[set][e], p.e_seg_cap);
     engram::Request rq;
     rq.layer = e;
     rq.ids = p.ids[set].data();
@@ -2122,8 +2186,8 @@ int Model::prefill_paired_rows() const {
   return (d_->pf && d_->pf->paired) ? 2 * d_->pf->cap : d_->opt.prefill_rows;
 }
 
-size_t Model::prefill_init(comm::Ring& ring) {
-  d_->prefill_alloc(&ring);
+size_t Model::prefill_init(comm::Ring& ring, dsw::WeightFile* wf) {
+  d_->prefill_alloc(&ring, wf);
   size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
   return free;

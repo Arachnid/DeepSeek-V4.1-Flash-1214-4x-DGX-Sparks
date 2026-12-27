@@ -22,3 +22,6 @@ add_executable(sample_exact_test tests/sample_exact_test.cu)
 # Requires one idle GPU. Run separately under compute-sanitizer.
 add_executable(kv_relocation tests/kv_relocation.cu)
 target_link_libraries(kv_relocation PRIVATE dsmodel)
+
+add_executable(dsw_slab_test ../weights/tests/slab_test.cpp)
+target_link_libraries(dsw_slab_test PRIVATE dsmodel dsw_loader)
