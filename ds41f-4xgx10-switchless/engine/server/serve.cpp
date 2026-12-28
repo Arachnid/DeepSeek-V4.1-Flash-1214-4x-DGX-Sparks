@@ -644,11 +644,18 @@ class Server {
         ws_.ran();  // clear due so we fall through and service events/releases or blocked reads
         suppress_run = true;
       }
-      if (!ready_.empty()) {
+      static const bool loop_serial_req =
+          getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+      // With opt-in serial admission enabled, keep global FIFO fairness: an older waiter must be
+      // considered before a same-session continuation moved into ready_.
+      if (!loop_serial_req && !ready_.empty()) {
         admit(ready_.front());
         ready_.pop_front();
       } else if (!wait_.empty() && admit(wait_.front(), true)) {
         continue;
+      } else if (!ready_.empty()) {
+        admit(ready_.front());
+        ready_.pop_front();
       } else if (io_.pop(e, rot_.empty() && reads_.empty() ? 250 : 0)) {
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
@@ -1120,7 +1127,12 @@ class Server {
   bool admit(Request& pending, bool waiting = false) {
     const bool cancelled = Io::cancelled(pending);
     const bool busy = flying_.count(pending.h.session_id);
-    if (!cancelled && !busy && ((!waiting && m_.kv_pool() && !wait_.empty()) || !can_start(pending))) {
+    // Opt-in (DSGB10_SERIAL_REQ=1): queue a new request while any flight is active so a second
+    // request's prefill cannot contend with the active request's decode. Off by default because it
+    // trades concurrent serving for per-stream latency/wall time under long-context contention.
+    static const bool serial_req = getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+    const bool blocked = serial_req && !flying_.empty();
+    if (!cancelled && !busy && ((!waiting && m_.kv_pool() && !wait_.empty()) || !can_start(pending) || blocked)) {
       if (waiting) return false;
       if (m_.kv_pool()) std::printf("kvpool: wait need=%d used=%d queue=%zu\n",
                                     need_clamped(pending), pool_used(), wait_.size() + 1);
@@ -2280,15 +2292,23 @@ class Server {
   }
   // Peeking the oldest pending submit avoids pausing a full batch just to
   // move another request from the input queue to the capacity queue.
+  static bool serial_req_on() {
+    static const bool on = getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+    return on;
+  }
+  // True while an active flight holds the opt-in serial-admission gate: queued requests cannot be
+  // admitted until it finishes, so they must not count as imminent admissions for pause/burst/ramp.
+  bool serial_gated() const { return serial_req_on() && !flying_.empty(); }
   const Request* pending_admission() const {
+    if (serial_gated()) return nullptr;
     if (!wait_.empty()) return &wait_.front();
     if (!ready_.empty()) return &ready_.front();
     return io_.next_submit();
   }
   bool pause_for_admission(bool retiring = false) const {
     const Request* next = pending_admission();
+    if (retiring && (next || (serial_req_on() && !wait_.empty()))) return true;  // finish() releases its extent only after this run
     if (!next) return false;
-    if (retiring) return true;  // finish() releases its extent only after this run
     if (!m_.kv_pool()) return o_.slice > 0 || pick_slot({}) >= 0;
     return Io::cancelled(*next) || flying_.count(next->h.session_id) || can_start(*next);
   }
