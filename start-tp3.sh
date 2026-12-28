@@ -110,6 +110,31 @@ ensure_k3_built() {
   [[ -x "$fbin" ]] || fail E_BUILD "Frontend binary not found at $fbin"
 }
 
+ensure_k3_cfmlp() {
+  local src="$ENGINE_DIR/tools/stack4/cfmlp_cml.bin"
+  [[ -f "$src" ]] || fail E_CONFIG "Missing confidence-gate weights: $src"
+  local want_sha r host
+  want_sha=$(sha256sum "$src" | awk '{print $1}')
+  for r in 0 1 2; do
+    if [[ "$r" == 0 ]]; then
+      local local_dst="${CF_MLP_FILE/#\~/$HOME}"
+      local got_sha=""
+      [[ -f "$local_dst" ]] && got_sha=$(sha256sum "$local_dst" | awk '{print $1}')
+      if [[ "$got_sha" != "$want_sha" ]]; then
+        cp -f "$src" "${local_dst}.tmp" && mv -f "${local_dst}.tmp" "$local_dst"
+      fi
+    else
+      host=$(k3_fleet_get "RANK${r}_SSH")
+      local got_sha
+      got_sha=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "sha256sum $CF_MLP_FILE 2>/dev/null | awk '{print \$1}'" || true)
+      if [[ "$got_sha" != "$want_sha" ]]; then
+        scp -q -o BatchMode=yes "$src" "$host:${CF_MLP_FILE}.tmp"
+        ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "mv -f ${CF_MLP_FILE}.tmp $CF_MLP_FILE"
+      fi
+    fi
+  done
+}
+
 check_k3_nodes() {
   local r host wpath hpath epath info
   for r in 0 1 2; do
@@ -267,6 +292,7 @@ ensure_k3_fleet_file
 log "Starting TP=3 K3 $MODEL_NAME (DERISKED=$DERISKED, port=$PORT, auth=$API_KEY_FILE, fleet=$FLEET_FILE)..."
 ensure_k3_built
 check_k3_nodes
+ensure_k3_cfmlp
 check_vision_host
 
 # Start and warm the vision side-encoder BEFORE dsgb10_rank claims unified memory, so NVRM's
