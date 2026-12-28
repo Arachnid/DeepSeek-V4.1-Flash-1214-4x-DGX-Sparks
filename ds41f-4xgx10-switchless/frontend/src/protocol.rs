@@ -747,7 +747,7 @@ mod tests {
             let d = Done { req_id: 1, reason, prompt_tokens: 3, cached_tokens: 0, completion_tokens: 0, queue_us: 0, prefill_us: 0, decode_us: 0, error: "unsupported: pattern".into() };
             assert_eq!(Frame::decode(T_DONE, &Frame::Done(d.clone()).encode()[8..], |_| 0).unwrap(), Frame::Done(d));
         }
-        assert_eq!(DoneReason::from_u32(7), DoneReason::Error, "an unknown reason is still an error");
+        assert_eq!(DoneReason::from_u32(8), DoneReason::Error, "an unknown reason is still an error");
     }
 
     #[test]
@@ -816,6 +816,7 @@ mod tests {
             max_sessions: 4,
             name: "tp4".into(),
             caps: HELLO_CAP_SPARSE_IMAGES,
+            features: FEATURE_GRAMMAR,
         };
         let hb = Frame::HelloEngine(hello.clone()).encode();
         let reserved = u16::from_le_bytes(hb[6..8].try_into().unwrap());
@@ -843,6 +844,7 @@ mod tests {
             prompt: prompt.clone(),
             images: Some(zero),
             prediction: Vec::new(),
+            grammar: None,
         };
         let b0 = Frame::Submit(s0.clone()).encode();
         assert_eq!(Frame::decode(T_SUBMIT, &b0[8..], |_| 0).unwrap(), Frame::Submit(s0.clone()));
@@ -853,7 +855,14 @@ mod tests {
         let part = sparse_payload(&[1, 5], &[3, 4], &[11, 22], lo, hi, &row_bytes);
         let s1 = Submit { images: Some(part), ..s0.clone() };
         let b1 = Frame::Submit(s1.clone()).encode();
-        assert_eq!(Frame::decode(T_SUBMIT, &b1[8..], |_| 0).unwrap(), Frame::Submit(s1));
+        assert_eq!(Frame::decode(T_SUBMIT, &b1[8..], |_| 0).unwrap(), Frame::Submit(s1.clone()));
+        // a grammar section still comes last, after the sparse image part (mask and present rows)
+        let g = GrammarSpec { kind: GRAMMAR_JSON_OBJECT, flags: 0, body: Vec::new() };
+        let sg = Submit { flags: s1.flags | FLAG_GRAMMAR, grammar: Some(g), ..s1.clone() };
+        let bg = Frame::Submit(sg.clone()).encode();
+        assert_eq!(bg.len(), b1.len() + 40);
+        assert_eq!(bg[8 + 52..b1.len()], b1[8 + 52..]);
+        assert_eq!(Frame::decode(T_SUBMIT, &bg[8..], |_| 0).unwrap(), Frame::Submit(sg));
         // Reject high mask bits past n_images
         let bad_mask = sparse_payload(&[1, 5], &[3, 4], &[11, 22], 0b100, 0, &[]);
         let sb = Submit { images: Some(bad_mask), ..s0.clone() };

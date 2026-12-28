@@ -3140,6 +3140,7 @@ pub(crate) mod tests {
                 max_sessions: 16,
                 name: "test-sparse".into(),
                 caps: HELLO_CAP_SPARSE_IMAGES,
+                features: 0,
             });
             wr.write_all(&hello.encode()).await.unwrap();
             let mut engine_sessions: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
