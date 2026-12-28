@@ -604,6 +604,9 @@ cmd_stop() {
       fi
       reap_all 10
       rm -f "$RUN/rank0.pid" "$RUN/front.pid" "$SOCK"
+      # release the ring: restart starts the next supervisor from this shell, and it takes the lock
+      # on its own descriptor, so one still held here would leave it waiting on this command
+      exec 9>&-
       echo "service.sh: not running; stopped what a dead supervisor left"
       return 0
     fi
