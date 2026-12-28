@@ -420,7 +420,8 @@ ensure_cfmlp() {
 
 # Run-time refusal edits (docs/refusal-edits.md): edit_args (build_service_env) checks the settings and gives the engine
 # --edit-<variant> ~/dsgb10/edits/<file> and dsfront --default-variant; ensure_edits copies the files there from rank 0
-# to every rank (by SHA-256, as ensure_cfmlp).
+# to every rank (by SHA-256, as ensure_cfmlp). The published files are fetched from Hugging Face into tools/edits/data/
+# first (tools/edits/fetch.sh, pinned by data/HF_SOURCE and data/SHA256SUMS).
 edit_src() {  # a configured path, relative to ds41f-4xgx10-switchless/ unless absolute
   local f="${1/#\~/$HOME}"
   [[ "$f" == /* ]] && printf '%s' "$f" || printf '%s' "$ENGINE_DIR/$f"
@@ -435,9 +436,17 @@ check_edits_config() {
   if [[ -n "$EDIT_ABLIT_FILE$EDIT_DERISKED_FILE" && "$DERISKED" != 0 ]]; then
     fail E_CONFIG "EDIT_ABLIT_FILE / EDIT_DERISKED_FILE edit the stock checkpoint: they need DERISKED=0."
   fi
-  local f
+  local f src
   for f in "$EDIT_ABLIT_FILE" "$EDIT_DERISKED_FILE"; do
-    [[ -z "$f" || -f "$(edit_src "$f")" ]] || fail E_CONFIG "Missing refusal-edit file: $(edit_src "$f")"
+    [[ -n "$f" ]] || continue
+    src=$(edit_src "$f")
+    # a published file (tools/edits/data/SHA256SUMS) is not in git: fetch it from Hugging Face on first use, by hash
+    if [[ "$src" == "$ENGINE_DIR/tools/edits/data/$(basename "$src")" ]] &&
+       grep -q "  $(basename "$src")\$" "$ENGINE_DIR/tools/edits/data/SHA256SUMS"; then
+      "$ENGINE_DIR/tools/edits/fetch.sh" "$(basename "$src")" ||
+        fail E_CONFIG "Could not fetch refusal-edit file $(basename "$src") (tools/edits/fetch.sh; data/HF_SOURCE)"
+    fi
+    [[ -f "$src" ]] || fail E_CONFIG "Missing refusal-edit file: $src"
   done
 }
 edit_args() {

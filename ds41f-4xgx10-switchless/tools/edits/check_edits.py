@@ -187,6 +187,9 @@ def main():
     ap.add_argument("--derisked-layers", default="all", help="'all' or a list")
     a = ap.parse_args()
     rng = np.random.default_rng(1214)
+    for p in (a.ablit, a.derisked):
+        if not os.path.exists(p):
+            sys.exit(f"{p}: missing (tools/edits/fetch.sh fetches the published files from Hugging Face)")
     ea = dsedit.read(a.ablit)
     ed = dsedit.read(a.derisked)
     print(f"ablit    {a.ablit}: fnv1a64 {ea.digest:016x}, Q^TQ-I {ea.q_err:.1e}")

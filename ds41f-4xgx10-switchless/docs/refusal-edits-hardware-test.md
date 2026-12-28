@@ -11,9 +11,11 @@ for token.
 - Two engines: v1.9 (`2d7a274`) and this branch, each built as the recipe builds it (`REBUILD=1 ./start.sh`, or
   `cmake --build` of `ds41f-4xgx10-switchless/engine/build`), kept side by side (`ENGINE_BUILD_DIR` or
   `DSGB10_BIN`). The front-end of this branch serves both (an engine without edit files sends v1.9's HELLO).
-- The edit files are in the repository: `EDIT_ABLIT_FILE=tools/edits/data/ablit-mrfakename-3c7192a4.dsedit`,
+- The edit files: `EDIT_ABLIT_FILE=tools/edits/data/ablit-mrfakename-3c7192a4.dsedit`,
   `EDIT_DERISKED_FILE=tools/edits/data/derisked-blackfrost-492de513.dsedit` (in `scripts/local.sh` or the
-  environment; `DERISKED=0`). `./start.sh` copies them to `~/dsgb10/edits/` on every rank and logs their SHA-256.
+  environment; `DERISKED=0`). They are not in git: `./start.sh` fetches them from Hugging Face on first use
+  (`tools/edits/fetch.sh`, pinned in `tools/edits/data/HF_SOURCE` and `SHA256SUMS`), copies them to `~/dsgb10/edits/`
+  on every rank and logs their SHA-256.
 - The start log must show, on rank 0: `edits: variant ablit from …: projection, 40 wo_b and 40 shared-expert
   sites`, `edits: variant derisked from …: rank-1, 24 wo_b and 0 shared-expert sites` and `edits: variants served:
   stock, ablit, derisked; the ranks' files agree`. A rank with another file must stop the start

@@ -1,11 +1,13 @@
-// Host-only checks of the run-time refusal edits' host side (docs/refusal-edits.md): the committed edit files parse
+// Host-only checks of the run-time refusal edits' host side (docs/refusal-edits.md): the published edit files parse
 // with the digests tools/edits/data/FNV1A64 gives and the site counts the debug check expects, damaged files are
 // refused, the kernels' e4m3 / ue8m0 helpers decode exactly, and the shared expert's W2^T Q is the dequantised
 // weights' from the tiled layout. No GPU.
-//   edits_test [DATA_DIR]   (default: tools/edits/data of this source tree)
+//   edits_test [DATA_DIR]   (default: tools/edits/data of this source tree; tools/edits/fetch.sh puts the files there)
+// Exits 77 (skipped) when the files are not there.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -39,8 +41,12 @@ int main(int argc, char** argv) {
   using namespace model;
   const std::string dir = argc > 1 ? argv[1] : DSGB10_EDIT_DATA;
   const std::string fa = dir + "/ablit-mrfakename-3c7192a4.dsedit", fd = dir + "/derisked-blackfrost-492de513.dsedit";
+  if (!std::ifstream(fa).good() || !std::ifstream(fd).good()) {
+    std::printf("SKIP: the edit files are not in %s (fetch them: tools/edits/fetch.sh)\n", dir.c_str());
+    return 77;
+  }
 
-  // the committed files
+  // the published files
   {
     const std::vector<uint8_t> b = slurp(fa);
     EditFile f;

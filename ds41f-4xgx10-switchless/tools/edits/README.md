@@ -2,16 +2,21 @@
 
 The engine serves one set of stock weights (deepseek-ai/DeepSeek-V4.1-Flash-1214 @ `8108c1f4`) and applies, per
 request, a low-rank correction to a few projections' outputs ([docs/refusal-edits.md](../../docs/refusal-edits.md)).
-This directory holds the corrections as small files in the engine's format, the tools that make them from the
-published releases, and CPU checks of the run-time math. Python 3 + numpy; `curl` for Hugging Face range reads.
+This directory holds the tools that make the corrections (small files in the engine's format) from the published
+releases, and CPU checks of the run-time math. Python 3 + numpy; `curl` for Hugging Face range reads.
+
+The files themselves are not in git: they are published at
+[`nicksdjohnson/DeepSeek-V4.1-Flash-1214-refusal-edits`](https://huggingface.co/nicksdjohnson/DeepSeek-V4.1-Flash-1214-refusal-edits),
+pinned by revision in `data/HF_SOURCE` and by SHA-256 in `data/SHA256SUMS`. `./fetch.sh` downloads them into `data/`
+(git-ignored) and checks them; `start.sh` runs it on first use when `EDIT_ABLIT_FILE` / `EDIT_DERISKED_FILE` name them.
 
 | variant | file | from | edit |
 |---|---|---|---|
 | `ablit` | `data/ablit-mrfakename-3c7192a4.dsedit` (42,104 B) | [mrfakename/DeepSeek-V4.1-Flash-1214-abliterated](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated) @ `3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7`, `abliteration-edit.npz` (sha256 `a9260cd2…8e76f4`, = HF's LFS hash) | `y -= s·Q(Qᵀy)` on `layers.N.attn.wo_b` and `layers.N.ffn.shared_experts.w2`, N = 0..39; Q 5120×2 (chat, think), orthonormal as published (QᵀQ−I 7.4e-10); s = 1.6 everywhere |
 | `derisked` | `data/derisked-blackfrost-492de513.dsedit` (2,144,288 B) | [Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) @ `492de51351f7e1c579df7a09a947a4c27e98e1e3` against the stock checkpoint | `y += σ·u(vᵀx)` on `layers.N.attn.wo_b`, N = 14..37 (x: wo_b's input); one rank-1 term per layer |
 
-The base model and both releases are MIT. `data/SHA256SUMS` and `data/FNV1A64` (the engine's digest: FNV-1a 64 of
-the whole file) list the files; each file's JSON metadata records its source, revision, tool and input hashes.
+The base model and both releases are MIT (the edit files too). `data/SHA256SUMS` and `data/FNV1A64` (the engine's
+digest: FNV-1a 64 of the whole file) list the files; each file's JSON metadata records its source, revision, tool and input hashes.
 
 Blackfrost changed only `layers.14..37.attn.wo_b` (values and 8–748 e8m0 scale blocks per layer, all raised); the
 other 16 layers are byte-identical. Each layer's change D = W_bf − W is rank 1 to FP8 rounding: σ₁/σ₂ = 18–23, and
@@ -47,8 +52,8 @@ python3 -I derive_derisked.py --cache $D/cache --out data/derisked-blackfrost-49
 sha256sum -c data/SHA256SUMS
 ```
 
-`convert_ablit.py` reproduces the committed file byte for byte. `derive_derisked.py` uses a fixed seed; the vectors
-can differ from the committed ones in their last f32 bits with another BLAS (re-run `check_edits.py`).
+`convert_ablit.py` reproduces the published file byte for byte. `derive_derisked.py` uses a fixed seed; the vectors
+can differ from the published ones in their last f32 bits with another BLAS (re-run `check_edits.py`).
 
 ## CPU checks
 
