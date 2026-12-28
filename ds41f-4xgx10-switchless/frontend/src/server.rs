@@ -453,6 +453,21 @@ tensorfold:request_decode_seconds_count {}\n\
         completed.decode.as_secs_f64(),
         completed.count,
     );
+    // the memory guard: its level (0 normal, 1 warn, 2 protect, 3 drain, 4 critical), MemAvailable now,
+    // and the requests it refused, by the level that refused them; read without sampling the guard
+    let (level, refused) = app.pressure.current();
+    body.push_str(&format!("# TYPE tensorfold:memory_guard_level gauge\ntensorfold:memory_guard_level {}\n", level as u8));
+    if let Some((avail_mib, _)) = crate::pressure::read_meminfo_mib() {
+        body.push_str(&format!("# TYPE tensorfold:memory_available_mib gauge\ntensorfold:memory_available_mib {avail_mib}\n"));
+    }
+    body.push_str("# TYPE tensorfold:memory_guard_refused_total counter\n");
+    for level in [crate::pressure::PressureLevel::Protect, crate::pressure::PressureLevel::Drain, crate::pressure::PressureLevel::Critical] {
+        body.push_str(&format!(
+            "tensorfold:memory_guard_refused_total{{level=\"{}\"}} {}\n",
+            level.as_str(),
+            refused[level as usize]
+        ));
+    }
     // the context window from the engine's HELLO: absent while it is not connected, so a scraper
     // shows no value rather than a zero denominator
     if let Some(info) = app.engine.info() {
