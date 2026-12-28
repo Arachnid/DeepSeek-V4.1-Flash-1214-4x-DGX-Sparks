@@ -25,3 +25,6 @@ target_link_libraries(sample_recover_test PRIVATE dsmodel)
 
 add_executable(kv_relocation tests/kv_relocation.cu)
 target_link_libraries(kv_relocation PRIVATE dsmodel)
+
+add_executable(dsw_slab_test ../weights/tests/slab_test.cpp)
+target_link_libraries(dsw_slab_test PRIVATE dsmodel dsw_loader)

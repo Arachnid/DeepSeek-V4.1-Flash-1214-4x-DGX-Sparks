@@ -289,9 +289,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  rope_plain = dalloc<float2>((size_t)opt.max_ctx * 32);
+  // +8 rows so DSpark (which drafts up to 5 past the anchor) can share rope_plain without a 256 MiB copy.
+  rope_plain = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
   rope_yarn = dalloc<float2>((size_t)opt.max_ctx * 32);
-  attn::rope_table_build(rope_plain, opt.max_ctx, false, st);
+  attn::rope_table_build(rope_plain, opt.max_ctx + 8, false, st);
   attn::rope_table_build(rope_yarn, opt.max_ctx, true, st);
   kstride = std::max(opt.max_ctx, kPoolBlocks * 8);
   kstride = (kstride + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
@@ -389,6 +390,7 @@ Model::Impl::~Impl() {
   if (exact_mask) cudaFree(exact_mask);
   if (exact_ctl) cudaFree(exact_ctl);
   if (exact_stats) cudaFree(exact_stats);
+  if (head_owned) cudaFree(head_owned);
   for (auto& w : lw) {
     if (w.moe.c1.indexed_exceptions) cudaFree(const_cast<uint8_t*>(w.moe.s1));
     if (w.moe.c2.indexed_exceptions) cudaFree(const_cast<uint8_t*>(w.moe.s2));
@@ -439,7 +441,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
         const bool w2 = suffix[1] == '2';
         if (w2 && !down) continue;
         const auto& t = wf["layers." + std::to_string(L) + ".ffn.experts." + suffix];
-        if (!t.temporary_scale || t.bytes != up_bytes || t.layout != dsw::Layout::L3 ||
+        if (t.slab != dsw::Slab::MainScales || t.bytes != up_bytes || t.layout != dsw::Layout::L3 ||
             t.dtype != dsw::DType::F8_E8M0 || t.ndim != 3 || t.shape[0] != kExperts ||
             t.shape[1] != (w2 ? kDim : kInterPart) || t.shape[2] != (w2 ? kInterPart : kDim) / 32)
           die("weights: invalid temporary up scale %s", t.name.c_str());
@@ -637,19 +639,24 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
                 rank, raw_bytes, raw_bytes / 1048576., exception_bytes / 1048576.,
                 (raw_bytes - exception_bytes) / 1048576.);
   }
+  if (wf.slab_bytes(dsw::Slab::PostBind) > 0) {
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const uint64_t freed = wf.release_slab(dsw::Slab::PostBind);
+    if (rank == 0) std::printf("rank 0: bind released %.1f MiB of gathered gate/mHC slices\n", freed / 1048576.0);
+  }
   if (opt.n_layers > opt.first_layer)
     std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
                 100 * code_share / (opt.n_layers - opt.first_layer));
   bound = true;
 }
 
-// The head's coding: made beside the head, decoded and compared with it in full, then copied over it (the
-// weight file's arena cannot give back the rest of the slot). Every reader moves at once: the head GEMVs
-// here and in prefill.cu by head_coded, DSpark's bf16 head by spec_head_coded (its FP8 copy, made in bind_spec, is
-// not touched). No step graph may hold the raw head's GEMV yet.
-size_t Model::Impl::code_head(int* raw_tiles) {
+// The head's coding: made beside the head, decoded and compared with it in full, then either kept in
+// its own compact allocation (freeing Slab::RawHead when loaded in its own slab) or copied over the
+// raw slot in place. Every reader moves at once: the head GEMVs here and in prefill.cu by head_coded,
+// DSpark's bf16 head by spec_head_coded (which also clears DSpark's stale raw-head pointer).
+size_t Model::Impl::code_head(int* raw_tiles, dsw::WeightFile* wf) {
   if (!bound || head_coded) die("model: code_head before bind, or twice");
-  if (!graphs.empty()) die("model: code_head after a step was captured");
+  if (!graphs.empty() || !spec_graphs_empty()) die("model: code_head after a step was captured");
   sync();
   const int vn = vocab_n(rank);
   size_t bytes = 0;
@@ -658,7 +665,17 @@ size_t Model::Impl::code_head(int* raw_tiles) {
   if (const uint64_t bad = dsk::bf16x_check(x, head, vn, kDim, st))
     die("model: the coded head decodes wrong in %llu places", (unsigned long long)bad);
   if (raw_tiles) *raw_tiles = raw;
-  if (bytes < (size_t)vn * kDim * 2) {
+  const size_t raw_bytes = (size_t)vn * kDim * 2;
+  if (bytes < raw_bytes) {
+    if (wf && wf->slab_bytes(dsw::Slab::RawHead) > 0) {
+      head_owned = x;
+      head = head_owned;
+      head_coded = true;
+      if (spec) spec_head_coded();
+      CUDA_CHECK(cudaDeviceSynchronize());
+      wf->release_slab(dsw::Slab::RawHead);
+      return bytes;
+    }
     CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
     head_coded = true;
   }
@@ -1843,11 +1860,28 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
 
 // ---- Model ----------------------------------------------------------------------------------------
 
+dsw::Slab Model::weight_slab(const std::string& name) {
+  if (name == "head.weight") return dsw::Slab::RawHead;
+  int L = -1, at = 0;
+  // Require the "layers.<L>." prefix so mtp.* tensors (whose suffixes match) stay in Permanent.
+  if (std::sscanf(name.c_str(), "layers.%d.%n", &L, &at) != 1 || at <= 0) return dsw::Slab::Permanent;
+  const std::string_view n(name.c_str() + at);
+  if (n == "ffn.gate.weight" || n == "hc_attn_fn" || n == "hc_ffn_fn") return dsw::Slab::PostBind;
+  if (n == "attn.wq_a.weight" || n == "attn.wq_a.scale" || n == "attn.wkv.weight" || n == "attn.wkv.scale")
+    return dsw::Slab::PrefillBase;
+  // L < 20 wo_b stays Permanent because TOA repacks g.wob into 4x2048-col slices (splitting ranks 0/1).
+  if (L >= 20 && (n == "attn.wo_b.weight" || n == "attn.wo_b.scale")) return dsw::Slab::PrefillBase;
+  if (n == "engram.wkv.weight" || n == "engram.wkv.scale") return dsw::Slab::PrefillEngram;
+  if (L < 20 && (n == "attn.wq_b.weight" || n == "attn.wq_b.scale" || n == "attn.wo_a.weight" || n == "attn.wo_a.scale"))
+    return dsw::Slab::PrefillToa;
+  return dsw::Slab::Permanent;
+}
+
 Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {}
 Model::~Model() = default;
 void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
-size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
+size_t Model::code_head(int* raw_tiles, dsw::WeightFile* wf) { return d_->code_head(raw_tiles, wf); }
 void Model::use_slot(int s) { d_->use_slot(s); }
 int Model::slot() const { return d_->cur_slot; }
 int Model::slots() const { return d_->nslots; }

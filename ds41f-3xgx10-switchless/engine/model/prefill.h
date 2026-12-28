@@ -137,11 +137,12 @@ struct Prefill {
   int ced_pos[kReplay], ced_src[kReplay];
   int ced_end = -1;
   // Engram: two sets of lookups, so the next chunk's run while this one computes
-  uint8_t *e_send[2][2], *e_gath, *e_xq, *e_xs, *e_part;
-  uint32_t* e_off[2][2];
+  uint8_t *e_send[2][2] = {}, *e_gath = nullptr, *e_xq = nullptr, *e_xs = nullptr, *e_part = nullptr;
+  uint32_t* e_off[2][2] = {};
   int *e_usrc = nullptr, *e_umap = nullptr;  // device staging for exact Engram projection dedup
   int *e_usrc_h = nullptr, *e_umap_h = nullptr;  // pinned host staging
-  uint64_t *e_done, *e_wait;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
+  uint64_t *e_done = nullptr, *e_wait = nullptr;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
+  size_t e_seg_cap = 0;
   size_t e_seg[2][2] = {};
   int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
