@@ -917,7 +917,7 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
   PfWoPlan plan;
   const bool toa_enc = p_toa && L < 20 && win_lo < 0 && !is_pair;
   const bool m_ok = M >= 8192 || (pf_ab_4k() && toa_enc &&
-                                  (M >= 4096 || (kRanks == 8 && model::tp8_pf_ab_2k() && M >= 2048)));
+                                  (M >= 4096 || (model::pf_ab_2k() && M >= 2048)));
   const bool ragged_ok = pf_ab_ragged() && M <= kRanks * Q && (kRanks * Q - M) < (Q / 2);
   plan.ab = ab_on && dmr_on && m_ok && (M == kRanks * Q || ragged_ok) && (Q % 2) == 0 && !dsk::moe_prefill_fuses(M) &&
             (size_t)kRanks * Q * 256 * 4 <= ch_cap;
@@ -925,7 +925,7 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
   // Ragged chunks pack oq_all/p.oq by rank-local stride n while p.part uses stride Q.
   const bool can_toa_wo = toa_enc && !has_wp && pf_attn64 && Q * kRanks <= cap && n > Q / 2;
   if (!can_toa_wo) return plan;
-  const int min_qh = (kRanks == 8 && model::tp8_pf_ab_2k()) ? 128 : 256;
+  const int min_qh = model::pf_ab_2k() ? 128 : 256;
   if (ab_wo_env && M == kRanks * Q && n == Q) {
     plan.legacy_wo = true;
     plan.k0 = 0;
@@ -974,9 +974,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
   const bool has_wp = has_wave_probe(opt.wave_probe, L);
   const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, win_lo, M, Q, n, ch.cap, p.cap, has_wp, false);
-  // TP=8 v22 Bet 1A: 1x local w.wqb + alltoall_rows + sparse_attn_p64 + alltoall_rows + 1x local w.woa/w.wob
-  // for M in [64, 512] (0-bit exact, 8x less L<20 attention weight DRAM traffic).
-  const bool local_toa_a2a = (kRanks == 8 && model::tp8_pf_toa_a2a()) && pf_toa_xpose() && toa && pf_attn64 &&
+  // v22 Bet 1A: 1x local w.wqb + alltoall_rows + sparse_attn_p64 + alltoall_rows + 1x local w.woa/w.wob
+  // for M in [64, 512] (0-bit exact, kRanks-x less L<20 attention weight DRAM traffic).
+  const bool local_toa_a2a = model::pf_toa_a2a() && pf_toa_xpose() && toa && pf_attn64 &&
                              M >= 64 && M <= 512 && kRanks * Q <= p.cap && !plan.ab && !plan.legacy_wo && !has_wp;
   const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
   const bool need_q_ag = !toa || local_toa_a2a || (idx_stride && idx_src(L) && M >= 512);
@@ -1309,9 +1309,9 @@ void Model::Impl::attention_p_pack(int L, const int* slots, const int* lens, int
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
   static const bool pf_attn64 =
       !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
-  const bool pack_toa = (kRanks == 8 && model::tp8_pf_pair127()) && p.toa && L < 20 && lens[0] >= 64 &&
+  const bool pack_toa = model::pf_pair127() && p.toa && L < 20 && lens[0] >= 64 &&
                         pf_attn64 && Q * kRanks <= p.cap;
-  const bool pack_toa_a2a = pack_toa && model::tp8_pf_toa_a2a() && pf_toa_xpose() && M <= 512 &&
+  const bool pack_toa_a2a = pack_toa && model::pf_toa_a2a() && pf_toa_xpose() && M <= 512 &&
                             !has_wave_probe(opt.wave_probe, L);
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
@@ -1471,9 +1471,9 @@ void Model::Impl::attention_p_pack(int L, const int* slots, const int* lens, int
   {
     const bool has_wp = has_wave_probe(opt.wave_probe, L);
     const PfWoPlan pair_plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wp, true);
-    const int wob_lim = (kRanks == 8 && model::tp8_pf_pack4())
+    const int wob_lim = model::pf_pack4()
                             ? 512
-                            : ((pf_local_wob256() || (kRanks == 8 && model::tp8_pf_pair127())) ? 256 : 128);
+                            : ((pf_local_wob256() || model::pf_pair127()) ? 256 : 128);
     if (pf_local_wob() && M >= 1 && M <= wob_lim && !pair_plan.ab && !has_wp) {
       local_wob_rs_p(L, M, true, false);
       return;
@@ -1550,8 +1550,8 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
   const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wave_probe(opt.wave_probe, L),
                                            n_bos > 0);
   bool do_last39 = false;
-  const int max_last39_n = (kRanks == 8 && model::tp8_pf_pack4()) ? Model::kMaxPackSegs : 2;
-  const int max_last39_m = (kRanks == 8 && model::tp8_pf_pack4()) ? 512 : 256;
+  const int max_last39_n = model::pf_pack4() ? Model::kMaxPackSegs : 2;
+  const int max_last39_m = model::pf_pack4() ? 512 : 256;
   if (pf_last39() && L == kLayers - 1 && term_rows && term_n >= 1 && term_n <= max_last39_n &&
       M > term_n && M <= max_last39_m && !plan.ab && !mc.dmr && feat_dir().empty() &&
       !has_wave_probe(opt.wave_probe, L) && dsk::moe_prefill_fuses(M) && dsk::moe_prefill_fuses(term_n) &&
@@ -1746,7 +1746,7 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
   if (prof) pev_rec(5, st);
   static const bool pf_sh_ov =
       std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
-  const bool merge_ag_yr = (kRanks == 8 && model::tp8_pf_small_opt() && M < 64);
+  const bool merge_ag_yr = (model::pf_small_opt() && M < 64);
   const bool run_sh_ov = pf_sh_ov && !do_last39 && !merge_ag_yr;
   if (!merge_ag_yr) {
     cs_after(p, st, 0);
@@ -1875,7 +1875,7 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
   } else if (pf_sm && fuses && !p24a && M <= 256) {
     mc.phases = 8 | 16, mc.col0 = 0, mc.cols = kDim;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, ymoe_use, st, mc);
-    if (kRanks == 8 && model::tp8_pf_small_opt()) {
+    if (model::pf_small_opt()) {
       comm::reduce_scatter_rows_f32_bf16(ch, ymoe_use, kDim, p.sub, kDim, Q, kDim, st, kCombRsBlocks, n);
       rs_fused_bf16 = true;
     } else {
@@ -2347,27 +2347,17 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
     const bool next_is_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
     const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;
     // Overlap sh_w2(C0) + sh(C1) (~3.4 ms) (+ C0 Engram wait/AG on L00/L13) on p.cs behind up2x on st!
-    // On TP=8, issue RDMA Engram pre-AG BEFORE sh_w2+sh1 on p.cs so the network transfer runs concurrently
+    // Issue RDMA Engram pre-AG BEFORE sh_w2+sh1 on p.cs so the network transfer runs concurrently
     // with 48-SM up2x instead of queueing behind GPU-contended shared-expert GEMMs.
     cs_after(p, st, 0);
-    if constexpr (kRanks == 8) {
-      if (model::tp8_v18_on()) {
-        if (next_is_engram) {
-          const int ne = engram_index(L + 1);
-          ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
-          comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
-          p.e_ag_prepped = L + 1;
-        }
-        dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
-      } else {
-        dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
-        if (next_is_engram) {
-          const int ne = engram_index(L + 1);
-          ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
-          comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
-          p.e_ag_prepped = L + 1;
-        }
+    if (model::v18_on()) {
+      if (next_is_engram) {
+        const int ne = engram_index(L + 1);
+        ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
+        comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
+        p.e_ag_prepped = L + 1;
       }
+      dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
     } else {
       dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
       if (next_is_engram) {
@@ -2473,7 +2463,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   const bool last_slice = (l1 == L_max);
   if (!last_slice && sp) die("model: prefill intermediate slice [%d, %d) cannot sample", l0, l1);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
-  const int Q_eff = (kRanks == 8 && model::tp8_pf_small_opt()) ? q_rows_small(M) : q_rows(M);
+  const int Q_eff = model::pf_small_opt() ? q_rows_small(M) : q_rows(M);
   kv_ensure(cur_slot, a + kRanks * Q_eff);  // the all-gathers write whole parts per rank
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
   int set = -1;
@@ -2628,12 +2618,12 @@ void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, i
   if (outs)
     for (int i = 0; i < nseg; ++i) outs[i] = ~0ull;
   if (!bound) die("model: prefill_pack before bind");
-  const int max_nseg = (kRanks == 8 && model::tp8_pf_pack4()) ? Model::kMaxPackSegs : 2;
+  const int max_nseg = model::pf_pack4() ? Model::kMaxPackSegs : 2;
   if (nseg > max_nseg) die("model: prefill_pack nseg=%d exceeds max=%d", nseg, max_nseg);
   dsk::l2pf_tune_poll();
   prefill_alloc();
   Prefill& p = *pf;
-  const int max_seg = (kRanks == 8 && model::tp8_pf_pair127()) ? 127 : 63;
+  const int max_seg = model::pf_pair127() ? 127 : 63;
   int slots[Model::kMaxPackSegs], lens[Model::kMaxPackSegs], handles[Model::kMaxPackSegs];
   int units[Model::kMaxPackSegs], offs[Model::kMaxPackSegs];
   const Sampling* sps[Model::kMaxPackSegs];
@@ -2745,7 +2735,7 @@ void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, i
   int active_segs[Model::kMaxPackSegs], m_head = 0;
   for (int seg = 0; seg < nseg; ++seg)
     if (sps[seg]) active_segs[m_head++] = seg;
-  if (kRanks == 8 && model::tp8_pf_pack_head() && m_head >= 2 && p.Q >= m_head) {
+  if (model::pf_pack_head() && m_head >= 2 && p.Q >= m_head) {
     if (outs && !out_rows) die("model: prefill_pack batched head requires out_rows when outs is non-null");
     comm::AgSeg ag[Model::kMaxPackSegs];
     int owners[Model::kMaxPackSegs];

@@ -330,12 +330,33 @@ int main() {
       }
     } else {
       check(sizeof(RankConfig) == 68, "v18: TP=4 RankConfig is 68 bytes", 0);
-      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15) |
-                                           (1u << 16) | (1u << 19) | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24) |
-                                           (1u << 25) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 30) |
-                                           (1u << 31);
+      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 15) |
+                                           (1u << 16) | (1u << 19) | (1u << 23) | (1u << 26) | (1u << 27);
       check((v18_config_flags() & kTp8OnlyV18Mask) == 0u, "v18: TP=4 clears TP=8-only v18_flags bits", 0);
       if (!std::getenv("DSGB10_V18")) {
+        if (!std::getenv("DSGB10_PF_SMALL_OPT"))
+          check((v18_config_flags() & (1u << 12)) != 0u, "v24: TP=4 enables PF_SMALL_OPT bit 12 by default", 0);
+        if (!std::getenv("DSGB10_PF_AB_2K"))
+          check((v18_config_flags() & (1u << 21)) != 0u, "v20: TP=4 enables PF_AB_2K bit 21 by default", 0);
+        if (!std::getenv("DSGB10_PF_PACK_HEAD"))
+          check((v18_config_flags() & (1u << 22)) != 0u, "v23: TP=4 enables PF_PACK_HEAD bit 22 by default", 0);
+        if (!std::getenv("DSGB10_GUMBEL_V20"))
+          check((v18_config_flags() & (1u << 24)) != 0u, "v20: TP=4 enables GUMBEL_V20 bit 24 by default", 0);
+        if (!std::getenv("DSGB10_PF_PAIR127"))
+          check((v18_config_flags() & (1u << 25)) != 0u, "v21: TP=4 enables PF_PAIR127 bit 25 by default", 0);
+        if (!std::getenv("DSGB10_PF_TOA_A2A"))
+          check((v18_config_flags() & (1u << 28)) != 0u, "v22: TP=4 enables PF_TOA_A2A bit 28 by default", 0);
+        if (!std::getenv("DSGB10_PF_ACCEPT_BATCH"))
+          check((v18_config_flags() & (1u << 29)) != 0u, "v23: TP=4 enables PF_ACCEPT_BATCH bit 29 by default", 0);
+        if (!std::getenv("DSGB10_PF_PACK4"))
+          check((v18_config_flags() & (1u << 30)) != 0u, "v22: TP=4 enables PF_PACK4 bit 30 by default", 0);
+        if (!std::getenv("DSGB10_UNFUSED_R5"))
+          check((v18_config_flags() & (1u << 31)) != 0u, "v22: TP=4 enables UNFUSED_R5 bit 31 by default", 0);
+        for (int m = 1; m <= 65; ++m) {
+          const int q = model::detail::q_rows_small(m);
+          check(q >= 2 && (q & 1) == 0 && kRanks * q >= m, "v24: TP=4 q_rows_small valid & 2-aligned", m);
+          if (m >= 64) check(q == model::detail::q_rows(m), "v24: TP=4 q_rows_small matches q_rows for M>=64", m);
+        }
         if (!std::getenv("DSGB10_PF_CED_A2A"))
           check((v17_config_flags() & (1u << 2)) != 0u, "v17: TP=4 enables CED A2A bit 2 by default", 0);
         if (!std::getenv("DSGB10_PF_LOCAL_WOB"))

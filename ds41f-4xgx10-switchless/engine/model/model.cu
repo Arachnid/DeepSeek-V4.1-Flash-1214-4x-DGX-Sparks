@@ -1000,7 +1000,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
-  } else if ((R > dsk::kLowRows || (kRanks == 8 && model::tp8_unfused_r5() && R >= 5)) &&
+  } else if ((R > dsk::kLowRows || (model::unfused_r5() && R >= 5)) &&
              unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
     const int q_nt = R <= dsk::kLowRows ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R);
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, q_nt);  // o: scratch for the bf16 copy
@@ -1162,7 +1162,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wsh) shared_side();
     dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
-  } else if ((R > dsk::kLowRows || (kRanks == 8 && model::tp8_unfused_r5() && R >= 5)) &&
+  } else if ((R > dsk::kLowRows || (model::unfused_r5() && R >= 5)) &&
              unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
     const int g_nt = R <= dsk::kLowRows ? 32 * cgate.wn * cgate.wk : norm_nt(cgate, R);
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, g_nt);

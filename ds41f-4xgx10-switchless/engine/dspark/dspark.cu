@@ -1298,7 +1298,7 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gc
       else lg = __fmaf_rn(ca, lg, cb);
     } else if (use_gmlp) {
       const int d_tok = ids[1 + j];
-      const bool use_v20_p95 = (kRanks == 8) && gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
+      const bool use_v20_p95 = gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
       const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10
                             : use_v20_p95          ? kGumbelMlpP95Tp8
                                                    : kGumbelMlpP95;
@@ -1439,7 +1439,7 @@ __global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* 
       else lg = __fmaf_rn(ca, lg, cb);
     } else if (use_gmlp) {
       const int d_tok = eids[1 + j];
-      const bool use_v20_p95 = (kRanks == 8) && gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
+      const bool use_v20_p95 = gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
       const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10
                             : use_v20_p95          ? kGumbelMlpP95Tp8
                                                    : kGumbelMlpP95;
@@ -1933,8 +1933,8 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       base = static_cast<char*>(b.arena);
     }
   }
-  if constexpr (kRanks == 8) {
-    constexpr int kInitCap = 48;
+  if (model::pf_accept_batch()) {
+    constexpr int kInitCap = (kRanks == 8) ? 48 : 24;
     const size_t G = (size_t)kInitCap;
     char* pbase = nullptr;
     for (int pass = 0; pass < 2; ++pass) {
@@ -2347,7 +2347,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
            (const Cand2*)b.gcand, (const int*)ids_, conf_, cf_dbg_, cf_raw_, cf_tail_[0], cf_tail_[1],
            (cpl_cf_on_ || cf_res_.on || cpl_) ? cpl_ : nullptr, samp_, (const int*)b.start, cf_gmlp, cpl_td_,
            cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_,
-           model::tp8_gumbel_v20() ? 1 : 0);
+           model::gumbel_v20() ? 1 : 0);
   }
   comm_->prefetch_join(s);
 }
@@ -2669,7 +2669,7 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
            (const Cand2*)b.bgcand, (const int*)b.bids, b.bconf, p.ent, cf_tail_[0], cf_tail_[1],
            (cpl_cf_on_ || cf_res_.on || cpl_) ? cpl_ : nullptr, samp_, (const int*)b.bstart, cf_gmlp, cpl_td_,
            cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_,
-           model::tp8_gumbel_v20() ? 1 : 0);
+           model::gumbel_v20() ? 1 : 0);
   }
   comm_->prefetch_join(s);
 }

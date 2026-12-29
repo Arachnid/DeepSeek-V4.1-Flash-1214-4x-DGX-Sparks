@@ -1722,20 +1722,18 @@ class Server {
   }
 
   static bool tp8_pf_pair127_on() {
-    if constexpr (model::kRanks != 8) return false;
-    return model::tp8_pf_pair127() && model::pf_segment() == 2;
+    return model::pf_pair127() && model::pf_segment() == 2;
   }
 
   static bool tp8_pf_pack4_on() {
-    if constexpr (model::kRanks != 8) return false;
-    return tp8_pf_pair127_on() && model::tp8_pf_pack4();
+    return tp8_pf_pair127_on() && model::pf_pack4();
   }
 
   static int pair_max_seg() { return tp8_pf_pair127_on() ? 127 : 63; }
 
   static int pf_coalesce_us() {
     static const int v = [] {
-      const char* s = std::getenv("DSGB10_TP8_PF_COALESCE_US");
+      const char* s = std::getenv(model::kRanks == 8 ? "DSGB10_TP8_PF_COALESCE_US" : "DSGB10_PF_COALESCE_US");
       if (!s || !*s) return 0;
       const int n = std::atoi(s);
       return n < 0 ? 0 : (n > 5000 ? 5000 : n);
@@ -1745,7 +1743,7 @@ class Server {
 
   static int pf_burst_us() {
     static const int v = [] {
-      const char* s = std::getenv("DSGB10_TP8_PF_BURST_US");
+      const char* s = std::getenv(model::kRanks == 8 ? "DSGB10_TP8_PF_BURST_US" : "DSGB10_PF_BURST_US");
       if (!s || !*s) return 2000;
       const int n = std::atoi(s);
       return n < 0 ? 0 : (n > 10000 ? 10000 : n);
@@ -2040,7 +2038,7 @@ class Server {
       run_prefill_pair(m_, c, &k0, &k1, &kr0, &kr1);
       if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = kr0;
       if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = kr1;
-      if (!last_slice || draining_stop || model::kRanks != 8) m_.drain();
+      if (!last_slice || draining_stop || !tp8_pf_pair127_on()) m_.drain();
       if (k0 != ~0ull && (r1.first.row[kr0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
                      (unsigned long long)f1.rq.h.req_id, r1.first.row[kr0].flags);

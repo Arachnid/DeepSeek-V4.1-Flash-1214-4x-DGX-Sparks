@@ -1,7 +1,7 @@
 #pragma once
 // Resolved v18 runtime optimization flags (single source of truth across kernels, dspark, model, server).
-// Rank-generic prefill/TTFT/DMR paths (bits 0..5, 10) apply on both TP=4 and TP=8; TP=8-only paths
-// (bits 6..9, 11, 13, 14) are gated by kRanks == 8. All paths are 100% strictly lossless (0-bit exact).
+// Rank-generic prefill/TTFT/DMR/decode paths apply on both TP=4 and TP=8; TP=8-only paths
+// (cost tables, m16, unfuse_2k, moe9_m1, dmr_ef5) are gated by kRanks == 8. All paths are 100% strictly lossless.
 // DSGB10_V18=0 disables every v18 path while preserving all P0 exact sampling and safety guarantees.
 #include <atomic>
 #include <cstdint>
@@ -274,9 +274,15 @@ inline bool tp8_cost_v19() {
   return on;
 }
 
-// TP=8 v20: ungate AB_FFN + grouped_pq down to M>=2048 (active above moe_prefill_fuses cutoff: M=3641..4095, Qh>=128, n>=256).
+// v20: ungate AB_FFN + grouped_pq down to M>=2048 (active above moe_prefill_fuses cutoff, Qh>=128, n>=256).
 inline bool tp8_pf_ab_2k() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_AB_2K", true);
+  return on;
+}
+
+inline bool pf_ab_2k() {
+  if constexpr (kRanks == 8) return tp8_pf_ab_2k();
+  static const bool on = v18_knob("DSGB10_PF_AB_2K", true);
   return on;
 }
 
@@ -289,15 +295,27 @@ inline bool tp8_cost_v20() {
   return on;
 }
 
-// TP=8 v20: DERISKED v2 refitted kGumbelMlpP95Tp8 (T>=0.8, top_p<1, f[8]=p_1).
+// v20: DERISKED v2 refitted kGumbelMlpP95Tp8 (T>=0.8, top_p<1, f[8]=p_1; rank-generic model acceptance distribution).
 inline bool tp8_gumbel_v20() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_GUMBEL_V20", true);
   return on;
 }
 
-// TP=8 v21 Bet B: burst drain + cold/active packed short prefill up to M_i <= 127 (M0+M1 <= 254, local_wob_rs_p <= 256).
+inline bool gumbel_v20() {
+  if constexpr (kRanks == 8) return tp8_gumbel_v20();
+  static const bool on = v18_knob("DSGB10_GUMBEL_V20", true);
+  return on;
+}
+
+// v21 Bet B: burst drain + cold/active packed short prefill up to M_i <= 127 (M0+M1 <= 254, local_wob_rs_p <= 256).
 inline bool tp8_pf_pair127() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_PAIR127", true);
+  return on;
+}
+
+inline bool pf_pair127() {
+  if constexpr (kRanks == 8) return tp8_pf_pair127();
+  static const bool on = v18_knob("DSGB10_PF_PAIR127", true);
   return on;
 }
 
@@ -313,22 +331,40 @@ inline bool tp8_moe9_m1() {
   return on;
 }
 
-// TP=8 v22 Bet 1A: exact TOA alltoall_rows (1x local wqb + alltoall + sparse_attn_p64 + alltoall + 1x woa/wob)
-// for M in [64, 512] across both solo attention_p and packed attention_p_pack (0-bit exact, 8x less L<20 weight DRAM).
+// v22 Bet 1A: exact TOA alltoall_rows (1x local wqb + alltoall + sparse_attn_p64 + alltoall + 1x woa/wob)
+// for M in [64, 512] across both solo attention_p and packed attention_p_pack (0-bit exact, kRanks-x less L<20 weight DRAM).
 inline bool tp8_pf_toa_a2a() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_TOA_A2A", true);
   return on;
 }
 
-// TP=8 v22 Bet 1C: 4-way cold idle prefill pack (N <= 4, M_i <= 127, same TOA bucket, sum M_i <= 508, pre-drain emit).
+inline bool pf_toa_a2a() {
+  if constexpr (kRanks == 8) return tp8_pf_toa_a2a();
+  static const bool on = v18_knob("DSGB10_PF_TOA_A2A", true);
+  return on;
+}
+
+// v22 Bet 1C: 4-way cold idle prefill pack (N <= 4, M_i <= 127, same TOA bucket, sum M_i <= 508, pre-drain emit).
 inline bool tp8_pf_pack4() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_PACK4", true);
   return on;
 }
 
-// TP=8 v22 Bet 4: exact unfused rmsnorm (fused thread-count reduction order) + gemv for wqb & gate at R = 5..8.
+inline bool pf_pack4() {
+  if constexpr (kRanks == 8) return tp8_pf_pack4();
+  static const bool on = v18_knob("DSGB10_PF_PACK4", true);
+  return on;
+}
+
+// v22 Bet 4: exact unfused rmsnorm (fused thread-count reduction order) + gemv for wqb & gate at R = 5..8.
 inline bool tp8_unfused_r5() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_UNFUSED_R5", true);
+  return on;
+}
+
+inline bool unfused_r5() {
+  if constexpr (kRanks == 8) return tp8_unfused_r5();
+  static const bool on = v18_knob("DSGB10_UNFUSED_R5", true);
   return on;
 }
 
@@ -342,25 +378,43 @@ inline bool tp8_cost_v23() {
   return on;
 }
 
-// TP=8 v23 Bet 3A: phase-batched spec_prefill_accept / spec_prefill_accept_pack (exact 8-row GEMV kernels,
-// collapses 32..88 RDMA all_gathers -> 2 per <=48-group chunk while keeping DSpark KV 0-bit identical).
+// v23 Bet 3A: phase-batched spec_prefill_accept / spec_prefill_accept_pack (exact 8-row GEMV kernels,
+// collapses 32..88 RDMA all_gathers -> 2 per chunk while keeping DSpark KV 0-bit identical).
 inline bool tp8_pf_accept_batch() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_ACCEPT_BATCH", true);
   return on;
 }
 
-// TP=8 v23 Bet 3B: batched prefill_pack terminal head (1 allgather_multi + 1 m_head-row gemv_bf16x_norm +
+inline bool pf_accept_batch() {
+  if constexpr (kRanks == 8) return tp8_pf_accept_batch();
+  static const bool on = v18_knob("DSGB10_PF_ACCEPT_BATCH", true);
+  return on;
+}
+
+// v23 Bet 3B: batched prefill_pack terminal head (1 allgather_multi + 1 m_head-row gemv_bf16x_norm +
 // 1 m_head-row sample instead of nseg serial 105 MB head reads; 0-bit identical).
 inline bool tp8_pf_pack_head() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_PACK_HEAD", true);
   return on;
 }
 
-// TP=8 v24 Bet 1: small-M prefill cleanup (2-aligned q_rows_small for M<64 with contiguous spec_prefill_accept
+inline bool pf_pack_head() {
+  if constexpr (kRanks == 8) return tp8_pf_pack_head();
+  static const bool on = v18_knob("DSGB10_PF_PACK_HEAD", true);
+  return on;
+}
+
+// v24 Bet 1: small-M prefill cleanup (2-aligned q_rows_small for M<64 with contiguous spec_prefill_accept
 // group coalescing, merged FFN ag_y+ag_r for M<64, and fused reduce_scatter_rows_f32_bf16 for M<=256;
 // 100% 0-bit identical).
 inline bool tp8_pf_small_opt() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PF_SMALL_OPT", true);
+  return on;
+}
+
+inline bool pf_small_opt() {
+  if constexpr (kRanks == 8) return tp8_pf_small_opt();
+  static const bool on = v18_knob("DSGB10_PF_SMALL_OPT", true);
   return on;
 }
 
@@ -390,7 +444,7 @@ inline uint32_t v18_config_flags() {
   if (tp8_cost_v18()) f |= (1u << 9);
   if (pf_dmr_discard()) f |= (1u << 10);
   if (tp8_dmr_ef5()) f |= (1u << 11);
-  if (tp8_pf_small_opt()) f |= (1u << 12);
+  if (pf_small_opt()) f |= (1u << 12);
   if (tp8_pair_cost_v18()) f |= (1u << 13);
   if (tp8_ar_wide_v18()) f |= (1u << 14);
   if (tp8_cost_v23()) f |= (1u << 15);
@@ -400,17 +454,17 @@ inline uint32_t v18_config_flags() {
   if (mpkt && std::atoi(mpkt) != 0) f |= (1u << 18);
   if (tp8_cost_v19()) f |= (1u << 19);
   f |= (1u << 20);  // v19 build marker: unconditional prefill p_vote collective agreement
-  if (tp8_pf_ab_2k()) f |= (1u << 21);
-  if (tp8_pf_pack_head()) f |= (1u << 22);
+  if (pf_ab_2k()) f |= (1u << 21);
+  if (pf_pack_head()) f |= (1u << 22);
   if (tp8_cost_v20()) f |= (1u << 23);
-  if (tp8_gumbel_v20()) f |= (1u << 24);
-  if (tp8_pf_pair127()) f |= (1u << 25);
+  if (gumbel_v20()) f |= (1u << 24);
+  if (pf_pair127()) f |= (1u << 25);
   if (tp8_pf_unfuse_2k()) f |= (1u << 26);
   if (tp8_moe9_m1()) f |= (1u << 27);
-  if (tp8_pf_toa_a2a()) f |= (1u << 28);
-  if (tp8_pf_accept_batch()) f |= (1u << 29);
-  if (tp8_pf_pack4()) f |= (1u << 30);
-  if (tp8_unfused_r5()) f |= (1u << 31);
+  if (pf_toa_a2a()) f |= (1u << 28);
+  if (pf_accept_batch()) f |= (1u << 29);
+  if (pf_pack4()) f |= (1u << 30);
+  if (unfused_r5()) f |= (1u << 31);
   return f;
 }
 
