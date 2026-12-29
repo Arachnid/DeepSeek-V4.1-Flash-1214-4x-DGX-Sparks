@@ -1901,18 +1901,19 @@ class Server {
     const bool sl_trace = gap_trace_lvl() > 0;
     const double t_sl0 = sl_trace ? now_s() : 0.0;
     uint64_t ks[model::Model::kMaxPackSegs];
+    int krows[model::Model::kMaxPackSegs] = {};
     for (auto& k : ks) k = ~0ull;
     {
       WatchdogGuard wd_guard(wd_);
       issue(c);
-      run_prefill_pack(m_, c, ks);
+      run_prefill_pack(m_, c, ks, krows);
       for (int i = 0; i < nseg; ++i) {
         if (ks[i] != ~0ull) {
           its[i]->first = m_.wait(ks[i]);
-          its[i]->first_row = 0;
-          if (its[i]->first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) {
+          its[i]->first_row = krows[i];
+          if (its[i]->first.row[krows[i]].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) {
             std::fprintf(stderr, "ERROR: uncertified/numerical packed terminal sample req=%llu (flags=0x%x)\n",
-                         (unsigned long long)its[i]->f.rq.h.req_id, its[i]->first.row[0].flags);
+                         (unsigned long long)its[i]->f.rq.h.req_id, its[i]->first.row[krows[i]].flags);
           }
         }
       }
@@ -2032,20 +2033,21 @@ class Server {
     const bool sl_trace = gap_trace_lvl() > 0;
     const double t_sl0 = sl_trace ? now_s() : 0.0;
     uint64_t k0 = ~0ull, k1 = ~0ull;
+    int kr0 = 0, kr1 = 0;
     {
       WatchdogGuard wd_guard(wd_);
       issue(c);
-      run_prefill_pair(m_, c, &k0, &k1);
-      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = 0;
-      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = 0;
+      run_prefill_pair(m_, c, &k0, &k1, &kr0, &kr1);
+      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = kr0;
+      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = kr1;
       if (!last_slice || draining_stop || model::kRanks != 8) m_.drain();
-      if (k0 != ~0ull && (r1.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+      if (k0 != ~0ull && (r1.first.row[kr0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
-                     (unsigned long long)f1.rq.h.req_id, r1.first.row[0].flags);
+                     (unsigned long long)f1.rq.h.req_id, r1.first.row[kr0].flags);
       }
-      if (k1 != ~0ull && (r2.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+      if (k1 != ~0ull && (r2.first.row[kr1].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
-                     (unsigned long long)f2.rq.h.req_id, r2.first.row[0].flags);
+                     (unsigned long long)f2.rq.h.req_id, r2.first.row[kr1].flags);
       }
     }
     if (sl_trace) {

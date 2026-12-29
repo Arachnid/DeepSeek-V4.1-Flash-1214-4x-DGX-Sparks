@@ -1887,6 +1887,10 @@ struct Draft::Buf {
   uint8_t *ahq, *ahs, *amx_q, *amx_s;
   uint16_t *amp_r, *amp, *amx, *amkv_r, *amkv;
   float *bcf_rec, *bcf_grec;
+  // v23: lazily-allocated phase-batched prefill accept scratch (up to kPfAccMaxG groups)
+  void* pf_acc_arena = nullptr;
+  int pf_acc_cap = 0;
+  uint16_t *pf_mp_r = nullptr, *pf_mp = nullptr, *pf_mkv_r = nullptr, *pf_mkv = nullptr;
 };
 
 Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int slots)
@@ -1929,6 +1933,28 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       base = static_cast<char*>(b.arena);
     }
   }
+  if constexpr (kRanks == 8) {
+    constexpr int kInitCap = 48;
+    const size_t G = (size_t)kInitCap;
+    char* pbase = nullptr;
+    for (int pass = 0; pass < 2; ++pass) {
+      size_t poff = 0;
+      auto ptake = [&](auto*& p, size_t bytes) {
+        poff = (poff + 255) / 256 * 256;
+        p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(pbase ? pbase + poff : nullptr);
+        poff += bytes;
+      };
+      ptake(b.pf_mp_r, G * kMaxAcc * kMainPart * 2);
+      ptake(b.pf_mp, G * kMaxAcc * kDim * 2);
+      ptake(b.pf_mkv_r, (size_t)kBlocks * G * kMaxAcc * kKvPart * 2);
+      ptake(b.pf_mkv, (size_t)kBlocks * G * kMaxAcc * 512 * 2);
+      if (pass == 0) {
+        CUDA_CHECK(cudaMalloc(&b.pf_acc_arena, poff));
+        pbase = static_cast<char*>(b.pf_acc_arena);
+      }
+    }
+    b.pf_acc_cap = kInitCap;
+  }
   ids_ = b.ids;
   conf_ = b.conf;
   {  // blk7: the block rows into device memory, read back (every rank the same environment)
@@ -1954,6 +1980,7 @@ Draft::~Draft() {
   cudaFree(b_->arena);
   cudaFree(b_->probe_arena);
   cudaFree(b_->batch_arena);
+  cudaFree(b_->pf_acc_arena);
   delete b_;
 }
 
@@ -2018,6 +2045,108 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   tap(taps.main_x, b.main_x, (size_t)kMaxAcc * kDim * 2, s);
   comm_->all_gather(gk, kBlocks, s);  // COLLECTIVE: all-gather of the 3 blocks' wkv(main_x)
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
+}
+
+void Draft::accept_prefill_groups(const PrefillAccGroup* groups, int ng, cudaStream_t s,
+                                  void (*on_group_done)(int, void*), void* cb_ctx) {
+  if (ng <= 0) return;
+  constexpr int kMaxChunk = 48;
+  const size_t mp_grp_bytes = (size_t)kMaxAcc * kMainPart * 2;
+  const size_t kv_grp_bytes = (size_t)kBlocks * kMaxAcc * kKvPart * 2;
+  const size_t per_grp_max = std::max(mp_grp_bytes, kv_grp_bytes);
+  const size_t comm_lim = comm_->max_gather_bytes();
+  const int max_chunk = (comm_lim >= per_grp_max) ? (int)std::min<size_t>(kMaxChunk, comm_lim / per_grp_max) : 1;
+  if (ng < 2 || max_chunk < 2 || taps.main_hidden || taps.main_x) {
+    for (int i = 0; i < ng; ++i) {
+      if (groups[i].slot >= 0 && groups[i].slot != cur_) use_slot(groups[i].slot);
+      accept(groups[i].mh, groups[i].count, groups[i].pos0, s);
+      if (on_group_done) on_group_done(i, cb_ctx);
+    }
+    return;
+  }
+  Buf& b = *b_;
+  const int alloc_g = std::min(ng, max_chunk);
+  if (alloc_g > b.pf_acc_cap) {
+    const int new_cap = max_chunk;
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    cudaFree(b.pf_acc_arena);
+    b.pf_acc_arena = nullptr;
+    size_t off = 0;
+    char* base = nullptr;
+    auto take = [&](auto*& p, size_t bytes) {
+      off = (off + 255) / 256 * 256;
+      p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(base ? base + off : nullptr);
+      off += bytes;
+    };
+    const size_t G = (size_t)new_cap;
+    for (int pass = 0; pass < 2; ++pass) {
+      off = 0;
+      take(b.pf_mp_r, G * kMaxAcc * kMainPart * 2);
+      take(b.pf_mp, G * kMaxAcc * kDim * 2);
+      take(b.pf_mkv_r, (size_t)kBlocks * G * kMaxAcc * kKvPart * 2);
+      take(b.pf_mkv, (size_t)kBlocks * G * kMaxAcc * 512 * 2);
+      if (pass == 0) {
+        CUDA_CHECK(cudaMalloc(&b.pf_acc_arena, off));
+        base = static_cast<char*>(b.pf_acc_arena);
+      }
+    }
+    b.pf_acc_cap = new_cap;
+  }
+
+  dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
+  c8.tiled = c8k.tiled = true;
+  c8.pdl = c8k.pdl = false;  // disable PDL across tight shared-scratch loops (b.hq/b.hs/b.main_x)
+
+  for (int base = 0; base < ng; base += max_chunk) {
+    const int G = std::min(max_chunk, ng - base);
+    const int total_rows = G * kMaxAcc;
+
+    // Phase 1: exact 8-row accept_prep + main_proj GEMV across all G groups (L2-hot 9.83 MB weights).
+    // pdl=false prevents overlap between consecutive accept_prep writes and gemv_fp8 __ldg reads on shared b.hq/b.hs.
+    for (int i = 0; i < G; ++i) {
+      const PrefillAccGroup& g = groups[base + i];
+      launch(accept_prep_kernel, dim3(kMainK / 256, kMaxAcc), dim3(256), 0, s, false, g.mh, g.count, g.pos0,
+             (const int*)nullptr, b.hq, b.hs, b.start);
+      dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kMainPart, kMainK,
+                    bf(b.pf_mp_r + (size_t)i * kMaxAcc * kMainPart), c8, s);
+    }
+    // Single all-gather of main_proj outputs for all G groups.
+    const GatherSeg g_mp{b.pf_mp_r, kMainPart * 2, b.pf_mp, kDim * 2, kMainPart * 2, total_rows};
+    comm_->all_gather(&g_mp, 1, s);
+
+    // Phase 2: exact 8-row main_norm + 3x wkv GEMV across all G groups (L2-hot 0.98 MB weights).
+    for (int i = 0; i < G; ++i) {
+      dsk::Fp8Seg seg[kBlocks];
+      for (int bk = 0; bk < kBlocks; ++bk) {
+        uint16_t* part = b.pf_mkv_r + ((size_t)bk * G + i) * kMaxAcc * kKvPart;
+        seg[bk] = {w_.b[bk].wkv, w_.b[bk].wkv_s, bf(part), kKvPart};
+      }
+      dsk::gemv_fp8_norm(bf(b.pf_mp + (size_t)i * kMaxAcc * kDim), bf(w_.main_norm), kEps, kMaxAcc, seg, kBlocks, kDim,
+                         c8k, s, bf(b.main_x));
+    }
+    // Single all-gather of all 3 blocks' wkv outputs for all G groups.
+    GatherSeg gk[kBlocks];
+    for (int bk = 0; bk < kBlocks; ++bk) {
+      uint16_t* part = b.pf_mkv_r + (size_t)bk * total_rows * kKvPart;
+      uint16_t* full = b.pf_mkv + (size_t)bk * total_rows * 512;
+      gk[bk] = {part, kKvPart * 2, full, 512 * 2, kKvPart * 2, total_rows};
+    }
+    comm_->all_gather(gk, kBlocks, s);
+
+    // Phase 3: write KV rings and trigger per-group snapshots in exact original order.
+    for (int i = 0; i < G; ++i) {
+      const PrefillAccGroup& g = groups[base + i];
+      if (g.slot >= 0 && g.slot != cur_) use_slot(g.slot);
+      attn::KvSets sets;
+      sets.n = kBlocks;
+      for (int bk = 0; bk < kBlocks; ++bk) {
+        uint16_t* full = b.pf_mkv + ((size_t)bk * G + i) * kMaxAcc * 512;
+        sets.s[bk] = {full, w_.b[bk].kv_norm, win(bk, nullptr)};
+      }
+      attn::kv_write_sets(sets, kMaxAcc, g.count, g.pos0, table_, true, s);
+      if (on_group_done) on_group_done(base + i, cb_ctx);
+    }
+  }
 }
 
 void Draft::accept_batch(const uint16_t* mh, const int* src_rows, const int* pos, const int* slot, const int* count,

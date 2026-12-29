@@ -1311,6 +1311,34 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
   return in;
 }
 
+ops::StepIn& Model::Impl::next_in_pack(uint64_t n, int m, const int* pos, const int32_t* tokens, const int* units,
+                                       const int* slots, const Sampling* const* sps) {
+  if (m < 1 || m > Model::kMaxPackSegs) die("model: next_in_pack bad m=%d", m);
+  ops::StepIn& in = in_h[n % ops::kInSlots];
+  for (int r = 0; r < kMaxRows; ++r) {
+    if (r < m) {
+      in.tokens[r] = tokens[r];
+      in.pos[r] = pos[r];
+      in.slot[r] = units[r];
+      if (opt.kv_pool) in.kv_slot[r] = kv_unit[slots[r]];
+      in.sess[r] = r;
+      in.samp[r] = samp_of(*sps[r]);
+    } else {
+      in.tokens[r] = 0;
+      in.pos[r] = 0;
+      in.slot[r] = units[0];
+      if (opt.kv_pool) in.kv_slot[r] = kv_unit[slots[0]];
+      in.sess[r] = 0;
+    }
+  }
+  in.rows = m;
+  in.nsess = m;
+  in.step = (uint32_t)n;
+  in.sbatch = 0;
+  in.spec = ops::kSpecOff;
+  return in;
+}
+
 uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink) {
   if (!bound) die("model: step before bind");
   const int pos_last = pos0 + R - 1;

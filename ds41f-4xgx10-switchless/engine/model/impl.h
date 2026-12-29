@@ -366,6 +366,8 @@ struct Model::Impl {
   uint64_t run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // fill the next StepIn slot (the step's number n) and record its Engram seqs
   ops::StepIn& next_in(uint64_t n, int R, int pos0, const int32_t* tokens, const Sampling& sp);
+  ops::StepIn& next_in_pack(uint64_t n, int m, const int* pos, const int32_t* tokens, const int* units,
+                            const int* slots, const Sampling* const* sps);
   void engram_late(int pos0, int R, const int32_t* tokens);
   const ops::SampleOut& wait(uint64_t n);
   void wait_done(uint64_t n) {  // step n has finished (its StepIn slot and Engram buffers are free)
@@ -406,9 +408,10 @@ struct Model::Impl {
                  uint8_t* rk_override = nullptr, uint8_t* rs_override = nullptr, int lin_off = 0);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
                    int lbeg = 0, int lend = 0);
-  void prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs);
+  void prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows = nullptr);
   void prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1, const Sampling* sp1,
-                    int lbeg, int lend, uint64_t* out0, uint64_t* out1);
+                    int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                    int* out_row0 = nullptr, int* out_row1 = nullptr);
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,
                               int lbeg = 0, int lend = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last

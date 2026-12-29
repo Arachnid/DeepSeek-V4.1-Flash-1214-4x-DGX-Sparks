@@ -19,6 +19,7 @@
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 #include "model/spec_batch.h"
 
 namespace model {
@@ -866,6 +867,7 @@ class RingComm final : public dspark::Comm {
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, kRanks * blocks), 256, 0, s>>>(a, recv_);
   }
+  size_t max_gather_bytes() const override { return std::min<size_t>(kBlock, ch_.cap / kRanks); }
   static int draft_ar_bulk_min(bool f32) {
     static int m[3] = {0, 32, 0};  // [0]=init, [1]=ffn(f32) default 32, [2]=attn(bf16) default 0 (fused hc faster)
     if (!m[0]) {
@@ -980,7 +982,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 131072;  // wide64: the one-pass drafter's 80 rows of wq_a + wkv (72 KB)
+  static constexpr uint32_t kBlock = kRanks == 8 ? 524288 : 131072;  // TP=8: 512 KiB for <=48-group phase-batched accept
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -1345,11 +1347,32 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   // pinned staging: the next chunk's prefill() drains before it is written again
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  for (size_t i = 0; i < gs.size(); ++i) {
-    const PfGroup& g = gs[i];
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
-    if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+  if (kRanks == 8 && model::tp8_pf_accept_batch() && gs.size() >= 2) {
+    std::vector<dspark::Draft::PrefillAccGroup> pg(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfGroup& g = gs[i];
+      pg[i] = {sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1, -1};
+    }
+    struct SnapCtx {
+      Model::Impl* self;
+      const std::vector<PfGroup>* gs;
+      int handle;
+    } sctx{this, &gs, handle};
+    sp.draft->accept_prefill_groups(
+        pg.data(), (int)pg.size(), st,
+        [](int i, void* p) {
+          const auto* c = static_cast<const SnapCtx*>(p);
+          const int sn = (*c->gs)[i].snap;
+          if (sn >= 0) c->self->state_snap_spec(c->handle, sn);
+        },
+        &sctx);
+  } else {
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfGroup& g = gs[i];
+      sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                       sp.pf_acc + 2 * i + 1, st);
+      if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+    }
   }
 }
 
@@ -1383,15 +1406,25 @@ void Model::Impl::spec_prefill_accept_pack(const int* units, const int* lens, in
   comm::allgather_multi(ch, &seg, 1, st);
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  int cur_u = -1;
-  for (size_t i = 0; i < gs.size(); ++i) {
-    const PfPairGroup& g = gs[i];
-    if (units[g.seg] != cur_u) {
-      cur_u = units[g.seg];
-      spec_use_slot(cur_u);
+  if (kRanks == 8 && model::tp8_pf_accept_batch() && gs.size() >= 2) {
+    std::vector<dspark::Draft::PrefillAccGroup> pg(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfPairGroup& g = gs[i];
+      pg[i] = {sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1,
+               units[g.seg]};
     }
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
+    sp.draft->accept_prefill_groups(pg.data(), (int)pg.size(), st);
+  } else {
+    int cur_u = -1;
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfPairGroup& g = gs[i];
+      if (units[g.seg] != cur_u) {
+        cur_u = units[g.seg];
+        spec_use_slot(cur_u);
+      }
+      sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                       sp.pf_acc + 2 * i + 1, st);
+    }
   }
   spec_use_slot(cur_unit);
 }

@@ -123,7 +123,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ymoe = dalloc<float>((size_t)kRanks * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)padded * kDim);
   p.ys = dalloc<uint8_t>((size_t)padded * kDim / 32);
-  p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
+  p.gath = dalloc<uint8_t>((size_t)Model::kMaxPackSegs * kRanks * kDim * 2);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
   p.ridx = dalloc<int>((size_t)padded * kTopK);
@@ -2601,7 +2601,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   return n;
 }
 
-void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs) {
+void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs,
+                               int* out_rows) {
   static_assert(Model::kMaxPackSegs <= ops::kInSlots && Model::kMaxPackSegs <= ops::kOutSlots,
                 "kMaxPackSegs must fit in step ring");
   if (nseg < 2 || nseg > Model::kMaxPackSegs) die("model: prefill_pack bad nseg=%d", nseg);
@@ -2720,24 +2721,74 @@ void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, i
   p.sl_pair = false;
   p.e_pos0[set] = -1;
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
-  for (int seg = 0; seg < nseg; ++seg) {
-    if (!sps[seg]) continue;
-    const int g_last = offs[seg] + lens[seg] - 1;
-    const int owner = g_last / p.rq, loc = g_last % p.rq;
-    const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
-    comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
-    const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
+  if (out_rows)
+    for (int seg = 0; seg < nseg; ++seg) out_rows[seg] = 0;
+  int active_segs[Model::kMaxPackSegs], m_head = 0;
+  for (int seg = 0; seg < nseg; ++seg)
+    if (sps[seg]) active_segs[m_head++] = seg;
+  if (kRanks == 8 && model::tp8_pf_pack_head() && m_head >= 2 && p.Q >= m_head) {
+    if (outs && !out_rows) die("model: prefill_pack batched head requires out_rows when outs is non-null");
+    comm::AgSeg ag[Model::kMaxPackSegs];
+    int owners[Model::kMaxPackSegs];
+    for (int j = 0; j < m_head; ++j) {
+      const int seg = active_segs[j];
+      const int g_last = offs[seg] + lens[seg] - 1;
+      const int owner = g_last / p.rq, loc = g_last % p.rq;
+      owners[j] = owner;
+      const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
+      ag[j] = {send_row, reinterpret_cast<bf16*>(p.gath) + (size_t)j * kRanks * kDim, (size_t)kDim * 2};
+    }
+    comm::allgather_multi(ch, ag, m_head, st);
+    for (int j = 0; j < m_head; ++j) {
+      const bf16* src = reinterpret_cast<const bf16*>(p.gath) + ((size_t)j * kRanks + owners[j]) * kDim;
+      CUDA_CHECK(cudaMemcpyAsync(p.y + (size_t)j * kDim, src, (size_t)kDim * 2, cudaMemcpyDeviceToDevice, st));
+    }
     const uint64_t n = n_steps;
     if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
-    const auto& hh = hist_of(units[seg]);
-    const int32_t t = hh[lens[seg] - 1] < 0 ? 129264 : hh[lens[seg] - 1];
-    next_in(n, 1, lens[seg] - 1, &t, *sps[seg]);
+    int hpos[Model::kMaxPackSegs], hunits[Model::kMaxPackSegs], hslots[Model::kMaxPackSegs];
+    int32_t htoks[Model::kMaxPackSegs];
+    const Sampling* hsps[Model::kMaxPackSegs];
+    for (int r = 0; r < m_head; ++r) {
+      const int seg = active_segs[r];
+      const auto& hh = hist_of(units[seg]);
+      htoks[r] = hh[lens[seg] - 1] < 0 ? 129264 : hh[lens[seg] - 1];
+      hpos[r] = lens[seg] - 1;
+      hunits[r] = units[seg];
+      hslots[r] = slots[seg];
+      hsps[r] = sps[seg];
+    }
+    next_in_pack(n, m_head, hpos, htoks, hunits, hslots, hsps);
     ops::step_in(in_h, in_ctr, fb, in_d, st);
-    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    if (head_coded) dsk::gemv_bf16x_norm(p.y, norm_w, kNormEps, m_head, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    else dsk::gemv_bf16_norm(p.y, norm_w, kNormEps, m_head, head, kVocabPart, kDim, logits, nullptr, chead, st);
     run_sample_eager(kDecodeRows);
     n_steps = n + 1;
-    if (outs) outs[seg] = n;
+    for (int j = 0; j < m_head; ++j) {
+      const int seg = active_segs[j];
+      if (outs) outs[seg] = n;
+      if (out_rows) out_rows[seg] = j;
+    }
+  } else {
+    for (int seg = 0; seg < nseg; ++seg) {
+      if (!sps[seg]) continue;
+      const int g_last = offs[seg] + lens[seg] - 1;
+      const int owner = g_last / p.rq, loc = g_last % p.rq;
+      const bf16* send_row = (rank == owner) ? (p.yraw + (size_t)loc * kDim) : (last39 ? p.sub : p.yraw);
+      comm::allgather(ch, send_row, p.gath, (size_t)kDim * 2, st);
+      const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)owner * kDim;
+      const uint64_t n = n_steps;
+      if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
+      const auto& hh = hist_of(units[seg]);
+      const int32_t t = hh[lens[seg] - 1] < 0 ? 129264 : hh[lens[seg] - 1];
+      next_in(n, 1, lens[seg] - 1, &t, *sps[seg]);
+      ops::step_in(in_h, in_ctr, fb, in_d, st);
+      if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+      else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+      run_sample_eager(kDecodeRows);
+      n_steps = n + 1;
+      if (outs) outs[seg] = n;
+      if (out_rows) out_rows[seg] = 0;
+    }
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
   if (spec) spec_prefill_accept_pack(units, lens, nseg);
@@ -2745,12 +2796,16 @@ void Model::Impl::prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, i
 }
 
 void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1,
-                               const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1) {
+                               const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                               int* out_row0, int* out_row1) {
   const Model::PackSeg segs[2] = {{s0, M0, h0, sp0}, {s1, M1, h1, sp1}};
   uint64_t outs[2] = {~0ull, ~0ull};
-  prefill_pack(segs, 2, lbeg, lend, outs);
+  int rows[2] = {0, 0};
+  prefill_pack(segs, 2, lbeg, lend, outs, (out_row0 || out_row1) ? rows : nullptr);
   if (out0) *out0 = outs[0];
   if (out1) *out1 = outs[1];
+  if (out_row0) *out_row0 = rows[0];
+  if (out_row1) *out_row1 = rows[1];
 }
 
 uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snap_pos,
@@ -2904,12 +2959,13 @@ uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std:
 }
 
 void Model::prefill_pair(int slot0, int M0, int handle0, const Sampling* sp0, int slot1, int M1, int handle1,
-                         const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1) {
-  d_->prefill_pair(slot0, M0, handle0, sp0, slot1, M1, handle1, sp1, lbeg, lend, out0, out1);
+                         const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                         int* out_row0, int* out_row1) {
+  d_->prefill_pair(slot0, M0, handle0, sp0, slot1, M1, handle1, sp1, lbeg, lend, out0, out1, out_row0, out_row1);
 }
 
-void Model::prefill_pack(const PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs) {
-  d_->prefill_pack(segs, nseg, lbeg, lend, outs);
+void Model::prefill_pack(const PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows) {
+  d_->prefill_pack(segs, nseg, lbeg, lend, outs, out_rows);
 }
 
 uint64_t Model::prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,

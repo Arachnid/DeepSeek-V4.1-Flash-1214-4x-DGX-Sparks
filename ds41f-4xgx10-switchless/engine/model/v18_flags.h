@@ -332,6 +332,30 @@ inline bool tp8_unfused_r5() {
   return on;
 }
 
+// TP=8 v23 Bet 1: post-v22 causal forced-R calibrated S=1..4 step-cost table (accounts for UNFUSED_R5 R=5..8 drop
+// and R=8->9 cliff; respects V17/V18/V19/V20/UNFUSED_R5 rollbacks).
+inline bool tp8_cost_v23() {
+  static const bool on = [] {
+    if (!tp8_cost_v20() || !tp8_unfused_r5()) return false;
+    return tp8_v18_knob("DSGB10_TP8_COST_V23", true);
+  }();
+  return on;
+}
+
+// TP=8 v23 Bet 3A: phase-batched spec_prefill_accept / spec_prefill_accept_pack (exact 8-row GEMV kernels,
+// collapses 32..88 RDMA all_gathers -> 2 per <=48-group chunk while keeping DSpark KV 0-bit identical).
+inline bool tp8_pf_accept_batch() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_ACCEPT_BATCH", true);
+  return on;
+}
+
+// TP=8 v23 Bet 3B: batched prefill_pack terminal head (1 allgather_multi + 1 m_head-row gemv_bf16x_norm +
+// 1 m_head-row sample instead of nseg serial 105 MB head reads; 0-bit identical).
+inline bool tp8_pf_pack_head() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_PACK_HEAD", true);
+  return on;
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -361,7 +385,7 @@ inline uint32_t v18_config_flags() {
   // bit 12 reserved (0; HQ_EF cp.async L2::cache_hint rejected on sm_121a)
   if (tp8_pair_cost_v18()) f |= (1u << 13);
   if (tp8_ar_wide_v18()) f |= (1u << 14);
-  // bit 15 reserved (0; DMR top24+lo8 codec reverted after live benchmark)
+  if (tp8_cost_v23()) f |= (1u << 15);
   if (tp8_pf_m16()) f |= (1u << 16);
   // bit 17 reserved (0; TOP8 nucleus switcher reverted after live benchmark)
   const char* mpkt = std::getenv("DSGB10_MARKOV_PKT");
@@ -369,14 +393,14 @@ inline uint32_t v18_config_flags() {
   if (tp8_cost_v19()) f |= (1u << 19);
   f |= (1u << 20);  // v19 build marker: unconditional prefill p_vote collective agreement
   if (tp8_pf_ab_2k()) f |= (1u << 21);
-  // bit 22 reserved (0; PF_ATTN_PREJOIN reverted after -2.2% 64K/195K prefill regression)
+  if (tp8_pf_pack_head()) f |= (1u << 22);
   if (tp8_cost_v20()) f |= (1u << 23);
   if (tp8_gumbel_v20()) f |= (1u << 24);
   if (tp8_pf_pair127()) f |= (1u << 25);
   if (tp8_pf_unfuse_2k()) f |= (1u << 26);
   if (tp8_moe9_m1()) f |= (1u << 27);
   if (tp8_pf_toa_a2a()) f |= (1u << 28);
-  // bit 29 reserved (0; PF_M16_MAX > 128 killed by Probe 5 — m16 re-reads weights above M=128)
+  if (tp8_pf_accept_batch()) f |= (1u << 29);
   if (tp8_pf_pack4()) f |= (1u << 30);
   if (tp8_unfused_r5()) f |= (1u << 31);
   return f;

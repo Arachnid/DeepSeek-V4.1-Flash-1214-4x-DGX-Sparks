@@ -164,8 +164,9 @@ model::Ctl to_ctl(const Cmd& c);
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
 uint64_t run_prefill(model::Model& m, const Cmd& c);
-void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1);
-void run_prefill_pack(model::Model& m, const Cmd& c, uint64_t* outs);
+void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1,
+                      int* out_row0 = nullptr, int* out_row1 = nullptr);
+void run_prefill_pack(model::Model& m, const Cmd& c, uint64_t* outs, int* out_rows = nullptr);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
 
