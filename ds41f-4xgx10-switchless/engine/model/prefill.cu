@@ -1741,12 +1741,19 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
     }
     return false;
   }
-  // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st.
+  // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st,
+  // or for TP=8 small-M (M < 64) run gate+router first and merge ag_y+ag_r into one 4-segment collective.
   if (prof) pev_rec(5, st);
-  cs_after(p, st, 0);
-  const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
-                               {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
-  comm::allgather_multi(ch, ag_y, 2, p.cs, kRsBlocks);
+  static const bool pf_sh_ov =
+      std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
+  const bool merge_ag_yr = (kRanks == 8 && model::tp8_pf_small_opt() && M < 64);
+  const bool run_sh_ov = pf_sh_ov && !do_last39 && !merge_ag_yr;
+  if (!merge_ag_yr) {
+    cs_after(p, st, 0);
+    const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+                                 {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
+    comm::allgather_multi(ch, ag_y, 2, p.cs, kRsBlocks);
+  }
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
     const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
@@ -1770,19 +1777,24 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
                          p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }
-  rs_join(p, st);
-  static const bool pf_sh_ov =
-      std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
-  const bool run_sh_ov = pf_sh_ov && !do_last39;
-  if (run_sh_ov) {
-    // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
-    mc.phases = 2;
-    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);
+  if (merge_ag_yr) {
+    const comm::AgSeg ag_yr[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+                                  {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
+                                  {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+                                  {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+    comm::allgather_multi(ch, ag_yr, 4, st, kRsBlocks);
+  } else {
+    rs_join(p, st);
+    if (run_sh_ov) {
+      // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
+      mc.phases = 2;
+      dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);
+    }
+    // gather the small router outputs (ridx, rwts)
+    const comm::AgSeg ag_r[2] = {{p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+                                 {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+    comm::allgather_multi(ch, ag_r, 2, st);
   }
-  // gather the small router outputs (ridx, rwts)
-  const comm::AgSeg ag_r[2] = {{p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
-                               {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
-  comm::allgather_multi(ch, ag_r, 2, st);
   if (prof) pev_rec(6, st);
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
@@ -1857,12 +1869,18 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
     if (g < 1 || kDim % g != 0 || (kDim / g) % 128 != 0) g = kColGroups;
     return g;
   }();
+  bool rs_fused_bf16 = false;
   if (dmr) {
     // Already completed Direct-MR banded W2 + RS directly into BF16 p.sub!
   } else if (pf_sm && fuses && !p24a && M <= 256) {
     mc.phases = 8 | 16, mc.col0 = 0, mc.cols = kDim;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, ymoe_use, st, mc);
-    comm::reduce_scatter_rows_f32(ch, ymoe_use, kDim, ysum_use, kDim, Q, kDim, st, kCombRsBlocks);
+    if (kRanks == 8 && model::tp8_pf_small_opt()) {
+      comm::reduce_scatter_rows_f32_bf16(ch, ymoe_use, kDim, p.sub, kDim, Q, kDim, st, kCombRsBlocks, n);
+      rs_fused_bf16 = true;
+    } else {
+      comm::reduce_scatter_rows_f32(ch, ymoe_use, kDim, ysum_use, kDim, Q, kDim, st, kCombRsBlocks);
+    }
   } else {
     const int ng = (p24a && (kDim / pf_cgroups) % 256 != 0) ? kColGroups : pf_cgroups;
     const int gcols = kDim / ng;
@@ -1880,7 +1898,7 @@ bool Model::Impl::ffn_p(int L, int M, const int* bos_rows, int n_bos, bool allow
   }
   if (prof) pev_rec(8, st);
   if (n == 0) return false;
-  if (fuses) ops::f32_to_bf16(ysum_use, p.sub, n * kDim, st);
+  if (fuses && !rs_fused_bf16) ops::f32_to_bf16(ysum_use, p.sub, n * kDim, st);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
@@ -2455,7 +2473,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   const bool last_slice = (l1 == L_max);
   if (!last_slice && sp) die("model: prefill intermediate slice [%d, %d) cannot sample", l0, l1);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
-  kv_ensure(cur_slot, a + kRanks * q_rows(M));  // the all-gathers write whole parts per rank
+  const int Q_eff = (kRanks == 8 && model::tp8_pf_small_opt()) ? q_rows_small(M) : q_rows(M);
+  kv_ensure(cur_slot, a + kRanks * Q_eff);  // the all-gathers write whole parts per rank
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
   int set = -1;
   std::vector<std::pair<int, uint8_t*>> snaps;
@@ -2473,7 +2492,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (s <= a || s > a + M || s < kSnapRows) die("model: snapshot at %d outside (%d, %d]", s, a, a + M);
       if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
     }
-    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.rq = Q_eff, p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     // Use the common command, never the rank-local subset with allocated buffers.
     if (p.swa_boundary) p.swa = SwaGather::plan(a, M, p.rq, snap_pos, pf_ab_ragged());
     if (!last_slice) {
@@ -2497,7 +2516,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     }
     set = p.sl_set;
     snaps = p.sl_snaps;
-    p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+    p.rq = Q_eff, p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
     p.a_cur = a;
     p.sl_next_L = l1;
   }

@@ -19,6 +19,14 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // Arrays of every row have kRanks*q rows, rank r's at row r q, so that all-gathers fill them in place; the
 // rows past M are padding.
 inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
+// TP=8 v24 Bet 1B: 2-aligned per-rank rows for M < 64 (toa, local_pair, SwaGather, index_stride, plan.ab all inactive;
+// every collective segment stays 16-byte aligned while cutting 2x-4x dead padded rows from small-M RDMA).
+inline int q_rows_small(int M) {
+  if constexpr (kRanks == 8) {
+    if (M > 0 && M < 64) return ((M + kRanks - 1) / kRanks + 1) & ~1;
+  }
+  return q_rows(M);
+}
 
 // In TOA, queries read this owner's keys and at most kWindow-1 preceding rows.
 // Replicate each owner's tail for those reads and the full ring writeback.

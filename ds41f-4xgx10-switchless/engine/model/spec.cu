@@ -1341,9 +1341,31 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   }
   Spec& sp = *spec;
   int C;
-  const auto gs = pf_groups(a, M, pf->rq, snaps, C);
+  const auto gs_raw = pf_groups(a, M, pf->rq, snaps, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
+  // TP=8 v24 Bet 1B: when q_rows_small shrinks pf->rq < kMaxAcc (2, 4, 6) with no interior snapshots and M <= kSpecPfRows,
+  // all M rows sit contiguously at sp.pf_mh[0..M) (rank r wrote rows [r*C, min(M, (r+1)*C)) at offset r*C).
+  // Coalesce into ceil(M/8) full 8-row groups matching v23's group count and DSpark KV trajectory identically.
+  std::vector<PfGroup> gs_coal;
+  bool use_coal = false;
+  if constexpr (kRanks == 8) {
+    if (model::tp8_pf_small_opt() && pf->rq < dspark::kMaxAcc && C == pf->rq && M <= kSpecPfRows && gs_raw.size() > 1) {
+      bool has_interior = false;
+      for (int s : snaps)
+        if (s > a && s < a + M) has_interior = true;
+      if (!has_interior) {
+        const int end_snap = gs_raw.back().snap;
+        for (int off = 0; off < M; off += dspark::kMaxAcc) {
+          const int cnt = std::min(dspark::kMaxAcc, M - off);
+          gs_coal.push_back({a + off, cnt, 0, off, -1});
+        }
+        gs_coal.back().snap = end_snap;
+        use_coal = true;
+      }
+    }
+  }
+  const auto& gs = use_coal ? gs_coal : gs_raw;
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   // pinned staging: the next chunk's prefill() drains before it is written again
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));

@@ -356,6 +356,14 @@ inline bool tp8_pf_pack_head() {
   return on;
 }
 
+// TP=8 v24 Bet 1: small-M prefill cleanup (2-aligned q_rows_small for M<64 with contiguous spec_prefill_accept
+// group coalescing, merged FFN ag_y+ag_r for M<64, and fused reduce_scatter_rows_f32_bf16 for M<=256;
+// 100% 0-bit identical).
+inline bool tp8_pf_small_opt() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_SMALL_OPT", true);
+  return on;
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -382,7 +390,7 @@ inline uint32_t v18_config_flags() {
   if (tp8_cost_v18()) f |= (1u << 9);
   if (pf_dmr_discard()) f |= (1u << 10);
   if (tp8_dmr_ef5()) f |= (1u << 11);
-  // bit 12 reserved (0; HQ_EF cp.async L2::cache_hint rejected on sm_121a)
+  if (tp8_pf_small_opt()) f |= (1u << 12);
   if (tp8_pair_cost_v18()) f |= (1u << 13);
   if (tp8_ar_wide_v18()) f |= (1u << 14);
   if (tp8_cost_v23()) f |= (1u << 15);

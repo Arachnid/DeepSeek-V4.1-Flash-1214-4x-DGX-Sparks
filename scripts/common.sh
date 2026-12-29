@@ -759,7 +759,8 @@ build_service_env() {
                 DSGB10_TP8_PF_UNFUSE_2K DSGB10_TP8_MOE9_M1 \
                 DSGB10_TP8_PF_TOA_A2A DSGB10_TP8_PF_PACK4 DSGB10_TP8_PF_BURST_US \
                 DSGB10_TP8_POLL_GATE DSGB10_TP8_UNFUSED_R5 \
-                DSGB10_TP8_COST_V23 DSGB10_TP8_PF_ACCEPT_BATCH DSGB10_TP8_PF_PACK_HEAD; do
+                DSGB10_TP8_COST_V23 DSGB10_TP8_PF_ACCEPT_BATCH DSGB10_TP8_PF_PACK_HEAD \
+                DSGB10_TP8_PF_SMALL_OPT; do
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
   else
