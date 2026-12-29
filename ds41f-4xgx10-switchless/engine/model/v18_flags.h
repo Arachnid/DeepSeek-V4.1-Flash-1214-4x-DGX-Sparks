@@ -274,6 +274,27 @@ inline bool tp8_cost_v19() {
   return on;
 }
 
+// TP=8 v20: ungate AB_FFN + grouped_pq down to M>=2048 (active above moe_prefill_fuses cutoff: M=3641..4095, Qh>=128, n>=256).
+inline bool tp8_pf_ab_2k() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_AB_2K", true);
+  return on;
+}
+
+// TP=8 v20: Phase 1C causal forced-R calibrated S=1..4 step-cost table (respects V17/V18/V19 rollbacks).
+inline bool tp8_cost_v20() {
+  static const bool on = [] {
+    if (!tp8_cost_v19()) return false;
+    return tp8_v18_knob("DSGB10_TP8_COST_V20", true);
+  }();
+  return on;
+}
+
+// TP=8 v20: DERISKED v2 refitted kGumbelMlpP95Tp8 (T>=0.8, top_p<1, f[8]=p_1).
+inline bool tp8_gumbel_v20() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_GUMBEL_V20", true);
+  return on;
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -310,6 +331,10 @@ inline uint32_t v18_config_flags() {
   if (mpkt && std::atoi(mpkt) != 0) f |= (1u << 18);
   if (tp8_cost_v19()) f |= (1u << 19);
   f |= (1u << 20);  // v19 build marker: unconditional prefill p_vote collective agreement
+  if (tp8_pf_ab_2k()) f |= (1u << 21);
+  // bit 22 reserved (0; PF_ATTN_PREJOIN reverted after -2.2% 64K/195K prefill regression)
+  if (tp8_cost_v20()) f |= (1u << 23);
+  if (tp8_gumbel_v20()) f |= (1u << 24);
   return f;
 }
 

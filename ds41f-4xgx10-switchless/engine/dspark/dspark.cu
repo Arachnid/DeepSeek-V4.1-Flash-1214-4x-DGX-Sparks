@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include "dspark/dspark.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 
 #include <string>
 #include <type_traits>
@@ -1185,7 +1186,7 @@ __device__ __forceinline__ float apply_cf_res(float lg, int j, float gm, float g
 
 __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const Cand2& gc, int d_tok, float gap_12,
                                                   float neg_log_z, float prev_non_mode, const NoiseSamp& sp, int pos,
-                                                  const GumbelMlpW& W) {
+                                                  const GumbelMlpW& W, bool use_f8 = false, bool use_guard = true) {
   const float gd = nz_gumbel(sp.seed, pos, d_tok);
   const bool is_mode = (d_tok == gc.id1);
   const float m_minus_vd = is_mode ? 0.f : fmaxf(0.f, gc.v1 - gc.v2);
@@ -1200,7 +1201,7 @@ __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const C
   }
   const float clamped = fminf(8.f, fmaxf(-8.f, __fadd_rn(lg_clean, gd)));
   const float race = fmaxf(-16.f, -expf(-clamped));
-  const float f[12] = {lg_clean, gd, gap_12, m_minus_vd, rk, neg_log_z, a_mass, m1, 0.f, prev_non_mode,
+  const float f[12] = {lg_clean, gd, gap_12, m_minus_vd, rk, neg_log_z, a_mass, m1, use_f8 ? z_inv : 0.f, prev_non_mode,
                        (float)(j + 1), race};
   float xn[12];
 #pragma unroll
@@ -1215,7 +1216,7 @@ __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const C
     res = __fmaf_rn(W.w2[k], h, res);
   }
   // Protect high-confidence code & long-context spans (singleton nucleus at top_p < 1) from negative prose-mean bias.
-  if (sp.top_p < 1.f && (lg_clean > 1.0f || gap_12 > 3.0f) && res < 0.f) res = 0.f;
+  if (use_guard && sp.top_p < 1.f && (lg_clean > 1.0f || gap_12 > 3.0f) && res < 0.f) res = 0.f;
   return __fadd_rn(lg_clean, res);
 }
 
@@ -1224,7 +1225,7 @@ __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const C
 __global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gcand, const int* ids, float* conf,
                               int dbg, float* rawout, float tail_a, float tail_b, const NoiseSamp* nz,
                               const NoiseSamp* samp, const int* start, int gumbel_mlp_on, CoupleTd ctd, float ca,
-                              float cb, CfRes res) {
+                              float cb, CfRes res, int gumbel_v20) {
   pdl_trigger();
   pdl_wait();
   if (threadIdx.x) return;
@@ -1297,8 +1298,12 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gc
       else lg = __fmaf_rn(ca, lg, cb);
     } else if (use_gmlp) {
       const int d_tok = ids[1 + j];
-      const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
-      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W);
+      const bool use_v20_p95 = (kRanks == 8) && gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
+      const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10
+                            : use_v20_p95          ? kGumbelMlpP95Tp8
+                                                   : kGumbelMlpP95;
+      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W,
+                            use_v20_p95, !use_v20_p95);
       prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
     }
     prev_gap = gap;
@@ -1364,7 +1369,7 @@ __global__ void __launch_bounds__(1024) cf_scan_batch_kernel(const float* dl, in
 __global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* w, const Cand2* bgcand,
                                     const int* bids, float* bconf, const int* ent, float tail_a, float tail_b,
                                     const NoiseSamp* nz, const NoiseSamp* samp, const int* start, int gumbel_mlp_on,
-                                    CoupleTd ctd, float ca, float cb, CfRes res) {
+                                    CoupleTd ctd, float ca, float cb, CfRes res, int gumbel_v20) {
   pdl_trigger();
   pdl_wait();
   if (threadIdx.x) return;
@@ -1434,8 +1439,12 @@ __global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* 
       else lg = __fmaf_rn(ca, lg, cb);
     } else if (use_gmlp) {
       const int d_tok = eids[1 + j];
-      const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
-      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W);
+      const bool use_v20_p95 = (kRanks == 8) && gumbel_v20 && (gsp.temperature >= 0.8f) && (gsp.top_p < 0.999f);
+      const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10
+                            : use_v20_p95          ? kGumbelMlpP95Tp8
+                                                   : kGumbelMlpP95;
+      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W,
+                            use_v20_p95, !use_v20_p95);
       prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
     }
     prev_gap = gap;
@@ -2208,7 +2217,8 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     launch(cf_mlp_kernel, dim3(1), dim3(32), 0, s, true, (const float*)cf_grec_, (const float*)cf_w_,
            (const Cand2*)b.gcand, (const int*)ids_, conf_, cf_dbg_, cf_raw_, cf_tail_[0], cf_tail_[1],
            (cpl_cf_on_ || cf_res_.on || cpl_) ? cpl_ : nullptr, samp_, (const int*)b.start, cf_gmlp, cpl_td_,
-           cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_);
+           cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_,
+           model::tp8_gumbel_v20() ? 1 : 0);
   }
   comm_->prefetch_join(s);
 }
@@ -2529,7 +2539,8 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
     launch(cf_mlp_batch_kernel, dim3(p.n), dim3(32), 0, s, true, (const float*)b.bcf_grec, p.n, (const float*)cf_w_,
            (const Cand2*)b.bgcand, (const int*)b.bids, b.bconf, p.ent, cf_tail_[0], cf_tail_[1],
            (cpl_cf_on_ || cf_res_.on || cpl_) ? cpl_ : nullptr, samp_, (const int*)b.bstart, cf_gmlp, cpl_td_,
-           cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_);
+           cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_,
+           model::tp8_gumbel_v20() ? 1 : 0);
   }
   comm_->prefetch_join(s);
 }

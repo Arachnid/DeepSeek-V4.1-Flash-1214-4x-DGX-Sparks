@@ -904,7 +904,8 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
 
   PfWoPlan plan;
   const bool toa_enc = p_toa && L < 20 && win_lo < 0 && !is_pair;
-  const bool m_ok = M >= 8192 || (pf_ab_4k() && toa_enc && M >= 4096);
+  const bool m_ok = M >= 8192 || (pf_ab_4k() && toa_enc &&
+                                  (M >= 4096 || (kRanks == 8 && model::tp8_pf_ab_2k() && M >= 2048)));
   const bool ragged_ok = pf_ab_ragged() && M <= kRanks * Q && (kRanks * Q - M) < (Q / 2);
   plan.ab = ab_on && dmr_on && m_ok && (M == kRanks * Q || ragged_ok) && (Q % 2) == 0 && !dsk::moe_prefill_fuses(M) &&
             (size_t)kRanks * Q * 256 * 4 <= ch_cap;
@@ -912,10 +913,11 @@ static PfWoPlan resolve_pf_wo_plan(bool p_toa, int L, int win_lo, int M, int Q, 
   // Ragged chunks pack oq_all/p.oq by rank-local stride n while p.part uses stride Q.
   const bool can_toa_wo = toa_enc && !has_wp && pf_attn64 && Q * kRanks <= cap && n > Q / 2;
   if (!can_toa_wo) return plan;
+  const int min_qh = (kRanks == 8 && model::tp8_pf_ab_2k()) ? 128 : 256;
   if (ab_wo_env && M == kRanks * Q && n == Q) {
     plan.legacy_wo = true;
     plan.k0 = 0;
-  } else if (pf_woa_fp8 && pf_woa_pq && pf_sum4_fuse && (Q / 2) >= 256 && pf_ab_wo_k0() >= 0) {
+  } else if (pf_woa_fp8 && pf_woa_pq && pf_sum4_fuse && n >= 256 && (Q / 2) >= min_qh && pf_ab_wo_k0() >= 0) {
     plan.grouped_pq = true;
     plan.k0 = pf_ab_wo_k0();
   } else if (ab_wob3_env && pf_sum4_fuse && (Q / 2) >= 256 && M == kRanks * Q && n == Q) {
@@ -2158,14 +2160,36 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
     const LayerW& w = lw[L];
     const bool next_is_engram = L + 1 < kLayers && engram_layer(L + 1) && store;
     const int nL = L + 1 < kLayers && !next_is_engram ? L + 1 : -1;
-    // Overlap sh_w2(C0) + sh(C1) (~3.4 ms) (+ C0 Engram wait/AG on L00/L13) on p.cs behind 20 ms up2x on st!
+    // Overlap sh_w2(C0) + sh(C1) (~3.4 ms) (+ C0 Engram wait/AG on L00/L13) on p.cs behind up2x on st!
+    // On TP=8, issue RDMA Engram pre-AG BEFORE sh_w2+sh1 on p.cs so the network transfer runs concurrently
+    // with 48-SM up2x instead of queueing behind GPU-contended shared-expert GEMMs.
     cs_after(p, st, 0);
-    dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
-    if (next_is_engram) {
-      const int ne = engram_index(L + 1);
-      ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
-      comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
-      p.e_ag_prepped = L + 1;
+    if constexpr (kRanks == 8) {
+      if (model::tp8_v18_on()) {
+        if (next_is_engram) {
+          const int ne = engram_index(L + 1);
+          ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
+          comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
+          p.e_ag_prepped = L + 1;
+        }
+        dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
+      } else {
+        dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
+        if (next_is_engram) {
+          const int ne = engram_index(L + 1);
+          ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
+          comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
+          p.e_ag_prepped = L + 1;
+        }
+      }
+    } else {
+      dsk::moe_prefill_paired_shared_part(yq0, ys0, M0, M1, 3, kExperts, w.moe, p.moe_ws, p.cs);
+      if (next_is_engram) {
+        const int ne = engram_index(L + 1);
+        ops::wait_seq(&p.e_done[2 * set0 + ne], &p.e_wait[2 * set0 + ne], p.cs);
+        comm::allgather(ch, p.e_send[set0][ne], p.e_gath, p.e_seg[set0][ne], p.cs);
+        p.e_ag_prepped = L + 1;
+      }
     }
     dsk::moe_prefill_paired_up(yq0, ys0, M0, M1, ridx0, rwts0, kExperts, w.moe, p.moe_ws, st, nullptr, hq_perm0,
                                true, true);

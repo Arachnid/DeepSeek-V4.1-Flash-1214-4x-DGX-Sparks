@@ -249,6 +249,26 @@ inline constexpr uint32_t kBatchCostUsTp8V19Low[3][kBatchCostBuckets] = {
      40000, 45000, 50000, 56800, 58675, 65675, 73175, 91300},
 };
 
+// TP=8 v20 S=1..4 causal forced-R calibrated refit: measured via selection-bias-free uniform random R
+// truncation across S=1..4 on live 8x GB10. Preserves real hardware wave cliffs (R=4->5, R=7->8) and sweet
+// spots (R=7, R=9) while fixing V18's -0.85..-1.55 ms under-pricing at S=3..4 R=3..9 and fake R=9->10 cliff.
+// S=5..16 remain identical to kBatchCostUsTp8V18.
+inline constexpr uint32_t kBatchCostUsTp8V20Low[5][kBatchCostBuckets] = {
+    {0},
+    // S = 1 (causal: R1:12.35 R2:14.20 R3:16.06 R4:17.48 R5:19.58 R6:21.18 ms)
+    {0, 12350, 14200, 16050, 17500, 19600, 21200, 21850, 23600, 24950, 26300, 27650, 29000, 30350, 31700, 33050, 34400,
+     39500, 44500, 49500, 56000, 58000, 65000, 72500, 77500},
+    // S = 2 (causal: R2:14.98 R3:17.00 R4:18.54 R5:20.95 R6:22.13 R7:22.83 R8:25.02 R9:25.24 R10:26.65 ms)
+    {0, 12500, 14980, 17000, 18540, 20950, 22130, 22830, 25020, 25240, 26650, 28050, 29450, 30850, 32250, 33650, 35050,
+     40000, 45000, 50000, 56800, 58675, 65675, 73175, 78175},
+    // S = 3 (causal: R3:17.83 R4:19.23 R5:22.15 R6:23.48 R7:24.13 R8:26.26 R9:26.97 R10:27.63 R11:29.13 R12:30.62 R13:32.30 R14:32.93 R15:33.35 ms)
+    {0, 12600, 14720, 17830, 19230, 22150, 23480, 24130, 26260, 26970, 27630, 29130, 30620, 32300, 32930, 33350, 34800,
+     40400, 45500, 50500, 57500, 59325, 66325, 73825, 78825},
+    // S = 4 (causal: R4:20.05 R5:22.43 R6:24.26 R7:24.71 R8:27.08 R9:27.74 R10:28.85 R11:30.07 R12:31.37 R13:31.99 R14:33.41 R15:34.78 R16:35.34 Rb20:40.30 ms)
+    {0, 12600, 14560, 17390, 20050, 22430, 24260, 24710, 27080, 27740, 28850, 30070, 31370, 31990, 33410, 34780, 35340,
+     40300, 45400, 50400, 57600, 60000, 67000, 74500, 79500},
+};
+
 inline bool batch_tp8_cost_on() {
   static const bool on = [] {
     if constexpr (comm::kRanks != 8) return false;
@@ -261,6 +281,7 @@ inline bool batch_tp8_cost_on() {
 inline const uint32_t* batch_cost_row(int S) {
   const int sc = S < 1 ? 1 : (S > ops::kMaxSess ? ops::kMaxSess : S);
   if (!batch_tp8_cost_on()) return kBatchCostUsV7[sc];
+  if (sc <= 4 && tp8_cost_v20()) return kBatchCostUsTp8V20Low[sc];
   if (sc <= 2 && tp8_cost_v19()) return kBatchCostUsTp8V19Low[sc];
   if (tp8_cost_v18()) return kBatchCostUsTp8V18[sc];
   return tp8_cost_v17() ? kBatchCostUsTp8V17[sc] : kBatchCostUsTp8[sc];
