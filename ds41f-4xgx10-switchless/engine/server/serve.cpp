@@ -47,6 +47,7 @@
 // their sessions as before the stop.
 #include "dspark/dspark.h"
 #include "model/batch_cost.h"
+#include "model/v18_flags.h"
 #include "server/serve.h"
 #include "server/copy.h"
 #include "server/weave.h"
@@ -230,6 +231,17 @@ class Io {
     for (const Event& e : ev_)
       if (!e.release && !e.rq.conn->dead) return &e.rq;
     return nullptr;
+  }
+  bool wait_submit_us(int timeout_us) {
+    std::unique_lock<std::mutex> l(mu_);
+    auto has = [&] {
+      for (const Event& e : ev_)
+        if (!e.release && !e.rq.conn->dead) return true;
+      return false;
+    };
+    if (has()) return true;
+    if (timeout_us <= 0) return false;
+    return cv_.wait_for(l, std::chrono::microseconds(timeout_us), has);
   }
   void send(const ConnP& c, std::vector<char> f) {
     if (c->dead) return;
@@ -1208,6 +1220,16 @@ class Server {
       reads_.erase(it);
       return;
     }
+    if (tp8_pf_pair127_on() && rot_.empty() &&
+        weave::can_interleave(o_.weave_ms, o_.ced, it->owns_images)) {
+      for (auto r = reads_.begin(); r != reads_.end(); ++r)
+        if (r != it && pair_eligible(*r)) return;  // weave() pairs or runs shortest-first without long-read jump
+      if (pair_eligible(*it)) {
+        const int cus = pf_coalesce_us();
+        if (cus > 0 && !io_.next_submit()) io_.wait_submit_us(cus);
+        if (io_has_cold_pair_partner(it->n)) return;
+      }
+    }
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
     const bool had_decoders = !rot_.empty();
     const bool did_prefill = it->n - it->q > o_.small_rows;
@@ -1346,12 +1368,16 @@ class Server {
       if (chunk(*it, has_decoders)) settle(it);
       return;
     }
-    if (has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
-        rot_.size() >= 1 && rot_.size() <= 14) {
+    const bool can_cold_pair =
+        !has_decoders && tp8_pf_pair127_on() && weave::can_interleave(o_.weave_ms, o_.ced, false) && reads_.size() >= 2;
+    const bool can_active_pair =
+        has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
+        rot_.size() >= 1 && rot_.size() <= 14;
+    if (can_cold_pair || can_active_pair) {
       const auto it1 = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
       if (pair_eligible(*it1)) {
         const auto it2 = pick_second_for_pair(it1);
-        if (it2 != reads_.end() && pair_schedule_ok(it1->n + it2->n, (int)rot_.size())) {
+        if (it2 != reads_.end() && (can_cold_pair || pair_schedule_ok(it1->n + it2->n, (int)rot_.size()))) {
           it1->picked = ++ws_.picks;
           it2->picked = ++ws_.picks;
           owner_ = SliceOwner{};
@@ -1661,9 +1687,38 @@ class Server {
     return kTable[rbin][lbin];
   }
 
+  static bool tp8_pf_pair127_on() {
+    if constexpr (model::kRanks != 8) return false;
+    return model::tp8_pf_pair127() && model::pf_segment() == 2;
+  }
+
+  static int pair_max_seg() { return tp8_pf_pair127_on() ? 127 : 63; }
+
+  static int pf_coalesce_us() {
+    static const int v = [] {
+      const char* s = std::getenv("DSGB10_TP8_PF_COALESCE_US");
+      if (!s || !*s) return 0;
+      const int n = std::atoi(s);
+      return n < 0 ? 0 : (n > 5000 ? 5000 : n);
+    }();
+    return v;
+  }
+
+  bool io_has_cold_pair_partner(int first_n) const {
+    const Request* next = io_.next_submit();
+    if (!next) return false;
+    if (Io::cancelled(*next) || flying_.count(next->h.session_id)) return false;
+    const int n = (int)next->prompt.size();
+    if (n < 9 || n > pair_max_seg() || n <= o_.small_rows || !next->spans.empty()) return false;
+    if ((n >= 64) != (first_n >= 64)) return false;
+    if (o_.snap_every > 0 && n >= o_.snap_every) return false;
+    return can_start(*next);
+  }
+
   bool pair_eligible(const Read& r) const {
-    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > 63 || r.n <= o_.small_rows) return false;
-    if (r.n > active_chunk_rows(true)) return false;
+    const int lim = pair_max_seg();
+    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > lim || r.n <= o_.small_rows) return false;
+    if (r.n > active_chunk_rows(!rot_.empty())) return false;
     if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
     if (o_.snap_every > 0 && r.n >= o_.snap_every) return false;
     return !Io::cancelled(r.f.rq);
@@ -1672,24 +1727,41 @@ class Server {
   std::list<Read>::iterator pick_second_for_pair(std::list<Read>::iterator it1) {
     const uint64_t no = ws_.picks + 2;
     const bool waited = (no % weave::kWaitedEvery) == 0;
+    const bool toa1 = it1->n >= 64;
+    const int cap = std::max(o_.prefill_rows, kReplay);
+    const int max_m = std::min(2 * pair_max_seg(), cap);
+    auto pair_ok = [&](const Read& r) {
+      if (!pair_eligible(r) || (r.n >= 64) != toa1) return false;
+      if (r.slot == it1->slot || r.f.rq.h.session_id == it1->f.rq.h.session_id) return false;
+      const int tot = it1->n + r.n;
+      if (tot > max_m) return false;
+      if (toa1) {
+        const int qr = ((tot + model::kRanks - 1) / model::kRanks + 7) & ~7;
+        if (model::kRanks * qr > cap) return false;
+      }
+      return true;
+    };
+    if (waited) {
+      // Preserve weave fairness (kWaitedEvery): never let a short pair consume a reserved turn
+      // belonging to a longer or opposite-bucket read.
+      auto old = reads_.end();
+      for (auto it = reads_.begin(); it != reads_.end(); ++it)
+        if (it != it1 && (old == reads_.end() || it->picked < old->picked)) old = it;
+      return (old != reads_.end() && pair_ok(*old)) ? old : reads_.end();
+    }
     auto best = reads_.end();
     for (auto it = reads_.begin(); it != reads_.end(); ++it) {
-      if (it == it1) continue;
-      if (best == reads_.end() || (waited ? it->picked < best->picked : (it->n - it->pos) < (best->n - best->pos)))
-        best = it;
+      if (it == it1 || !pair_ok(*it)) continue;
+      if (best == reads_.end() || (it->n - it->pos) < (best->n - best->pos)) best = it;
     }
-    if (best == reads_.end() || !pair_eligible(*best)) return reads_.end();
-    if (best->slot == it1->slot || best->f.rq.h.session_id == it1->f.rq.h.session_id) return reads_.end();
-    if (it1->n + best->n > 126) return reads_.end();
     return best;
   }
 
   // Conservative upper bound (us) for a paired prefill slice of `layers` (5 or 10) at total M.
-  // Calibrated above observed PAIR_TRACE maxima (M=50..62: 10L <=33.9, 5L <=17.1, term <=21.6 ms;
-  // M=65: 10L <=33.5, term <=36.1 ms; M=106..115: 10L <=44.0, 5L <=22.2, term <=27.6 ms).
+  // M<=126 bins calibrated from PAIR_TRACE; M=128..254 TP=8 bins are conservative upper bounds (10L <=46..52 ms).
   static uint32_t pair_slice_upper_us(int M, int layers, bool terminal) {
-    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : 3;
-    static constexpr uint32_t k10[4] = {26000, 35000, 42000, 46000};
+    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : M <= 192 ? 3 : 4;
+    static constexpr uint32_t k10[5] = {26000, 35000, 42000, 46000, 52000};
     const uint32_t base = (layers == 10) ? k10[mbin] : (k10[mbin] * 55u) / 100u;
     return base + (terminal ? 5000u : 0u);
   }
@@ -1738,7 +1810,7 @@ class Server {
     const int M = owner_.rows + owner_.rows2;
     const int lbeg = owner_.next_layer;
     int lend = owner_.end_layer;
-    if (!draining_stop) {
+    if (!draining_stop && (!rot_.empty() || !tp8_pf_pair127_on())) {
       const int S = (int)rot_.size();
       const bool can10 = (lbeg + 10 <= owner_.end_layer);
       const bool term10 = (lbeg + 10 == owner_.end_layer);

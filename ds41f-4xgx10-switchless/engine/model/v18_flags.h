@@ -295,6 +295,24 @@ inline bool tp8_gumbel_v20() {
   return on;
 }
 
+// TP=8 v21 Bet B: burst drain + cold/active packed short prefill up to M_i <= 127 (M0+M1 <= 254, local_wob_rs_p <= 256).
+inline bool tp8_pf_pair127() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_PAIR127", true);
+  return on;
+}
+
+// TP=8 v21 Bet C: align moe_prefill_fuses(M) TP=8 cutoff from M<=3640 down to M<2048 so DMR + AB_2K + UP96/LDSM_A activate.
+inline bool tp8_pf_unfuse_2k() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_UNFUSE_2K", true);
+  return on;
+}
+
+// TP=8 v21 Bet A3: enable up_jobs=9 (skipping zero-padded cols 288..319) at M=1 as well as M>=2.
+inline bool tp8_moe9_m1() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_MOE9_M1", true);
+  return on;
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -335,6 +353,9 @@ inline uint32_t v18_config_flags() {
   // bit 22 reserved (0; PF_ATTN_PREJOIN reverted after -2.2% 64K/195K prefill regression)
   if (tp8_cost_v20()) f |= (1u << 23);
   if (tp8_gumbel_v20()) f |= (1u << 24);
+  if (tp8_pf_pair127()) f |= (1u << 25);
+  if (tp8_pf_unfuse_2k()) f |= (1u << 26);
+  if (tp8_moe9_m1()) f |= (1u << 27);
   return f;
 }
 

@@ -2566,6 +2566,9 @@ void prefill_tune_poll() {
 size_t moe_prefill_workspace_bytes(int M, int E) { return carve(nullptr, M, E).bytes; }
 
 bool moe_prefill_fuses(int M) {
+  if constexpr (comm::kRanks == 8) {
+    if (g_tune.down == 0 && model::tp8_pf_unfuse_2k()) return M < 2048;
+  }
   const size_t P = (size_t)M * kTopK;
   return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;
 }

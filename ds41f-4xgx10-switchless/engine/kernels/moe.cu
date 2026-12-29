@@ -102,7 +102,7 @@ void select_up_jobs(Params& p) {
     const char* v = std::getenv("DSGB10_TP8_MOE9");
     return !v || std::atoi(v) != 0;
   }();
-  if (nine && p.M >= 2) p.up_jobs = model::kInterPart / 32;
+  if (nine && (p.M >= 2 || model::tp8_moe9_m1())) p.up_jobs = model::kInterPart / 32;
 #endif
 }
 

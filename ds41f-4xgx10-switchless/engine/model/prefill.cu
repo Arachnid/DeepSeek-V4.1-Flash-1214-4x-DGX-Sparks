@@ -99,7 +99,13 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), padded = kRanks * Q;  // CED replays 128 rows
   p.cap = M, p.Q = Q;
   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
-  while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
+  // Preserve TP=8 old fused upper bound (P*(256+kInterTile) <= 12 MiB, M<=3640) so ymoe/ysum can never overflow on fallback.
+  auto may_fuse = [](int m) {
+    if (dsk::moe_prefill_fuses(m)) return true;
+    if constexpr (kRanks == 8) return (size_t)m * kTopK * (256 + kInterTile) <= (12u << 20);
+    return false;
+  };
+  while (mf > 1 && !may_fuse(mf)) --mf;
   p.x = dalloc<bf16>((size_t)Q * kHcDim);
   p.mid = dalloc<bf16>((size_t)Q * kHcDim);
   p.y = dalloc<bf16>((size_t)Q * kDim);
@@ -1262,6 +1268,10 @@ void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   const int M = M0 + M1, Q = p.rq, r0 = p.r0, n = p.n;
   const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
+  static const bool pf_attn64 =
+      !std::getenv("DSGB10_PF_ATTN64") || std::atoi(std::getenv("DSGB10_PF_ATTN64")) != 0;
+  const bool pair_toa = (kRanks == 8 && model::tp8_pf_pair127()) && p.toa && L < 20 && M0 >= 64 && M1 >= 64 &&
+                        pf_attn64 && Q * kRanks <= p.cap;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
@@ -1274,7 +1284,7 @@ void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   }
   comm::AgSeg ag[comm::kMaxAgSegs];
   int nag = 0;
-  ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
+  if (!pair_toa) ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
   ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
   if (ncomp) {
     ag[nag++] = {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
@@ -1294,6 +1304,57 @@ void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
                            k0.compressed(), k0.keys(), p.cs);
     dsk::compressor_emit_p(p.ckvf + (size_t)M0 * kHead, p.cscf + (size_t)M0 * kHead, p.pos + M0, M1, cw,
                            attn::CompressorCarry{k1.carry_kv, k1.carry_sc}, rope_yarn, k1.compressed(), k1.keys(), p.cs);
+  }
+  if (pair_toa) {
+    // Exact TOA-matched path for M0,M1 in [64, 127] on L < 20: bit-identical to solo TOA attention_p.
+    if (n > 0) {
+      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+      dsk::act_quant(p.qr, n, kQLora, p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * (kQLora / 32), st);
+      const size_t wqb_b = (size_t)kQ * kQLora, sqb_b = (size_t)(kQ / 32) * (kQLora / 32);
+      const uint8_t* const qq_loc = p.qq + (size_t)r0 * kQLora;
+      const uint8_t* const qs_loc = p.qs + (size_t)r0 * (kQLora / 32);
+      for (int k = 0; k < kRanks; ++k) {
+        const dsk::Fp8Seg qseg{g.wqb + k * wqb_b, g.sqb + k * sqb_b, p.q + (size_t)k * n * kQ, kQ};
+        dsk::gemm_fp8_p(qq_loc, qs_loc, n, &qseg, 1, kQLora, st);
+      }
+    }
+    rs_join(p, st);
+    if (idx_src(L)) {
+      k_pair_idx_fill<<<M, 128, 0, st>>>(p.pos, M, ratio_of(L), p.topk[idx_slot(L)]);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    cs_after(p, st, 0);
+    ring_copy(L, 0, M0, 0, false, p.cs, ring_kv0[L] + u0 * kRingKvBytes, ring_sc0[L] + u0 * kRingScBytes, 0);
+    ring_copy(L, 0, M1, 0, false, p.cs, ring_kv0[L] + u1 * kRingKvBytes, ring_sc0[L] + u1 * kRingScBytes, M0);
+    if (n > 0) {
+      const int kmax = L < 2 ? 0 : kIdxTopk;
+      const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
+      const attn::Compressed ckv0 =
+          L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s0, kv_slot(kv_source(L))).compressed();
+      const attn::Compressed ckv1 =
+          L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s1, kv_slot(kv_source(L))).compressed();
+      const int n0 = std::max(0, std::min(r0 + n, M0) - r0);
+      const int n1 = n - n0;
+      if (n0 > 0)
+        dsk::sparse_attn_p64(U(p.q), (size_t)n * kQ, p.pos + r0, n0, tab, win0, ckv0,
+                             tk ? tk + (size_t)r0 * kIdxTopk : nullptr, kmax, g.sink, U(p.o), st, 0, nullptr, nullptr);
+      if (n1 > 0)
+        dsk::sparse_attn_p64(U(p.q) + (size_t)n0 * kQ, (size_t)n * kQ, p.pos + r0 + n0, n1, tab, win1, ckv1,
+                             tk ? tk + (size_t)(r0 + n0) * kIdxTopk : nullptr, kmax, g.sink,
+                             U(p.o) + (size_t)n0 * kQ, st, 0, nullptr, nullptr);
+      const size_t woa_b = (size_t)kOPart * kWoaK, soa_b = (size_t)(kOPart / 32) * (kWoaK / 32);
+      for (int k = 0; k < kRanks; ++k) {
+        dsk::gemm_woa_p(p.o + (size_t)k * n * kQ, n, g.woa + k * woa_b, g.soa + k * soa_b, kOPart, kWoaK, kOGroupRows,
+                        nullptr, p.oq, p.os, st);
+        const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                               p.part + (size_t)k * Q * kDim, kDim};
+        dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+      }
+      dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
+    rs_join(p, st);
+    return;
   }
   attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
   dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
@@ -1318,7 +1379,7 @@ void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   {
     const bool has_wp = has_wave_probe(opt.wave_probe, L);
     const PfWoPlan pair_plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wp, true);
-    const int wob_lim = pf_local_wob256() ? 256 : 128;
+    const int wob_lim = (pf_local_wob256() || (kRanks == 8 && model::tp8_pf_pair127())) ? 256 : 128;
     if (pf_local_wob() && M >= 1 && M <= wob_lim && !pair_plan.ab && !has_wp) {
       local_wob_rs_p(L, M, true, false);
       return;
@@ -2446,7 +2507,10 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
   if (h0 >= 0 && h1 >= 0 && h0 == h1)
     die("model: prefill_pair duplicate handle %d", h0);
   const int M = M0 + M1;
-  if (M0 < 9 || M0 > 63 || M1 < 9 || M1 > 63 || M > p.cap || M0 > slot_ctx_[s0] || M1 > slot_ctx_[s1])
+  const int max_seg = (kRanks == 8 && model::tp8_pf_pair127()) ? 127 : 63;
+  const bool same_toa_bucket = (M0 >= 64) == (M1 >= 64);
+  if (M0 < 9 || M0 > max_seg || M1 < 9 || M1 > max_seg || !same_toa_bucket || M > p.cap || M0 > slot_ctx_[s0] ||
+      M1 > slot_ctx_[s1])
     die("model: prefill_pair bad lengths %d, %d", M0, M1);
   const int u0 = unit_of[s0], u1 = unit_of[s1];
   if (u0 == u1) die("model: prefill_pair shared unit %d", u0);
