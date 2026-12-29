@@ -48,6 +48,10 @@ enum SubmitFlags : uint32_t {
   // (uint64_t present_lo, uint64_t present_hi) after ImageSpan[n_images] and carries BF16 rows only
   // for spans whose bit is 1. Spans with bit 0 are expected to fall inside the engine's reused KV prefix.
   kFlagImagesSparse = 32,
+  // Cold-burst coalescing hint (2 bits: bits 6..7): encoded by dsfront as min(in_flight + waiting - 1, 3),
+  // i.e. 0 for C=1 (0.00 ms tax), 1 for >=2, 2 for >=3, 3 for >=4 concurrent requests.
+  kFlagBurstShift = 6,
+  kFlagBurstMask = 3u << 6,
 };
 
 // Capability bits carried in FrameHeader::reserved on kHelloEngine (0 on older engines, ignored by older front-ends).

@@ -189,6 +189,20 @@ void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* o
                  (c.flags & kPfSample2) ? &c.sp2 : nullptr, c.pf_lbeg, c.pf_lend, out0, out1);
 }
 
+void run_prefill_pack(model::Model& m, const Cmd& c, uint64_t* outs) {
+  if (c.flags & kPfFresh) m.prefill_fresh();
+  if (c.pack_n < 2 || c.pack_n > model::Model::kMaxPackSegs)
+    die("run_prefill_pack: bad pack_n=%d", c.pack_n);
+  model::Model::PackSeg segs[model::Model::kMaxPackSegs];
+  for (int i = 0; i < c.pack_n; ++i) {
+    segs[i].slot = c.pack_slot[i];
+    segs[i].rows = c.pack_rows[i];
+    segs[i].handle = c.pack_handle[i];
+    segs[i].sp = ((c.pack_sample_mask >> i) & 1u) ? &c.pack_sp[i] : nullptr;
+  }
+  m.prefill_pack(segs, c.pack_n, c.pf_lbeg, c.pf_lend, outs);
+}
+
 uint64_t run_rows(model::Model& m, const Cmd& c) {
   uint64_t n;
   if (m.spec()) {  // the rows go into the draft module's windows too
@@ -1549,6 +1563,15 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       run_prefill_pair(m, c, &n0, &n1);
       if (n0 != ~0ull) m.wait(n0);
       if (n1 != ~0ull) m.wait(n1);
+      m.drain();
+      wd.started = 0;
+    } else if (c.op == kCmdPrefillPack) {
+      wd.started = now_s();
+      uint64_t ns[model::Model::kMaxPackSegs];
+      for (auto& k : ns) k = ~0ull;
+      run_prefill_pack(m, c, ns);
+      for (int i = 0; i < c.pack_n && i < model::Model::kMaxPackSegs; ++i)
+        if (ns[i] != ~0ull) m.wait(ns[i]);
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {

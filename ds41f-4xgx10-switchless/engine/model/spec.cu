@@ -724,21 +724,21 @@ std::vector<PfGroup> pf_groups(int a, int M, int rq, std::vector<int> snaps, int
   return g;
 }
 struct PfPairGroup {
-  int seg, g0, pos, rows, owner, row;  // seg in {0,1}, g0 in packed [0, M0+M1), pos in [0, M_seg)
+  int seg, g0, pos, rows, owner, row;  // seg in [0, nseg), g0 in packed [0, sum M_i), pos in [0, M_seg)
 };
-std::vector<PfPairGroup> pf_groups_pair(int M0, int M1, int rq, int& per_rank) {
+std::vector<PfPairGroup> pf_groups_pack(const int* lens, int nseg, int rq, int& per_rank) {
   std::vector<PfPairGroup> g;
   int used[kRanks] = {};
-  const int offs[2] = {0, M0};
-  const int lens[2] = {M0, M1};
-  for (int seg = 0; seg < 2; ++seg) {
+  int off = 0;
+  for (int seg = 0; seg < nseg; ++seg) {
     for (int p = 0; p < lens[seg];) {
-      const int gg = offs[seg] + p;
+      const int gg = off + p;
       const int r = gg / rq;
       const int n = std::min({dspark::kMaxAcc, lens[seg] - p, (r + 1) * rq - gg});
       g.push_back({seg, gg, p, n, r, used[r]});
       used[r] += n, p += n;
     }
+    off += lens[seg];
   }
   per_rank = *std::max_element(used, used + kRanks);
   return g;
@@ -1353,12 +1353,12 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   }
 }
 
-void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
+void Model::Impl::spec_prefill_hidden_pack(int L, const int* lens, int nseg) {
   if (L < kSpecLayer0) return;
   Spec& sp = *spec;
   const Prefill& p = *pf;
   int C;
-  const auto gs = pf_groups_pair(M0, M1, p.rq, C);
+  const auto gs = pf_groups_pack(lens, nseg, p.rq, C);
   if (C > sp.pf_rows || (int)gs.size() > sp.pf_groups) {
     sync();
     cudaFree(sp.pf_mh);
@@ -1375,15 +1375,14 @@ void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
                           sp.pf_mh + ((size_t)rank * C + g.row) * dspark::kMainK, false, st);
 }
 
-void Model::Impl::spec_prefill_accept_pair(int u0, int M0, int u1, int M1) {
+void Model::Impl::spec_prefill_accept_pack(const int* units, const int* lens, int nseg) {
   Spec& sp = *spec;
   int C;
-  const auto gs = pf_groups_pair(M0, M1, pf->rq, C);
+  const auto gs = pf_groups_pack(lens, nseg, pf->rq, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  const int units[2] = {u0, u1};
   int cur_u = -1;
   for (size_t i = 0; i < gs.size(); ++i) {
     const PfPairGroup& g = gs[i];

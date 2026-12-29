@@ -32,6 +32,9 @@ pub const FLAG_PREDICTION: u32 = 16;
 /// vision (sparse prefix skip): with FLAG_IMAGES, a 128-bit presence mask (`u64 lo, u64 hi`) follows
 /// the span table and BF16 rows are sent only for spans whose bit is 1.
 pub const FLAG_IMAGES_SPARSE: u32 = 32;
+/// Cold-burst coalescing hint (2 bits: bits 6..7 = min(in_flight + waiting - 1, 3), 0 on C=1).
+pub const FLAG_BURST_SHIFT: u32 = 6;
+pub const FLAG_BURST_MASK: u32 = 3 << FLAG_BURST_SHIFT;
 
 /// Capability bits carried in FrameHeader::reserved on T_HELLO_ENGINE (0 on older engines).
 pub const HELLO_CAP_SPARSE_IMAGES: u16 = 1;

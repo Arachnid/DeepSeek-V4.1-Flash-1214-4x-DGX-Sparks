@@ -342,9 +342,18 @@ class Model {
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, int lbeg = 0, int lend = 0);
   // Two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2): both segments start at pos 0,
-  // 9 <= M0, M1 <= 63, M0 + M1 <= 126, distinct slots/handles, no CED/replay/images/snapshots.
+  // 9 <= M0, M1 <= 63 (TP=8: <= 127), distinct slots/handles, no CED/replay/images/snapshots.
+  static constexpr int kMaxPackSegs = 4;
+  struct PackSeg {
+    int slot = -1;
+    int rows = 0;
+    int handle = -1;
+    const Sampling* sp = nullptr;
+  };
   void prefill_pair(int slot0, int M0, int handle0, const Sampling* sp0, int slot1, int M1, int handle1,
                     const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1);
+  // Multi-session segmented cold exact prefill (2..4 segments on TP=8, 2 segments on TP=4).
+  void prefill_pack(const PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs);
   // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20
   // rows already kept by the encoder phase ending at P (p.ced_end == P). Zero extra VRAM.
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle = -1, const std::vector<int>& snaps = {},

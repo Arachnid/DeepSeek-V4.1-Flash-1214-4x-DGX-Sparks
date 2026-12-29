@@ -568,6 +568,9 @@ struct Ring::Impl {
   } sb[2][33]{};
   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
   int pending[kSlots]{};  // direct chain tails awaiting CQEs, proxy thread only
+#if DSGB10_RANKS == 8
+  int total_pending = 0;  // sum of pending[0..kSlots), proxy thread only (gates idle poll_mesh)
+#endif
   static void signal_send(ibv_send_wr& w, uint64_t seq) {
     w.send_flags |= IBV_SEND_SIGNALED;
     w.wr_id = wr_id(kWrDirect, seq);
@@ -1106,6 +1109,10 @@ int Ring::Impl::poll(Link& l) {
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
     if (kind == kWrDirect) {
       const int p = seq % kSlots;
+#if DSGB10_RANKS == 8
+      assert(total_pending > 0);
+      --total_pending;
+#endif
       if (--pending[p] == 0) {
         if (stats_s) sp[seq % 16].sent_ns = now_ns();
         __atomic_store_n(&flag(p, kSent)->seq, seq, __ATOMIC_RELEASE);
@@ -1355,6 +1362,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   assert(!pending[slot]);
   const auto plan = mesh::plan(op, n, single_rail, single_rail_max);
   pending[slot] = plan.tails();
+  total_pending += plan.tails();
   const size_t src = L.src(slot, rank);
   for (int step = 1; step < kRanks; ++step) {
     const int peer = (rank + step) % kRanks;
@@ -1636,7 +1644,9 @@ void Ring::Impl::proxy_loop() {
       }
     }
 #if DSGB10_RANKS == 8
-    worked |= poll_mesh();
+    static const bool poll_gate =
+        !std::getenv("DSGB10_TP8_POLL_GATE") || std::atoi(std::getenv("DSGB10_TP8_POLL_GATE")) != 0;
+    if (!poll_gate || total_pending > 0) worked |= poll_mesh();
 #else
     if (!direct) {
       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);

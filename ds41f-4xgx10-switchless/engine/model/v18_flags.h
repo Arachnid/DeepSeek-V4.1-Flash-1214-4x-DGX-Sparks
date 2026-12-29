@@ -313,6 +313,25 @@ inline bool tp8_moe9_m1() {
   return on;
 }
 
+// TP=8 v22 Bet 1A: exact TOA alltoall_rows (1x local wqb + alltoall + sparse_attn_p64 + alltoall + 1x woa/wob)
+// for M in [64, 512] across both solo attention_p and packed attention_p_pack (0-bit exact, 8x less L<20 weight DRAM).
+inline bool tp8_pf_toa_a2a() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_TOA_A2A", true);
+  return on;
+}
+
+// TP=8 v22 Bet 1C: 4-way cold idle prefill pack (N <= 4, M_i <= 127, same TOA bucket, sum M_i <= 508, pre-drain emit).
+inline bool tp8_pf_pack4() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_PACK4", true);
+  return on;
+}
+
+// TP=8 v22 Bet 4: exact unfused rmsnorm (fused thread-count reduction order) + gemv for wqb & gate at R = 5..8.
+inline bool tp8_unfused_r5() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_UNFUSED_R5", true);
+  return on;
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -356,6 +375,10 @@ inline uint32_t v18_config_flags() {
   if (tp8_pf_pair127()) f |= (1u << 25);
   if (tp8_pf_unfuse_2k()) f |= (1u << 26);
   if (tp8_moe9_m1()) f |= (1u << 27);
+  if (tp8_pf_toa_a2a()) f |= (1u << 28);
+  // bit 29 reserved (0; PF_M16_MAX > 128 killed by Probe 5 — m16 re-reads weights above M=128)
+  if (tp8_pf_pack4()) f |= (1u << 30);
+  if (tp8_unfused_r5()) f |= (1u << 31);
   return f;
 }
 
