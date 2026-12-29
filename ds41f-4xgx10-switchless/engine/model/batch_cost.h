@@ -236,6 +236,19 @@ inline constexpr uint32_t kBatchCostUsTp8V18[ops::kMaxSess + 1][kBatchCostBucket
      47400, 51600, 54700, 62200, 63500, 70200, 77500, 82500},
 };
 
+// TP=8 v19 S=1..2 live-calibrated refit: matches live 8x GB10 step times with L2PF c0/c1 + single-rail +
+// MARKOV_PKT (removing the -0.2..-1.0 ms R=2..8 overestimate at S=1 and matching S=2 R=2..10).
+// S=3..16 remain identical to kBatchCostUsTp8V18 (preserving S=4's optimal R=7/R=9 sweet spots).
+inline constexpr uint32_t kBatchCostUsTp8V19Low[3][kBatchCostBuckets] = {
+    {0},
+    // S = 1 (live: R1:12.35 R2:13.95 R3:15.85 R4:17.52 R5:19.55 R6:20.90 R7:21.55 R8:22.42 ms)
+    {0, 12350, 13950, 15850, 17550, 19550, 20900, 21550, 22450, 23850, 25250, 26650, 28050, 29450, 30850, 32250, 33650,
+     39500, 44500, 49500, 56000, 58000, 65000, 72500, 90500},
+    // S = 2 (live: R2:14.65 R3:16.62 R4:18.24 R5:20.47 R6:22.11 R7:22.65 R8:24.60 R9:25.45 R10:26.55 ms)
+    {0, 12500, 14650, 16600, 18250, 20450, 22100, 22650, 24600, 25450, 26550, 28000, 29300, 30600, 31900, 33200, 34500,
+     40000, 45000, 50000, 56800, 58675, 65675, 73175, 91300},
+};
+
 inline bool batch_tp8_cost_on() {
   static const bool on = [] {
     if constexpr (comm::kRanks != 8) return false;
@@ -248,6 +261,7 @@ inline bool batch_tp8_cost_on() {
 inline const uint32_t* batch_cost_row(int S) {
   const int sc = S < 1 ? 1 : (S > ops::kMaxSess ? ops::kMaxSess : S);
   if (!batch_tp8_cost_on()) return kBatchCostUsV7[sc];
+  if (sc <= 2 && tp8_cost_v19()) return kBatchCostUsTp8V19Low[sc];
   if (tp8_cost_v18()) return kBatchCostUsTp8V18[sc];
   return tp8_cost_v17() ? kBatchCostUsTp8V17[sc] : kBatchCostUsTp8[sc];
 }

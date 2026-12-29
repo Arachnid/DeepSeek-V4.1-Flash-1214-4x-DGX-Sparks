@@ -61,8 +61,9 @@ constexpr uint8_t hello_flags(bool bit0, bool bit1, bool server) {
 namespace mesh {
 // Same 12-byte prefix as the ring. On GB10 (little-endian) the high
 // byte of the old slot field now carries the rank count.
-// Bit 0 retains the broadcast setting. Bit 1 negotiates the fixed 1 KiB
-// paired-flag protocol, so a split-only peer rejects it at bootstrap.
+// Bit 0 retains the broadcast setting. Bit 1 negotiates the paired-flag
+// single-rail protocol (configurable byte threshold, default 1 KiB), so a
+// split-only peer rejects it at bootstrap.
 constexpr uint8_t features(bool broadcast, bool single_rail, bool server = false) {
   return hello_flags(broadcast, single_rail, server);
 }
@@ -108,9 +109,9 @@ struct PostPlan {
     return {op == kOpReduceScatter ? peer * len : 0, len};
   }
 };
-constexpr PostPlan plan(uint32_t op, uint32_t bytes, bool single_rail) {
+constexpr PostPlan plan(uint32_t op, uint32_t bytes, bool single_rail, uint32_t single_rail_max = 1024) {
   const uint32_t len = op == kOpReduceScatter ? bytes / kRanks : bytes;
-  return {op, bytes, single_rail && len <= 1024};
+  return {op, bytes, single_rail && len <= single_rail_max};
 }
 }  // namespace mesh
 #endif

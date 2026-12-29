@@ -343,13 +343,15 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       if (rank == 0)
         std::printf("rank 0: prefill token-owner 64-head attention (DSGB10_PF_TOA=1): %.2f GiB (%.2f GiB free)\n",
                     (double)(free1 - free2) / 1073741824.0, free2 / 1073741824.0);
-      // Paired 2-chunk encoder W1/W3 (DSGB10_PF_PAIRED, TP=4): holds two chunks' rank-local residual/mixes
-      // (~0.33 GiB) so layers 0..19 read all 384 routed W1/W3 experts once across up to 2*cap rows while
+      // Paired 2-chunk encoder W1/W3 (DSGB10_PF_PAIRED): holds two chunks' rank-local residual/mixes
+      // (~0.29-0.33 GiB) so layers 0..19 read all 384 routed W1/W3 experts once across up to 2*cap rows while
       // keeping Direct-MR W2 separate per chunk (<= 12 MiB L2-hot). 0-ULP bit-identical to separate chunks.
       static const bool want_paired =
-          (kRanks == 4) && (!std::getenv("DSGB10_PF_PAIRED") || std::atoi(std::getenv("DSGB10_PF_PAIRED")) != 0);
-      if (want_paired && M >= 8192 && min_free >= (uint64_t)(10.5 * 1073741824.0)) {
-        uint64_t p_vote[2] = {1, 0}, p_all[kRanks][2] = {};
+          (kRanks == 4)
+              ? (!std::getenv("DSGB10_PF_PAIRED") || std::atoi(std::getenv("DSGB10_PF_PAIRED")) != 0)
+              : model::v18_knob("DSGB10_PF_PAIRED", true);
+      if (M >= 8192 && min_free >= (uint64_t)(10.5 * 1073741824.0)) {
+        uint64_t p_vote[2] = {want_paired ? 1ull : 0ull, 0ull}, p_all[kRanks][2] = {};
         CUDA_CHECK(cudaMemcpyAsync(p.gath + (size_t)rank * 16, p_vote, 16, cudaMemcpyHostToDevice, st));
         comm::allgather(ch, p.gath + (size_t)rank * 16, p.gath, 16, st);
         CUDA_CHECK(cudaMemcpyAsync(p_all, p.gath, sizeof(p_all), cudaMemcpyDeviceToHost, st));

@@ -21,6 +21,7 @@ load_config() {
     DSGB10_TP4_DOWN_RG64 DSGB10_TP4_DRAFT_RG64 DSGB10_TP4_DRAFT_RG64_REG
     DSGB10_TP8_DOWN_RG64 DSGB10_TP8_DRAFT_RG64 DSGB10_TP8_DRAFT_RG64_REG DSGB10_TP8_COST_V18
     DSGB10_TP8_DMR_DISCARD DSGB10_TP8_DMR_EF5 DSGB10_TP8_AR_WIDE_V18
+    DSGB10_TP8_PF_M16 DSGB10_TP8_COST_V19 DSGB10_MARKOV_PKT
     DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 DSGB10_L2PF DSGB10_DRAFT_MAXB DSGB10_DOWN_RG32
     DSGB10_AR_FUSE_RS DSGB10_AR_BULK DSGB10_DRAFT_AR_BULK DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A
     DSGB10_TP8_SINGLE_RAIL DSGB10_ENGRAM_RAM PREFILL_ROWS DSGB10_PF_DMR_RSB DSGB10_PF_UP96 DSGB10_PF_LDSM_A
@@ -732,6 +733,12 @@ build_service_env() {
     if [[ "$v18_enabled" == 1 && -z ${DSGB10_CF_GUMBEL_MLP:-} ]]; then
       eargs+=" --setenv DSGB10_CF_GUMBEL_MLP=1"
     fi
+    if [[ "$v18_enabled" == 1 && -z ${DSGB10_TP8_SINGLE_RAIL:-} ]]; then
+      eargs+=" --setenv DSGB10_TP8_SINGLE_RAIL=8192"
+    fi
+    if [[ "$v18_enabled" == 1 && -z ${DSGB10_MARKOV_PKT:-} ]]; then
+      eargs+=" --setenv DSGB10_MARKOV_PKT=1"
+    fi
     for knob in DSGB10_V17 DSGB10_V18 DSGB10_TP8_W2_PACK288 DSGB10_TP8_PF_UP9 DSGB10_TP8_CED_A2A \
                 DSGB10_TP8_DOWN_RG56 DSGB10_TP8_PAIR_COST DSGB10_TP8_COST_V17 \
                 DSGB10_TP8_PF_LOCAL_WOB DSGB10_TP8_PF_LOCAL_WOB256 DSGB10_TP8_PF_TOA_XPOSE \
@@ -739,7 +746,10 @@ build_service_env() {
                 DSGB10_TP8_DOWN_RG64 DSGB10_TP8_DRAFT_RG64 DSGB10_TP8_DRAFT_RG64_REG DSGB10_TP8_COST_V18 \
                 DSGB10_TP8_DMR_DISCARD DSGB10_TP8_DMR_EF5 DSGB10_TP8_AR_WIDE_V18 \
                 DSGB10_TP8_MOE9 DSGB10_PF_W2_P24A DSGB10_TP8_SINGLE_RAIL \
-                DSGB10_PF_UP96 DSGB10_PF_LDSM_A DSGB10_PF_SWA_BOUNDARY_AG; do
+                DSGB10_PF_UP96 DSGB10_PF_LDSM_A DSGB10_PF_SWA_BOUNDARY_AG \
+                DSGB10_PF_AB_RAGGED DSGB10_PF_PAIRED DSGB10_PF_PAIRED_SH_SIDE DSGB10_PF_PAIRED_ASYNC_AG0 \
+                DSGB10_PF_L2_PERSIST_MIB DSGB10_PF_L2_MISS_NORM DSGB10_PF_MHC_PERS DSGB10_PF_IDX_HIST \
+                DSGB10_TP8_PF_M16 DSGB10_TP8_COST_V19 DSGB10_MARKOV_PKT; do
       [[ -z ${!knob:-} ]] || eargs+=" --setenv $knob=${!knob}"
     done
   else
@@ -774,7 +784,11 @@ build_service_env() {
               DSGB10_CF_GUMBEL_MLP DSGB10_DOWN_RG32 DSGB10_PF_PROFILE; do
     [[ "${!knob+x}" == x ]] && eargs+=" --setenv $knob=${!knob}"
   done
-  eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  if [[ "$TP_RANKS" == 8 && "$v18_enabled" == 1 ]]; then
+    eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c0:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=45,w2=35,w3=20,w3i=35,w4=40,p4=12,q4=sh13/c1:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=55+8,w2=40,w3=20,w3i=38,w4=45+3,p4=14,q4=sh13/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  else
+    eargs+=" --setenv DSGB10_L2PF=${DSGB10_L2PF:-d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13,u1=wqb,u2=wob,u3=wob,u4=sh13,w1=54,w4=22,p4=16,q4=gate,pr=32}"
+  fi
   eargs+=" --setenv DSGB10_PF_TUNE=hc,small,down=2560 --prefill-rows $prefill_rows --ring-cap 16777216"
   eargs+=" --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 --setenv DSGB10_DRAFT_MAXB=${DSGB10_DRAFT_MAXB:-4}"
   eargs+=" --setenv DSGB10_TOP2=1.5,0.2,1.3,1.1,0.05,3.5"

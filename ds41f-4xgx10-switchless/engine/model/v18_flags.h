@@ -196,9 +196,8 @@ inline bool tp4_pf_m16() {
   return on;
 }
 
-// TP=4 ragged AB_FFN (pad communication layout to 4*Q for M>=4096 when 4*Q-M < Q/2, semantic M unchanged).
+// Ragged AB_FFN (pad communication layout to kRanks*Q for M>=4096 when kRanks*Q-M < Q/2, semantic M unchanged).
 inline bool pf_ab_ragged() {
-  if constexpr (kRanks != 4) return false;
   static const bool on = v18_knob("DSGB10_PF_AB_RAGGED", true);
   return on;
 }
@@ -257,6 +256,24 @@ inline bool tp8_dmr_ef5() {
   return on;
 }
 
+// TP=8 small-expert prefill MoE (16-row tiles + low-smem m16 up/down kernels for M<=128, 0-bit exact).
+inline bool tp8_pf_m16() {
+  static const bool on = tp8_v18_knob("DSGB10_TP8_PF_M16", true);
+  return on;
+}
+
+// TP=8 v19 live-calibrated S=1..2 step-cost refit (refits S=1 R=2..8 and S=2 R=2..10 to measured live times).
+// Respects DSGB10_TP8_COST_V17=0 and DSGB10_TP8_COST_V18=0 rollbacks.
+inline bool tp8_cost_v19() {
+  static const bool on = [] {
+    if (!tp8_cost_v17()) return false;
+    const char* v18c = std::getenv("DSGB10_TP8_COST_V18");
+    if (v18c && *v18c && std::atoi(v18c) == 0) return false;
+    return tp8_v18_knob("DSGB10_TP8_COST_V19", true);
+  }();
+  return on;
+}
+
 // Reserve switches (default off unless calibrated / promoted).
 inline bool tp8_pair_cost_v18() {
   static const bool on = tp8_v18_knob("DSGB10_TP8_PAIR_COST", false);
@@ -286,6 +303,13 @@ inline uint32_t v18_config_flags() {
   // bit 12 reserved (0; HQ_EF cp.async L2::cache_hint rejected on sm_121a)
   if (tp8_pair_cost_v18()) f |= (1u << 13);
   if (tp8_ar_wide_v18()) f |= (1u << 14);
+  // bit 15 reserved (0; DMR top24+lo8 codec reverted after live benchmark)
+  if (tp8_pf_m16()) f |= (1u << 16);
+  // bit 17 reserved (0; TOP8 nucleus switcher reverted after live benchmark)
+  const char* mpkt = std::getenv("DSGB10_MARKOV_PKT");
+  if (mpkt && std::atoi(mpkt) != 0) f |= (1u << 18);
+  if (tp8_cost_v19()) f |= (1u << 19);
+  f |= (1u << 20);  // v19 build marker: unconditional prefill p_vote collective agreement
   return f;
 }
 

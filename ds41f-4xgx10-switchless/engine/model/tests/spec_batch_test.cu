@@ -297,7 +297,7 @@ int main() {
       }
     } else {
       check(sizeof(RankConfig) == 68, "v18: TP=4 RankConfig is 68 bytes", 0);
-      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14);
+      constexpr uint32_t kTp8OnlyV18Mask = (1u << 9) | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 16) | (1u << 19);
       check((v18_config_flags() & kTp8OnlyV18Mask) == 0u, "v18: TP=4 clears TP=8-only v18_flags bits", 0);
       if (!std::getenv("DSGB10_V18")) {
         if (!std::getenv("DSGB10_PF_CED_A2A"))
