@@ -33,29 +33,29 @@ What you get with `./start.sh`:
 
 ## Performance
 
-Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_GCOUPLE=0`, `DSGB10_BATCH_EXACT=1`, `OEA=off`).
+Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`, CUDA 13.5, Driver `620.85.02`, `DeepSeek-V4.1-Flash-1214-DERISKED-FP8`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_GCOUPLE=0`, `DSGB10_BATCH_EXACT=1`, `OEA=off`).
 
 ### Decode (Prose, `temperature=1.0`, thinking on)
 
 | Concurrency | Aggregate | Per stream | TTFT |
 |---:|---:|---:|---:|
-| **×1** | **92.9 tok/s** | 92.9 tok/s | 48 ms |
-| **×2** | **129.6 tok/s** | 66.5 tok/s | 60 ms |
-| **×4** | **174.4 tok/s** | 46.4 tok/s | 546 ms |
-| **×8** | **228.8 tok/s** | 31.5 tok/s | 1.14 s |
-| **×16** | **286.6 tok/s** | 20.3 tok/s | 2.46 s |
+| **×1** | **100.2 tok/s** | 100.2 tok/s | 41 ms |
+| **×2** | **142.8 tok/s** | 72.4 tok/s | 155 ms |
+| **×4** | **185.5 tok/s** | 48.5 tok/s | 377 ms |
+| **×8** | **252.1 tok/s** | 32.9 tok/s | 520 ms |
+| **×16** | **309.4 tok/s** | 21.6 tok/s | 1.40 s |
 
 ### Prefill
 
 | Context | Prefill | TTFT | Tokens |
 |---:|---:|---:|---:|
-| **4K** | **14,290.7 tok/s** | 406 ms | 4,115 |
-| **8K** | **15,136.6 tok/s** | 661 ms | 8,211 |
-| **16K** | **14,585.1 tok/s** | 1.24 s | 16,404 |
-| **32K** | **14,920.5 tok/s** | 2.32 s | 32,791 |
-| **64K** | **12,960.5 tok/s** | 5.18 s | 65,557 |
-| **128K** | **12,992.9 tok/s** | 10.21 s | 131,091 |
-| **256K** | **12,822.7 tok/s** | 20.56 s | 262,161 |
+| **4K** | **13,668.5 tok/s** | 406 ms | 4,116 |
+| **8K** | **14,547.2 tok/s** | 669 ms | 8,210 |
+| **16K** | **14,505.7 tok/s** | 1.24 s | 16,403 |
+| **32K** | **15,000.2 tok/s** | 2.29 s | 32,788 |
+| **64K** | **14,893.9 tok/s** | 4.51 s | 65,559 |
+| **128K** | **14,809.5 tok/s** | 8.96 s | 131,093 |
+| **256K** | **14,583.9 tok/s** | 18.08 s | 262,161 |
 
 ### Quality & optional `OEA=4,12,9` (16 concurrent streams, `temperature=0`)
 
