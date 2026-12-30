@@ -2,6 +2,20 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.10 (2026-12-30)
+
+- **CUDA 13.5 seamless integration & opt-in installer (`CMakeLists.txt`, `start.sh`, `start-tp8.sh`, `start-switchless.sh`, `scripts/common.sh`, `scripts/config.sh`):**
+  - Auto-prefers `/usr/local/cuda-13.5/bin/nvcc` when present (falling back cleanly to `/usr/local/cuda` or `/usr/local/cuda-13.0`), automatically resets stale non-13.5 CMake caches in `ensure_built()`, and adds opt-in `--install-cuda-13-5` / `INSTALL_CUDA_135=1` (default `0`, zero-change unless passed) to install `cuda-toolkit-13-5` side-by-side on rank 0 via `apt --no-install-recommends` without modifying the NVIDIA GPU driver. Workers need no toolkit update because `dsgb10_rank` statically links `libcudart_static.a`.
+  - Fixed `cuTensorMapEncodeTiled` driver entry-point version query in `engine/kernels/prefill.cu` to `min(driver_version, CUDART_VERSION)` (fallback `12000u`) for full CUDA 13.x Minor Version Compatibility on Driver `580+`.
+  - Exhaustively verified `sm_121a` `expf` on CUDA 13.5 (`13.5.79`) across all `2,139,095,041` nonpositive finite FP32 inputs (`0` failures) and added `CUDART_VERSION == 13050` to `kVerifiedExpfToolkit` (`engine/model/v17_flags.h`).
+- **Strictly lossless CUDA 13.5 `sm_121a` kernel & register optimizations (`moe.cu`, `prefill.cu`, `common.cuh`, `dspark.cu`, `model.cu`, `mhc.cu`, `indexer.cu`):**
+  - Added `mma_e4m3_e4m3_bid<BID_A, BID_B>`, vectorized `e2m1x8_expand` + 16-bit `sfa` in `moe.cu`, upgraded `k_moe_up_96x192` `setmaxnreg` to `32/160` (`STACK: 24..32 -> 0`), unrolled `BM <= 64` K-loops by `STAGES` in `k_gemm_fp8`/`k_gemm16`, added `__launch_bounds__` (`STACK:0`) to `k_moe_down_g_m16`/`k_moe_up_p_m16`/`hc_partial_kernel`, split `score_kernel_r1` (`REG 48 -> 40`), warp-parallelized `cf_mlp_kernel`/`cf_mlp_batch_kernel` (`STACK: 88 -> 0`, 0-bit exact), vectorized all 5 FP8 Markov loops with `e4m3x2_to_f2` (`STACK: 8 -> 0`), and upgraded `gemv_fp4w_f32`/`gemv_fp8w_f32` warp tiles (`wk=8`).
+  - Measured strictly lossless (`8/8` oracle `max_lp_diff = 0.0`, `57/57` decode hashes) gains at uniform clocks vs CUDA 13.0: **+2.5% to +4.8% cold prefill**, **-26.3% warm prefill**, and **+0.14% to +1.10% decode** across 8/8 cases.
+- **CUDA 13.5 runtime & Driver `620+` features (`engine/model/state.cu`, `engine/model/model.cu`, `engine/model/impl.h`):**
+  - **Batched D2D session copies (`cudaMemcpyBatchAsync`, ON by default on CUDA 13.0+ drivers):** Collapsed 96–500+ individual `cudaMemcpyAsync` calls in `state_save`/`state_load`/`state_snap`/`state_restore`/`state_snap_end`/`state_restore_end` into a single `cudaMemcpyBatchAsync` submission (`D2DBatch`) with clean fallback on older drivers.
+  - **Opt-in CUDA 13.5 Green Contexts (`DSGB10_GREEN_CTX=wq|sc2ov`, default off; requires Driver `620+` / CUDA UMD `13.5`):** Supports balanced non-overlapping hardware workqueues across `st`/`sa`/`sb`/`sc` (`wq`, all 48 SMs on every stream) and 2-SM L2-prefetch isolation (`sc2ov`) captured cleanly inside conditional CUDA graphs (`+1.0–1.1%` 16K cold prefill, `-0.33..-0.56 ms` at `R=16`).
+- **Verification:** TP=4 & TP=8 builds clean (0 warnings); `peers_model`, `spec_batch_test`, `sample_exact_test`, `test_pattn mhcrows`, `tests/test_ensure_built.py` (9/9), and all 5 live HTTP validation suites (`validate.py`, `toolcheck.py`, `anthropiccheck.py`, `prompt_reuse.py`, `needle.py` 195K CORRECT) passed on 4× DGX Spark running Driver `620.85.02` + CUDA `13.5`.
+
 ## v1.9.1 (2026-12-24)
 
 - **Fix vision side-encoder CUDA OOM on unified-memory GB10 (`start.sh`, `start-tp3.sh`, `scripts/common.sh`):**

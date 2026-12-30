@@ -253,15 +253,91 @@ bool unfused16() {
 Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   if (opt.kv_pool && !valid_pool(opt.kv_pool, opt.max_ctx, opt.slots, opt.big_slots))
     die("model: invalid KV pool layout");
-  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  // the side streams' few small kernels go ahead of the main stream's queued GEMV CTAs, or they wait
-  // for whole GEMVs to drain (and their results, e.g. the mixes, end up on the critical path)
   int pri_lo = 0, pri_hi = 0;
   CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi));
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
+  bool gctx_ok = false;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  const char* gc_env = getenv("DSGB10_GREEN_CTX");
+  if (gc_env && *gc_env && strcmp(gc_env, "0") != 0 && strcmp(gc_env, "off") != 0) {
+    int drv = 0;
+    if (cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 13050) {
+      int dev = 0;
+      cudaGetDevice(&dev);
+      cudaDevResource sm_all{}, wq_base{};
+      if (cudaDeviceGetDevResource(dev, &sm_all, cudaDevResourceTypeSm) == cudaSuccess &&
+          cudaDeviceGetDevResource(dev, &wq_base, cudaDevResourceTypeWorkqueueConfig) == cudaSuccess) {
+        cudaDevResource sm_st = sm_all, sm_side = sm_all, sm_sc = sm_all;
+        bool split_ok = true;
+        auto do_split = [&](unsigned cnt, cudaDevResource& grp, cudaDevResource& rem) {
+          cudaDevSmResourceGroupParams p{};
+          p.smCount = cnt;
+          p.coscheduledSmCount = sm_all.sm.smCoscheduledAlignment;
+          return cudaDevSmResourceSplit(&grp, 1, &sm_all, &rem, 0, &p) == cudaSuccess;
+        };
+        if (strcmp(gc_env, "wq") == 0) {
+          // All streams keep all SMs (required by full-grid comm::wait_all barriers on st)
+          // with balanced non-overlapping hardware workqueues.
+        } else if (strcmp(gc_env, "sc2ov") == 0) {
+          // sc (l2pf only) gets a dedicated 2-SM balanced green context; st/sa/sb keep all SMs + balanced WQs.
+          cudaDevResource grp{}, rem{};
+          split_ok = do_split(2, grp, rem);
+          sm_sc = grp;
+        } else {
+          split_ok = false;
+          if (rank == 0) fprintf(stderr, "model: unknown DSGB10_GREEN_CTX=%s (supported: wq, sc2ov; ignoring)\n", gc_env);
+        }
+
+        auto make_ctx = [&](const cudaDevResource& sm_r, unsigned wq_lim, cudaExecutionContext_t& out) {
+          cudaDevResource wq_r = wq_base;
+          wq_r.wqConfig.sharingScope = cudaDevWorkqueueConfigScopeGreenCtxBalanced;
+          wq_r.wqConfig.wqConcurrencyLimit = wq_lim;
+          cudaDevResource res[2] = {sm_r, wq_r};
+          cudaDevResourceDesc_t desc{};
+          if (cudaDevResourceGenerateDesc(&desc, res, 2) != cudaSuccess) return false;
+          return cudaGreenCtxCreate(&out, desc, dev, 0) == cudaSuccess;
+        };
+
+        if (split_ok) {
+          const int want = opt.l2pf ? 4 : 3;
+          bool ok = make_ctx(sm_st, 2, gctx[0]) && make_ctx(sm_side, 1, gctx[1]) && make_ctx(sm_side, 1, gctx[2]);
+          if (ok && want == 4) ok = make_ctx(sm_sc, 1, gctx[3]);
+          if (ok) {
+            ngctx = want;
+            ok = (cudaExecutionCtxStreamCreate(&st, gctx[0], cudaStreamNonBlocking, 0) == cudaSuccess) &&
+                 (cudaExecutionCtxStreamCreate(&sa, gctx[1], cudaStreamNonBlocking, pri_hi) == cudaSuccess) &&
+                 (cudaExecutionCtxStreamCreate(&sb, gctx[2], cudaStreamNonBlocking, pri_hi) == cudaSuccess) &&
+                 (!opt.l2pf || cudaExecutionCtxStreamCreate(&sc, gctx[3], cudaStreamNonBlocking, pri_hi) == cudaSuccess);
+          }
+          if (ok) {
+            gctx_ok = true;
+            if (rank == 0)
+              fprintf(stderr, "model: CUDA 13.5 green contexts on (mode=%s, st=%u SMs, sa/sb=%u SMs, sc=%u SMs, balanced WQ)\n",
+                      gc_env, sm_st.sm.smCount, sm_side.sm.smCount, opt.l2pf ? sm_sc.sm.smCount : 0u);
+          } else {
+            if (sc) { cudaStreamDestroy(sc); sc = nullptr; }
+            if (sb) { cudaStreamDestroy(sb); sb = nullptr; }
+            if (sa) { cudaStreamDestroy(sa); sa = nullptr; }
+            if (st) { cudaStreamDestroy(st); st = nullptr; }
+            for (int i = 0; i < 4; ++i) {
+              if (gctx[i]) { cudaExecutionCtxDestroy(gctx[i]); gctx[i] = nullptr; }
+            }
+            ngctx = 0;
+            if (rank == 0) fprintf(stderr, "model: DSGB10_GREEN_CTX=%s fallback to default streams\n", gc_env);
+          }
+        }
+      }
+    }
+  }
+#endif
+  if (!gctx_ok) {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    // the side streams' few small kernels go ahead of the main stream's queued GEMV CTAs, or they wait
+    // for whole GEMVs to drain (and their results, e.g. the mixes, end up on the critical path)
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
+    if (opt.l2pf) CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
+  }
   if (opt.l2pf) {
-    CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
     l2s = dalloc<dsk::L2pfState>(1);
     dsk::l2pf_tune_env(rank);  // DSGB10_L2PF
   }
@@ -446,8 +522,14 @@ Model::Impl::~Impl() {
   if (exact_mask) cudaFree(exact_mask);
   if (exact_ctl) cudaFree(exact_ctl);
   if (exact_stats) cudaFree(exact_stats);
-  cudaStreamDestroy(sa);
-  cudaStreamDestroy(sb);
+  if (sc) cudaStreamDestroy(sc);
+  if (sa) cudaStreamDestroy(sa);
+  if (sb) cudaStreamDestroy(sb);
+  if (st) cudaStreamDestroy(st);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  for (int i = 0; i < ngctx; ++i)
+    if (gctx[i]) cudaExecutionCtxDestroy(gctx[i]);
+#endif
 }
 
 void Model::Impl::dump(Sink* sink, int L, const char* name, int pos0, int R, const void* dev, size_t row_bytes) {
@@ -1842,9 +1924,11 @@ void Model::Impl::cert_head(int R) {
   const float* Bptr = fp4 ? cert.B4 : cert.B;
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   if (fp4)
-    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog,
+                       R <= 8 ? dsk::GemvCfg{1, 1, 8} : dsk::GemvCfg{1, 2, 8}, st);
   else
-    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog,
+                       R > 8 ? dsk::GemvCfg{1, 2, 8} : dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)Bptr, (const ops::StepIn*)in_d, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask,
                cert.stats, cert.bscale);

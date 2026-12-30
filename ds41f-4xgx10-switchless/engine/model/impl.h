@@ -220,6 +220,11 @@ struct Model::Impl {
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
   dsk::L2pfState* l2s = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  // Optional CUDA 13.5 Green Contexts (DSGB10_GREEN_CTX) owning st, sa, sb, sc.
+  cudaExecutionContext_t gctx[4] = {};
+  int ngctx = 0;
+#endif
 
   // Engram
   const engram::HashMap* emap = nullptr;
