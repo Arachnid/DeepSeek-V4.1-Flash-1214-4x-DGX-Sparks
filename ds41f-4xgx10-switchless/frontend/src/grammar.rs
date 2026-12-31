@@ -11,6 +11,11 @@
 //! - JSON `response_format` with tools on offer (`auto`) → the JSON document or a tool-call block.
 //! - `auto` with a `strict` function → free text; a call block, once the model opens one, is held to
 //!   the tools' schemas (those of the strict tools; any arguments for the others).
+//! - `none` with no other constraint → free text that cannot open a call (`Plan::no_calls`): the tools
+//!   stay in the prompt (the prefix is the one `auto` would reuse), and `｜DSML｜`, like every special
+//!   token, is not text to a plain grammar, so the model never starts the call it would have to drop.
+//!   Unlike a constraint, it is sent only to an engine that takes grammars; on another, the reply is free
+//!   and the stream parser drops a call, as before.
 //!
 //! The grammar never holds `<think>` or `</think>`: for a reply that starts inside reasoning the spec
 //! carries GRAMMAR_AFTER_THINK and rank 0 applies it from the first token after `</think>`.
@@ -102,7 +107,15 @@ pub struct Plan {
     /// The `response_format` to write into the system message (encoding.py's "## Response Format"), so
     /// that the model is told what the grammar will hold it to.
     pub prompt_format: Option<Value>,
+    /// `tool_choice: "none"` without another constraint: a grammar of free text, which holds no special
+    /// token and so no `｜DSML｜` (NO_CALLS). Not a constraint: sent only to an engine that takes
+    /// grammars, never refused.
+    pub no_calls: Option<GrammarSpec>,
 }
+
+/// Any text at all: under a grammar every special token is unsampleable, `｜DSML｜` included (the engine's
+/// grammar/grammar.h; only tool-call grammars see it as text), so this is "anything but a call".
+pub const NO_CALLS_REGEX: &str = r"[\s\S]*";
 
 /// One tool of a structural tag: `<｜DSML｜ invoke name="NAME">\n`, its arguments in the model's own
 /// parameter syntax (xgrammar's `deepseek_v4_1_xml` style over the tool's schema), `</｜DSML｜ invoke>\n`.
@@ -219,7 +232,9 @@ pub fn plan(r: &Map<String, Value>, tools: &[Value], enc: Encoding) -> Result<Pl
             ));
         }
     }
-    Ok(Plan { choice, spec, prompt_format })
+    let no_calls = (choice == ToolChoice::None && spec.is_none())
+        .then(|| GrammarSpec { kind: GRAMMAR_REGEX, flags: 0, body: NO_CALLS_REGEX.as_bytes().to_vec() });
+    Ok(Plan { choice, spec, prompt_format, no_calls })
 }
 
 #[cfg(test)]
@@ -256,6 +271,10 @@ mod tests {
 
     fn spec(req: &Value) -> Option<GrammarSpec> {
         prepare(&cfg(), req).unwrap_or_else(|e| panic!("{req}: {e}")).grammar
+    }
+
+    fn no_calls(req: &Value) -> Option<GrammarSpec> {
+        prepare(&cfg(), req).unwrap_or_else(|e| panic!("{req}: {e}")).no_calls
     }
 
     /// The structural tag of a request, parsed back.
@@ -339,10 +358,21 @@ mod tests {
         // a forced call wins over a response_format
         let (st, _) = structural_of(&chat(json!({"tools": tools(), "tool_choice": "required", "response_format": {"type": "json_object"}})));
         assert_eq!(st["format"]["type"], "sequence");
-        // auto and none, without strict tools: free, as before
+        // auto and none, without strict tools: no constraint, as before
         for choice in [json!("auto"), json!("none"), json!(null), json!({"type": "auto"})] {
             assert_eq!(spec(&chat(json!({"tools": tools(), "tool_choice": choice}))), None);
         }
+        // none: free text that cannot open a call; auto: nothing
+        let free = GrammarSpec { kind: GRAMMAR_REGEX, flags: 0, body: NO_CALLS_REGEX.as_bytes().to_vec() };
+        for req in [json!({"tools": tools(), "tool_choice": "none"}), json!({"tool_choice": "none"}), json!({"tools": [], "tool_choice": "none"})] {
+            assert_eq!(no_calls(&chat(req.clone())), Some(free.clone()), "{req}");
+        }
+        for req in [json!({"tools": tools()}), json!({"tools": tools(), "tool_choice": "auto"}), json!({}), json!({"tools": tools(), "tool_choice": "required"})] {
+            assert_eq!(no_calls(&chat(req.clone())), None, "{req}");
+        }
+        // a real constraint under none is the grammar, and leaves no room for a call already
+        let json_none = chat(json!({"tools": tools(), "tool_choice": "none", "response_format": {"type": "json_object"}}));
+        assert!(spec(&json_none).is_some() && no_calls(&json_none).is_none());
         // 1017's encoding: the name is the one the prompt writes (`namespace::name`); the client's bare
         // name still chooses it
         let ns_tools = json!([{"type": "function", "function": {"name": "search", "namespace": "web"}}, {"type": "function", "function": {"name": "get_time"}}]);
@@ -395,6 +425,7 @@ mod tests {
         assert_eq!(spec(&chat(json!({"tools": ts}))), None);
         ts[1]["function"]["strict"] = json!(true);
         assert_eq!(spec(&chat(json!({"tools": ts, "tool_choice": "none"}))), None);
+        assert!(no_calls(&chat(json!({"tools": ts, "tool_choice": "none"}))).is_some());
     }
 
     #[test]
@@ -413,6 +444,11 @@ mod tests {
             let text = String::from_utf8(on.body).unwrap();
             assert!(!text.contains("think>"), "the grammar never holds the reasoning markers");
         }
+        // the no-calls grammar too: the reasoning is free, the reply after it cannot open a call
+        let req = chat(json!({"tools": tools(), "tool_choice": "none"}));
+        let on = prepare(&thinking, &req).unwrap().no_calls.unwrap();
+        let off = prepare(&cfg(), &req).unwrap().no_calls.unwrap();
+        assert_eq!((on.flags, off.flags), (GRAMMAR_AFTER_THINK, 0));
     }
 
     #[test]
@@ -520,10 +556,12 @@ mod tests {
         assert_eq!(st["format"]["elements"][1]["stop_after_first"], true);
         let (st, _) = structural_of(&to_chat(json!({"tool_choice": {"type": "any", "disable_parallel_tool_use": false}})).unwrap());
         assert_eq!(st["format"]["elements"][1]["stop_after_first"], false);
-        // auto and none: free, as before
+        // auto and none: no constraint, as before; none: the no-calls grammar
         for choice in [json!({"type": "auto"}), json!({"type": "none"}), json!({"type": "auto", "disable_parallel_tool_use": true})] {
             assert_eq!(spec(&to_chat(json!({"tool_choice": choice})).unwrap()), None);
         }
+        assert!(no_calls(&to_chat(json!({"tool_choice": {"type": "none"}})).unwrap()).is_some());
+        assert!(no_calls(&to_chat(json!({"tool_choice": {"type": "auto"}})).unwrap()).is_none());
         // refused: a tool that is not there (a server tool is not), no name, no tools at all
         for (choice, part) in [
             (json!({"type": "tool", "name": "get_tide"}), "not one of the request's tools"),
@@ -1008,6 +1046,36 @@ mod tests {
         // and the server goes on answering
         let (status, r) = post(&f, CHAT, &ask("an order", json!({"response_format": order_format()}))).await;
         assert_eq!((status, &r["choices"][0]["finish_reason"]), (200, &json!("stop")));
+    }
+
+    #[tokio::test]
+    async fn tool_choice_none_cannot_open_a_call() {
+        // an engine that takes grammars: the SUBMIT carries the no-calls grammar, and the reply is text
+        let f = fixture(true, false).await;
+        let none = json!({"tools": tools(), "tool_choice": "none"});
+        let (status, r) = post(&f, CHAT, &ask("MOCK_TOOL get_weather {}", none.clone())).await;
+        assert_eq!(status, 200, "{r}");
+        assert_eq!(r["choices"][0]["message"]["content"], "Calling the tool.");
+        assert!(r["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(r["choices"][0]["finish_reason"], "stop");
+        let mut stream = none.clone();
+        stream["stream"] = json!(true);
+        let (status, events) = post_sse(&f, CHAT, &ask("MOCK_TOOL get_weather {}", stream)).await;
+        assert_eq!(status, 200);
+        let (_, content, calls, finish) = assemble(&events);
+        assert_eq!((content.as_str(), calls.len(), finish.as_deref()), ("Calling the tool.", 0, Some("stop")));
+        // auto: the call, as before
+        let (_, r) = post(&f, CHAT, &ask("MOCK_TOOL get_weather {}", json!({"tools": tools()}))).await;
+        assert_eq!(r["choices"][0]["finish_reason"], "tool_calls");
+        let (_, _, metrics) = http(&f, "GET", "/metrics", None).await;
+        assert!(metrics.contains("tensorfold:tool_calls_masked_requests_total 2\n"), "{metrics}");
+        assert!(metrics.contains("tensorfold:constrained_requests_total{kind=\"regex\"} 0\n"), "{metrics}");
+        // an engine without grammars: no grammar section (the mock would refuse one); the parser drops the call
+        let f = fixture(false, false).await;
+        let (status, r) = post(&f, CHAT, &ask("MOCK_TOOL get_weather {}", none)).await;
+        assert_eq!(status, 200, "{r}");
+        assert_eq!(r["choices"][0]["message"]["content"], "Calling the tool.");
+        assert!(r["choices"][0]["message"].get("tool_calls").is_none());
     }
 
     #[tokio::test]

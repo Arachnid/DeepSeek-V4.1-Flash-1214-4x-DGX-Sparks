@@ -12,6 +12,7 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
   - New settings: `GRAMMAR` (default 1), `DSGB10_GRAMMAR_THREADS`, `DSGB10_GRAMMAR_FORCE`, `DSGB10_GRAMMAR_CHECK`, `DSGB10_GRAMMAR_LOG`; the engine reads `tokenizer.json` beside its binary (installed by the service) or `--tokenizer`.
   - The DSML stream parser now accepts the whitespace xgrammar's tool-call grammar allows between parameters and around non-string values.
   - The build fetches xgrammar from GitHub at configure time.
+  - `tool_choice: "none"` (and Anthropic's `{"type": "none"}`) without a `response_format` sends a free-text grammar (`[\s\S]*`), under which `｜DSML｜` cannot be sampled: the model writes text where it would have opened a call the parser then dropped, leaving an empty reply. The tools stay in the prompt. Not a constraint: sent only to an engine with grammar support, never a 400. `/metrics` counts these as `tensorfold:tool_calls_masked_requests_total`. Such a request is not paired or packed (above).
 
 ## v1.10 (2026-12-30)
 

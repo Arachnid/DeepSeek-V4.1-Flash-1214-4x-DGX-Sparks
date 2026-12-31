@@ -143,6 +143,8 @@ pub struct App {
     context_tokens: Arc<AtomicU64>,
     /// constrained decoding: requests sent to the engine with a grammar, by its kind
     constrained: [AtomicU64; crate::protocol::GRAMMAR_KIND_NAMES.len()],
+    /// `tool_choice: "none"` requests sent with the no-calls grammar (Prepared::no_calls)
+    no_calls: AtomicU64,
 }
 
 impl App {
@@ -178,12 +180,15 @@ impl App {
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
             constrained: Default::default(),
+            no_calls: AtomicU64::new(0),
         })
     }
 
-    fn count_constrained(&self, p: &Prepared) {
+    fn count_constrained(&self, p: &Prepared, sent: &Option<crate::protocol::GrammarSpec>) {
         if let Some(c) = p.grammar.as_ref().and_then(|g| self.constrained.get(g.kind as usize)) {
             c.fetch_add(1, Ordering::Relaxed);
+        } else if sent.is_some() {
+            self.no_calls.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -484,6 +489,11 @@ tensorfold:request_decode_seconds_count {}\n\
     for (kind, n) in crate::protocol::GRAMMAR_KIND_NAMES.iter().zip(&app.constrained).skip(1) {
         body.push_str(&format!("tensorfold:constrained_requests_total{{kind=\"{kind}\"}} {}\n", n.load(Ordering::Relaxed)));
     }
+    // tool_choice "none" sent with the no-calls grammar (not a constraint: not counted above)
+    body.push_str(&format!(
+        "# TYPE tensorfold:tool_calls_masked_requests_total counter\ntensorfold:tool_calls_masked_requests_total {}\n",
+        app.no_calls.load(Ordering::Relaxed)
+    ));
     // the context window from the engine's HELLO: absent while it is not connected, so a scraper
     // shows no value rather than a zero denominator
     if let Some(info) = app.engine.info() {
@@ -545,6 +555,9 @@ pub struct Prepared {
     /// constrained decoding: the grammar the reply is held to (`response_format`, a forced or strict
     /// tool call), sent with the SUBMIT; None for a free reply
     pub grammar: Option<crate::protocol::GrammarSpec>,
+    /// `tool_choice: "none"` (grammar.rs `Plan::no_calls`): free text that cannot open a tool call, sent
+    /// with the SUBMIT in place of `grammar` to an engine that takes grammars; not a constraint
+    pub no_calls: Option<crate::protocol::GrammarSpec>,
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -831,12 +844,14 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let prompt = encoded.text;
     let special_spans = encoded.special_spans;
     // a reply that starts inside reasoning is free until `</think>`; the grammar holds from there
-    let grammar = constraints.spec.map(|mut g| {
+    let after_think = |mut g: crate::protocol::GrammarSpec| {
         if prompt.ends_with(crate::encoding::THINK_START) {
             g.flags |= crate::protocol::GRAMMAR_AFTER_THINK;
         }
         g
-    });
+    };
+    let grammar = constraints.spec.map(after_think);
+    let no_calls = constraints.no_calls.map(after_think);
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -909,6 +924,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         images,
         rows_held: None,
         grammar,
+        no_calls,
     })
 }
 
@@ -1517,6 +1533,12 @@ impl Drop for PlanGuard {
     }
 }
 
+/// The grammar a request's SUBMIT carries: its constraint, else (tool_choice "none") the no-calls
+/// grammar when the engine takes grammars.
+fn sent_grammar(p: &Prepared, info: &crate::protocol::HelloEngine) -> Option<crate::protocol::GrammarSpec> {
+    p.grammar.clone().or_else(|| p.no_calls.clone().filter(|_| info.features & crate::protocol::FEATURE_GRAMMAR != 0))
+}
+
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
     let Some(info) = app.engine.info() else {
@@ -1526,6 +1548,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     if p.grammar.is_some() && info.features & crate::protocol::FEATURE_GRAMMAR == 0 {
         return Err(ApiError::bad_request("structured output not supported by this engine build"));
     }
+    let grammar = sent_grammar(p, &info);
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
@@ -1604,19 +1627,19 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
             | (burst_hint << crate::protocol::FLAG_BURST_SHIFT)
-            | if p.grammar.is_some() { crate::protocol::FLAG_GRAMMAR } else { 0 },
+            | if grammar.is_some() { crate::protocol::FLAG_GRAMMAR } else { 0 },
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
         images: None,
         prediction,
-        grammar: p.grammar.clone(),
+        grammar: grammar.clone(),
     };
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
-            app.count_constrained(p);
+            app.count_constrained(p, &grammar);
             x
         }
         Err(e) => {
@@ -1676,6 +1699,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
 /// `plan_images`). A reused prefix is already in the engine's state; the spans it does not cover are
 /// injected as before.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
+    let grammar = sent_grammar(p, &info);
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     let map_vision_err = |e: String| {
         if crate::vision::is_request_error(&e) {
@@ -1805,7 +1829,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let base_flags = FLAG_KEEP
         | if p.seed.is_some() { FLAG_SEED } else { 0 }
         | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-        | if p.grammar.is_some() { crate::protocol::FLAG_GRAMMAR } else { 0 };
+        | if grammar.is_some() { crate::protocol::FLAG_GRAMMAR } else { 0 };
     let (flags, images_part) = build_image_part(&starts, &rows, &hashes, skipped, suffix_enc, base_flags);
     let submit_template = Submit {
         req_id: 0,
@@ -1823,12 +1847,12 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prompt: Vec::new(),
         images: None,
         prediction: Vec::new(),
-        grammar: p.grammar.clone(),
+        grammar: grammar.clone(),
     };
     let submit = Submit { prompt: plan.ids.clone(), images: Some(images_part), ..submit_template.clone() };
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
-            app.count_constrained(p);
+            app.count_constrained(p, &grammar);
             x
         }
         Err(e) => {

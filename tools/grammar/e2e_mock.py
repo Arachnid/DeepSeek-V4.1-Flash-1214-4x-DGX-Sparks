@@ -150,6 +150,18 @@ def suite(base, tag):
                         check(False, f"{tag} anthropic {tc}: input invalid: {e!r}")
             else:
                 check(r["stop_reason"] == "max_tokens", f"{tag} anthropic {tc}: stop_reason {r['stop_reason']}")
+    # tool_choice "none": the no-calls grammar (free text, no special token) goes through the real compile and matcher
+    for temp in (0, 1):
+        code, r = chat(base, messages=MSG, tools=TOOLS, tool_choice="none", temperature=temp, seed=9, max_tokens=60)
+        what = f"{tag} tool_choice=none T={temp}"
+        check(code == 200, f"{what}: HTTP {code} {str(r)[:200]}")
+        if code == 200:
+            ch = r["choices"][0]
+            check(ch["finish_reason"] in ("stop", "length") and not ch["message"].get("tool_calls"), f"{what}: {str(ch)[:300]}")
+            check("\uff5cDSML\uff5c" not in (ch["message"].get("content") or ""), f"{what}: a DSML marker in the text")
+    with urllib.request.urlopen(base + "/metrics", timeout=30) as m:
+        masked = [l for l in m.read().decode().splitlines() if l.startswith("tensorfold:tool_calls_masked_requests_total ")]
+    check(masked and int(masked[0].split()[1]) >= 2, f"{tag} tool_choice=none was not sent with the no-calls grammar: {masked}")
     # unconstrained requests still work
     code, r = chat(base, messages=MSG, temperature=0, seed=5, max_tokens=20)
     check(code == 200 and r["choices"][0]["finish_reason"] in ("stop", "length"), f"{tag} unconstrained: {code}")
@@ -203,6 +215,8 @@ def main():
         check(code == 400 and "structured output not supported by this engine build" in raw, f"no capability bit: {code} {raw[:200]}")
         code, r = chat(base, messages=MSG, temperature=0, max_tokens=8)
         check(code == 200, f"no capability bit, unconstrained: {code}")
+        code, r = chat(base, messages=MSG, tools=TOOLS, tool_choice="none", temperature=0, seed=5, max_tokens=20)
+        check(code == 200, f"no capability bit, tool_choice none (sent without a grammar): {code} {str(r)[:200]}")
     finally:
         for p in procs:
             p.terminate()

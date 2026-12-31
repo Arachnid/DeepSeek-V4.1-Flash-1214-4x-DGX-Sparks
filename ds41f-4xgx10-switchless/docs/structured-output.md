@@ -24,7 +24,8 @@ OpenAI `POST /v1/chat/completions`:
 | `parallel_tool_calls: false` with either | exactly one call |
 | `tool_choice: "auto"` with a tool marked `strict: true` | free text is unconstrained; once the reply opens a DSML call block, the tool names and arguments are held to the tools' schemas |
 | `response_format` JSON together with `tools` on `auto` | either the JSON document or a call block |
-| `response_format: {"type": "text"}`, or none; `tool_choice: "auto"` / `"none"` without strict tools | unconstrained, as before, bit for bit |
+| `tool_choice: "none"` (with or without tools) and no `response_format` | free text that cannot open a call: a regex of any text, under which `｜DSML｜`, like every special token, is never sampled. The tools stay in the prompt, so the prefix is the one `auto` reuses. Sent only to an engine that takes grammars, never refused; on another the reply is free and the parser drops a call, as before |
+| `response_format: {"type": "text"}`, or none; `tool_choice: "auto"` without strict tools | unconstrained, as before, bit for bit |
 
 Anthropic `POST /v1/messages`: `tool_choice: {"type": "any"}` is `required`, `{"type": "tool", "name": X}` is the
 named form, `disable_parallel_tool_use: true` is `parallel_tool_calls: false`, and `output_config.format` of type

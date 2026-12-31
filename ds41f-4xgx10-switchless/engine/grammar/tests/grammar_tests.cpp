@@ -464,6 +464,50 @@ static void test_tools(Engine& e, const Greedy& /*plain*/) {
   CHECK(ng >= 3 && open.compare(0, std::min(open.size(), text.size()), text, 0, std::min(open.size(), text.size())) == 0);
 }
 
+// tool_choice "none" (frontend/src/grammar.rs NO_CALLS_REGEX): any text, and no special token, so never ｜DSML｜
+static void test_no_calls(Engine& e, const Greedy& tok) {
+  const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+  const int32_t dsml = Greedy(e, true)(D)[0];
+  CHECK(e.token_text(dsml, true) == D && e.token_text(dsml).empty());
+  std::string err;
+  double ms = 0;
+  auto g = e.compile(spec(kRegex, "[\\s\\S]*"), &err, &ms);
+  CHECK(g != nullptr);
+  if (!g) {
+    std::printf("  no-calls grammar: %s\n", err.c_str());
+    return;
+  }
+  const int32_t stop[1] = {1};
+  State st(g, e, false, stop, 1);
+  std::vector<uint32_t> w(kMaskWords);
+  int8_t kind[1];
+  // what the model writes instead of a call: prose, code, markup, a literal "DSML" and bars, other scripts
+  const std::string text = "I can't call get_weather here, but: <b>Paris</b> {\"days\": 3}\n\tfn f() {}\n"
+                           "a literal DSML and \xEF\xBD\x9C bars \xEF\xBD\x9C; caf\xC3\xA9, \xE5\x8C\x97\xE4\xBA\xAC \xF0\x9F\x99\x82";
+  int steps = 0;
+  const double t0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  for (int32_t t : tok(text)) {
+    st.walk(nullptr, 0, w.data(), kind);
+    ++steps;
+    int n = 0;
+    for (int i = 0; i < e.vocab(); ++i) n += mask_allows(w.data(), i);
+    CHECK(mask_allows(w.data(), t) && !mask_allows(w.data(), dsml) && !mask_allows(w.data(), e.think_end()));
+    // the stop is allowed wherever the text is whole characters: inside one (the next token goes on with a
+    // continuation byte) only the bytes that can complete it are
+    const unsigned char b0 = (unsigned char)e.token_text(t)[0];
+    CHECK(mask_allows(w.data(), 1) || (b0 >= 0x80 && b0 < 0xC0 && n < 1000));
+    CHECK(st.commit(t));
+  }
+  const double t1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  int special = 0;
+  for (int t = 128000; t < e.vocab(); ++t) special += mask_allows(w.data(), t) && t != 1;
+  CHECK(special == 0);
+  std::printf("  no-calls grammar: compiled in %.1f ms, %d steps, %.3f ms a step (mask and count)\n", ms, steps,
+              steps ? (t1 - t0) / steps : 0.0);
+  // the stop token ends it anywhere
+  CHECK(st.commit(1) && st.phase() == kTerminated);
+}
+
 static void test_speed(Engine& e) {
   // a typical schema: 30 properties, nesting depth 5. Under 50 ms on the Grace cores is the requirement; this
   // prints what this machine does and fails only past 500 ms (a regression of an order of magnitude).
@@ -625,6 +669,7 @@ int main(int argc, char** argv) {
   test_determinism(*e, tok);
   test_ranks(path, *e, tok);
   test_tools(*e, tok);
+  test_no_calls(*e, tok);
   test_speed(*e);
   test_hub(path, tok);
   test_spec_sim(*e);

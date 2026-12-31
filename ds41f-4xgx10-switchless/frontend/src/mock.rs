@@ -23,7 +23,7 @@
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
 use crate::protocol::{
     read_frame, Done, DoneReason, Frame, GrammarSpec, HelloEngine, Submit, Tokens, FEATURE_GRAMMAR, FLAG_IMAGES_SPARSE,
-    FLAG_KEEP, FLAG_LOGPROBS, GRAMMAR_AFTER_THINK, GRAMMAR_JSON_OBJECT, GRAMMAR_JSON_SCHEMA, GRAMMAR_STRUCTURAL_TAG,
+    FLAG_KEEP, FLAG_LOGPROBS, GRAMMAR_AFTER_THINK, GRAMMAR_JSON_OBJECT, GRAMMAR_REGEX, GRAMMAR_JSON_SCHEMA, GRAMMAR_STRUCTURAL_TAG,
     HELLO_CAP_SPARSE_IMAGES, VERSION,
 };
 use crate::tokenizer::Tokenizer;
@@ -422,6 +422,8 @@ fn constrained(g: &GrammarSpec, last_user: &str) -> Result<Option<String>, Strin
                 t => Err(format!("mock: unsupported structural tag format {t:?}")),
             }
         }
+        // tool_choice "none" (grammar.rs NO_CALLS_REGEX): the plain script, without its call
+        GRAMMAR_REGEX if g.body == crate::grammar::NO_CALLS_REGEX.as_bytes() => Ok(None),
         _ => Err(format!("mock: {} grammars are not scripted", g.kind_name())),
     }
 }
@@ -457,7 +459,11 @@ fn script(prompt: &str, grammar: Option<&GrammarSpec>) -> Result<Script, String>
         let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));
         let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
         text.push_str("Calling the tool.");
-        text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
+        // the no-calls grammar leaves ｜DSML｜ unsampleable: a real model writes text instead
+        let no_calls = grammar.map_or(false, |g| g.kind == GRAMMAR_REGEX && g.body == crate::grammar::NO_CALLS_REGEX.as_bytes());
+        if !no_calls {
+            text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
+        }
     } else if last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
         endless = true;
