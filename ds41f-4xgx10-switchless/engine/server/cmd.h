@@ -17,12 +17,13 @@ namespace srv {
 double now_s();
 void pin_self(int cpu);
 
-// Aborts the process when a step hangs (a collective waiting on a dead peer spins forever).
+// Ends the process when a step hangs (a collective waiting on a dead peer spins forever), and watches this
+// box's memory (memwatch.h): says when it runs low, and leaves the ring when it stays under mem_floor bytes.
 struct Watchdog {
   std::atomic<double> started{0};
   std::atomic<bool> stop{false};
   std::thread th;
-  Watchdog(int timeout_s, comm::Ring& ring);
+  Watchdog(int timeout_s, comm::Ring& ring, int rank, uint64_t mem_floor);
   ~Watchdog();
 };
 
@@ -56,6 +57,7 @@ enum : int32_t {
   kStUnspillWindowFirst,  // state_unspill(h, a, b, true): prioritize window snapshot before end snapshot
   kStKvBind,       // h is a logical slot, a its new token offset, b its capacity
   kStKvMove,       // h slot moves left to a, preserving the first b positions at unchanged capacity
+  kStKvTrim,       // kv_trim(h, a): slot h's session goes on from a position at or below a
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
@@ -84,6 +86,7 @@ enum : int32_t {
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
   kCmdPrefillPair = 22,  // two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2)
+  kCmdPrefillPack = 23,  // multi-session segmented cold exact prefill (2..4 segments on TP=8)
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
 // chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
@@ -98,6 +101,10 @@ struct Cmd {
   // the store's handles of the sessions live in the slots (0: none): pinned like the command's own, so
   // that no allocation evicts the stored part of a session whose working state a slot holds
   int32_t live[model::kMaxSlots] = {};
+  uint32_t empty = 0;  // bit s: slot s holds no session, nor does this command use it (its live KV goes back)
+  // run-time refusal edits (docs/refusal-edits.md): the variant of the session each slot holds (0: stock or none), from
+  // rank 0's sessions (serve.cpp issue); every rank sets the model's table from it first (apply_ops)
+  int32_t slot_edit[model::kMaxSlots] = {};
   int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: tokens[0] is the first step's
   model::Sampling sp{};
   int32_t max_new = 0;  // kCmdDecode: tokens to sample (the loop may compute one more position)
@@ -111,6 +118,12 @@ struct Cmd {
   int32_t pf_lbeg = 0, pf_lend = 0;  // kCmdPrefill: layer slice [pf_lbeg, pf_lend); (0, 0) = unsliced
   int32_t slot2 = -1, rows2 = 0, handle2 = -1;  // kCmdPrefillPair: second segment
   model::Sampling sp2{};
+  int32_t pack_n = 0;  // kCmdPrefillPack: 2..4 cold exact segments (TP=8)
+  uint32_t pack_sample_mask = 0;
+  int32_t pack_slot[model::Model::kMaxPackSegs] = {-1, -1, -1, -1};
+  int32_t pack_rows[model::Model::kMaxPackSegs] = {};
+  int32_t pack_handle[model::Model::kMaxPackSegs] = {-1, -1, -1, -1};
+  model::Sampling pack_sp[model::Model::kMaxPackSegs] = {};
   int32_t handle = -1;     // the session whose window snapshots are taken
   int32_t snap_every = 0;  // kCmdDecode: a window snapshot at every multiple of this position (0: none)
   int32_t n_snaps = 0;     // kCmdPrefill: snapshots inside the chunk; kCmdRows: after the step
@@ -154,7 +167,9 @@ model::Ctl to_ctl(const Cmd& c);
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
 uint64_t run_prefill(model::Model& m, const Cmd& c);
-void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1);
+void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1,
+                      int* out_row0 = nullptr, int* out_row1 = nullptr);
+void run_prefill_pack(model::Model& m, const Cmd& c, uint64_t* outs, int* out_rows = nullptr);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
 

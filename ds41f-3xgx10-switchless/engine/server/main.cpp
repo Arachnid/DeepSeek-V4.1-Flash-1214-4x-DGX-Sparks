@@ -126,6 +126,7 @@
 #include "comm/ring.h"
 #include "common/check.h"
 #include "common/keepfile.h"
+#include "common/mem.h"
 #include "dspark/dspark.h"
 #include "engram/engram.h"
 #include "model/attic.h"
@@ -584,18 +585,6 @@ uint64_t run_id(const Args& a, const srv::ExecutionContract& contract, bool toke
   return h;
 }
 
-// /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
-size_t mem_available() {
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) return 0;
-  char line[256];
-  size_t kb = 0;
-  while (std::fgets(line, sizeof line, f))
-    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-  std::fclose(f);
-  return kb << 10;
-}
-
 // This process's resident host memory, bytes
 size_t resident() {
   FILE* f = std::fopen("/proc/self/statm", "r");
@@ -610,7 +599,7 @@ void mem_report(int rank, const char* when) {
   size_t dfree = 0, dtotal = 0;
   CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
   std::printf("rank %d: %s; free device memory %.2f GiB, available host memory %.2f GiB, resident %.2f GiB\n", rank,
-              when, dfree / 1073741824.0, mem_available() / 1073741824.0, resident() / 1073741824.0);
+              when, dfree / 1073741824.0, common::mem_available() / 1073741824.0, resident() / 1073741824.0);
 }
 
 }  // namespace
@@ -678,6 +667,7 @@ int main(int argc, char** argv) {
   dsw::WeightFile wf(a.weights, a.rank, comm::kRanks);  // refuses another rank's file
   dsw::LoadOptions lo;
   lo.split_main_scales = dsw::compact_scales();
+  lo.slab_of = [](const dsw::DeviceTensor& t) { return model::Model::weight_slab(t.name); };
   lo.threads = a.threads;
   lo.select = [&a](const dsw::DeviceTensor& t) {
     if (t.name.rfind("mtp.", 0) == 0) return a.spec && a.draft_weights.empty();
@@ -707,7 +697,7 @@ int main(int argc, char** argv) {
   if (!a.head_raw) {  // after bind_spec: DSpark's FP8 head comes from the raw one
     const double t1 = now_s();
     int raw = 0;
-    const size_t hb = m.code_head(&raw);
+    const size_t hb = m.code_head(&raw, &wf);
     std::printf("rank %d: the head coded in %.2f s: %.1f MB in place of %.1f (%d tiles raw)\n", a.rank, now_s() - t1,
                 hb / 1e6, (double)model::vocab_n(a.rank) * model::kDim * 2 / 1e6, raw);
   }
@@ -733,7 +723,7 @@ int main(int argc, char** argv) {
   // modes that prefill through it with --big); every rank's free device memory afterwards goes to
   // rank 0's log
   if (a.mode == "serve" || (a.big && a.mode != "prefill" && a.mode != "bench")) {
-    const uint64_t mine = m.prefill_init(ring);
+    const uint64_t mine = m.prefill_init(ring, &wf);
     uint64_t all[comm::kRanks] = {};
     ring.allgather_host(&mine, all, sizeof mine);
     if (a.rank == 0) {
@@ -751,6 +741,7 @@ int main(int argc, char** argv) {
   const std::string disk_tag = a.disk_tag.empty() ? "" : "." + a.disk_tag;
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   if (a.mode == "serve") {
+    m.prepare_sample_graphs();
     if (a.spec) m.spec_graphs();
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's
@@ -803,7 +794,8 @@ int main(int argc, char** argv) {
     }
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
-    const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
+    const size_t avail = common::mem_available(), margin = (size_t)(a.session_margin_gib * gib);
+    const size_t eff_dfree = common::effective_device_free(dfree, dtotal);
     const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
     // a prefaulted cache is already committed, so it is already missing from MemAvailable
     const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
@@ -811,7 +803,7 @@ int main(int argc, char** argv) {
     const uint64_t attic_avail = model::attic::probe_largest(&attic_why);
     const uint64_t mine[4] = {
         dfree, avail,
-        std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
+        std::min(eff_dfree > margin ? eff_dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0),
         attic_avail};
     uint64_t all[comm::kRanks][4] = {};
     ring.allgather_host(mine, all, sizeof mine);

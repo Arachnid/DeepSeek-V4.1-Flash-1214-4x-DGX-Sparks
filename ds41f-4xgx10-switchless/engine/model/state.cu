@@ -116,6 +116,16 @@ bool Pool::take_at(size_t off, size_t bytes) {
   return true;
 }
 
+size_t Pool::take_last(size_t unit, size_t from) {
+  for (auto it = free.rbegin(); it != free.rend(); ++it) {
+    const size_t end = (it->first + it->second) / unit * unit;
+    if (end < unit || end - unit < std::max(it->first, from)) continue;
+    take_at(end - unit, unit);
+    return end - unit;
+  }
+  return kNone;
+}
+
 size_t Pool::largest() const {
   size_t n = 0;
   for (const auto& f : free) n = std::max(n, f.second);
@@ -333,53 +343,104 @@ void Model::Impl::state_keep(uint64_t gen) {
                 "in %.1f ms\n", n, s.dbytes / 1073741824.0, 1e3 * (t1 - t0), f.size() / 1024.0, 1e3 * (wall_s() - t1));
 }
 
-void Model::Impl::state_reserve(size_t bytes, size_t attic_bytes) {
+void Model::Impl::state_reserve(size_t bytes, size_t attic_bytes, size_t limit) {
   Store& s = store_of();
   if (s.pool.base) die("state: the store's pool is reserved once");
-  bytes = bytes / kPoolGrain * kPoolGrain;
+  bytes = bytes / attic::kSlice * attic::kSlice;
   if (!bytes) return;
-  if (attic_bytes > 0) {
-    auto ap = std::make_unique<attic::Pool>();
-    std::string why;
-    const size_t aligned = bytes / attic::kSlice * attic::kSlice;
-    if (aligned > 0 && ap->reserve(aligned, std::min(attic_bytes, aligned), &why)) {
-      s.pool.base = ap->base();
-      s.pool.size = ap->size();
-      s.pool.free.emplace(0, ap->size());
-      s.attic_pool = std::move(ap);
-      return;
-    }
-    std::printf("attic: rank %d: falling back to cudaMalloc (%s)\n", rank, why.c_str());
+  // what the warm-up's steps left live is no session's, and its memory is not the pool's
+  for (int i = 0; i < nslots; ++i) kv_trim(i, 0);
+  auto mem = std::make_unique<attic::Pool>();
+  std::string why;
+  if (attic_bytes > 0 && !mem->reserve(bytes, std::min(attic_bytes, bytes), &why)) {
+    std::printf("attic: rank %d: going on without it (%s)\n", rank, why.c_str());
+    attic_bytes = 0;
   }
-  void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, bytes));
-  s.pool.base = static_cast<uint8_t*>(p);
-  s.pool.size = bytes;
-  s.pool.free.emplace(0, bytes);
+  if (!attic_bytes && !mem->reserve(bytes, 0, &why)) die("state: the store's pool of %zu bytes: %s", bytes, why.c_str());
+  s.pool.base = mem->base();
+  s.pool.size = mem->size();
+  s.pool.free.emplace(0, mem->size());
+  s.limit = std::min(limit, mem->size());
+  s.mem = std::move(mem);
 }
 
-// A block for session h. While none is free, the least recently used session that the current command
-// does not use is evicted (every rank evicts the same): spilled to the disk tier, or freed without one;
-// nullptr when none is left to evict.
+// ---- the live KV's memory (live_kv.h) -------------------------------------------------------------
+
+void Model::Impl::kv_grow(int slot, int to) {
+  Store& s = store_of();
+  const auto take = [&]() -> LiveKv::Chunk {
+    while (s.mem) {
+      const size_t off = s.pool.take_last(LiveKv::kChunk, s.mem->attic_size());
+      if (off != Pool::kNone) return {s.mem->slice(off), off};
+      if (store_make_room(-1)) continue;
+      // Only the sessions of this command and of the slots are left. The latter's pages are copies of what
+      // the slots hold; the next save starts them again (state_save).
+      size_t gone = 0;
+      for (const int h : s.in_slots) {
+        const auto it = s.sess.find(h);
+        if (it == s.sess.end() || it->second.disk || it->second.pages.empty()) continue;
+        for (uint8_t* p : it->second.pages) store_release(p, kPageBytes);
+        gone += it->second.pages.size();
+        it->second.pages.clear();
+        it->second.saved = 0;
+        break;
+      }
+      if (gone) continue;
+      if (!s.own_said && rank == 0)
+        std::printf("state: the live KV goes past the pool (%.2f GiB live, %.2f of %.2f GiB stored)\n",
+                    live->bytes() / 1073741824.0, s.bytes / 1073741824.0, s.pool.size / 1073741824.0);
+      s.own_said = true;
+      break;
+    }
+    return LiveKv::own_chunk();
+  };
+  // Zeroed on the stream: behind whatever still reads or writes the block as the store's, ahead of the step
+  // this is for; and every rank's bytes are alike whatever theirs were before.
+  live->grow(slot, to, take, [&](uint64_t va, size_t bytes) {
+    CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void*>(va), 0, bytes, st));
+  });
+}
+
+void Model::Impl::kv_trim(int slot, int to) {
+  if (!live || live->held(slot) <= live->need(slot, to)) return;
+  drain();
+  CUDA_CHECK(cudaDeviceSynchronize());  // the prefill's side streams too: an address in use cannot go
+  Store& s = store_of();
+  live->shrink(slot, to, [&](const LiveKv::Chunk& c) {
+    if (c.off == LiveKv::kOwn) LiveKv::free_own(c);
+    else s.pool.give_off(c.off, LiveKv::kChunk);
+  });
+}
+
+// The least recently used session that the current command does not use, nor h, is evicted (every rank evicts
+// the same): spilled to the disk tier, or freed without one. False when none is left to evict.
+bool Model::Impl::store_make_room(int h) {
+  Store& s = store_of();
+  int victim = -1;
+  uint64_t oldest = UINT64_MAX;
+  for (const auto& [k, ss] : s.sess)
+    if (k != h && !ss.disk && ss.used < oldest && std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end())
+      victim = k, oldest = ss.used;
+  if (victim < 0) return false;
+  state_spill(victim);
+  return true;
+}
+
+// A block for session h, others evicted while none is free; nullptr when none is left to evict.
 uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
   Store& s = store_of();
   for (;;) {
-    if (uint8_t* p = s.pool.take(bytes)) {
-      s.bytes += Pool::round(bytes);
-      return p;
-    }
-    int victim = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (const auto& [k, ss] : s.sess)
-      if (k != h && !ss.disk && ss.used < oldest && std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end())
-        victim = k, oldest = ss.used;
-    if (victim < 0) {
-      if (rank == 0)
-        std::printf("state: no room for %.1f MiB of session %d's state (%.2f of %.2f GiB in use)\n",
-                    bytes / 1048576.0, h, s.bytes / 1073741824.0, s.pool.size / 1073741824.0);
-      return nullptr;
-    }
-    state_spill(victim);
+    if (s.bytes + Pool::round(bytes) <= s.limit)
+      if (uint8_t* p = s.pool.take(bytes)) {
+        s.bytes += Pool::round(bytes);
+        return p;
+      }
+    if (store_make_room(h)) continue;
+    if (rank == 0)
+      std::printf("state: no room for %.1f MiB of session %d's state (%.2f GiB stored and %.2f live of %.2f)\n",
+                  bytes / 1048576.0, h, s.bytes / 1073741824.0, (live ? live->bytes() : 0) / 1073741824.0,
+                  s.pool.size / 1073741824.0);
+    return nullptr;
   }
 }
 
@@ -599,6 +660,74 @@ Store::Sess& use_blocks(Model::Impl& m, int h) {
   return s.use(h);
 }
 
+// Batches independent D2D copies into one cudaMemcpyBatchAsync submission on CUDA 13+ drivers
+// (falls back to individual cudaMemcpyAsync calls when unsupported or count <= 1).
+struct D2DBatch {
+  std::vector<void*> dsts;
+  std::vector<const void*> srcs;
+  std::vector<size_t> sizes;
+
+  void reserve(size_t n) {
+    dsts.reserve(n);
+    srcs.reserve(n);
+    sizes.reserve(n);
+  }
+  void add(void* dst, const void* src, size_t n) {
+    if (!n) return;
+    dsts.push_back(dst);
+    srcs.push_back(src);
+    sizes.push_back(n);
+  }
+  void flush(cudaStream_t st) {
+    const size_t n = dsts.size();
+    if (!n) return;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    static const bool use_batch = []() {
+      int drv = 0;
+      return cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 13000;
+    }();
+    if (use_batch && n > 1) {
+      cudaMemcpyAttributes attr{};
+      attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+      size_t attr_idx = 0;
+      const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n, &attr, &attr_idx, 1, st);
+      if (e == cudaSuccess) return;
+      cudaGetLastError();  // clear and fall back cleanly
+    }
+#endif
+    for (size_t i = 0; i < n; ++i)
+      CUDA_CHECK(cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDeviceToDevice, st));
+  }
+};
+
+// positions [p0, p1) between a ring and a linear buffer (row bytes per position), at most 256 of them
+void ring_rows(uint8_t* ring, uint8_t* lin, size_t row, int p0, int p1, bool to_lin, D2DBatch& b) {
+  for (int q = p0; q < p1;) {
+    const int slot = q & (attn::kRing - 1), n = std::min(p1 - q, attn::kRing - slot);
+    uint8_t* r = ring + (size_t)slot * row;
+    uint8_t* l = lin + (size_t)(q - p0) * row;
+    b.add(to_lin ? l : r, to_lin ? r : l, (size_t)n * row);
+    q += n;
+  }
+}
+
+// the draft module's windows, positions [p0, p1) or whole (p0 < 0), to or from buf
+void spec_windows(const Spec& sp, uint8_t* buf, int p0, int p1, bool to_buf, D2DBatch& b) {
+  const size_t n = p0 < 0 ? attn::kRing : (size_t)(p1 - p0);
+  for (int k = 0; k < dspark::kBlocks; ++k) {
+    const attn::Window w = sp.draft->window(k);
+    uint8_t* kv = buf + (size_t)k * n * kSpecSlot;
+    uint8_t* sc = kv + n * kHead;
+    if (p0 < 0) {
+      b.add(to_buf ? kv : w.kv, to_buf ? w.kv : kv, n * kHead);
+      b.add(to_buf ? sc : w.sc, to_buf ? w.sc : sc, n * kHead / 32);
+    } else {
+      ring_rows(w.kv, kv, kHead, p0, p1, to_buf, b);
+      ring_rows(w.sc, sc, kHead / 32, p0, p1, to_buf, b);
+    }
+  }
+}
+
 }  // namespace
 
 void Model::Impl::store_release(uint8_t* p, size_t bytes) {
@@ -610,16 +739,19 @@ void Model::Impl::store_release(uint8_t* p, size_t bytes) {
 
 // Compressed caches of positions [from, to): entries [from / ratio, to / ratio) of every kv source
 // (an entry is complete once its last position is in). Without room for every page, as far as the
-// pages go.
+// pages go. From an earlier position when the pages before `from` went to make room (kv_grow): the slot
+// holds the session from 0 on.
 void Model::Impl::state_save(int h, int from, int to) {
   Store::Sess& ss = use_blocks(*this, h);
-  if (from > ss.saved) die("state: session %d saves [%d, %d) with %d saved", h, from, to, ss.saved);
+  from = std::min(from, ss.saved);
   while ((int)ss.pages.size() * kPagePos < to) {
     uint8_t* p = store_alloc(h, kPageBytes);
     if (!p) break;
     ss.pages.push_back(p);
   }
   to = std::min(to, (int)ss.pages.size() * kPagePos);
+  D2DBatch batch;
+  batch.reserve(64);
   for (int k = 0; k < kKvSlots; ++k) {
     const int ratio = k < 3 ? 2 : 1, E = kPagePos / ratio;
     const KvSrc& src = kvs[k];
@@ -627,11 +759,12 @@ void Model::Impl::state_save(int h, int from, int to) {
     for (int j = from / ratio, j1 = to / ratio; j < j1;) {
       const int pi = j / E, n = std::min(j1, (pi + 1) * E) - j;
       for (int a = 0; a < 4; ++a)
-        CUDA_CHECK(cudaMemcpyAsync(ss.pages[pi] + page_off(k, a) + (size_t)(j - pi * E) * kArr[a], arr[a] + (size_t)j * kArr[a],
-                                   (size_t)n * kArr[a], cudaMemcpyDeviceToDevice, st));
+        batch.add(ss.pages[pi] + page_off(k, a) + (size_t)(j - pi * E) * kArr[a], arr[a] + (size_t)j * kArr[a],
+                  (size_t)n * kArr[a]);
       j += n;
     }
   }
+  batch.flush(st);
   ss.saved = std::max(ss.saved, to);
 }
 
@@ -639,6 +772,9 @@ void Model::Impl::state_load(int h, int to) {
   if (!store_of().sess.count(h)) die("state: session %d loads with nothing stored", h);
   Store::Sess& ss = use_blocks(*this, h);
   if (to > ss.saved) die("state: session %d loads %d positions of %d", h, to, ss.saved);
+  kv_ensure(cur_slot, to);
+  D2DBatch batch;
+  batch.reserve(64);
   for (int k = 0; k < kKvSlots; ++k) {
     const int ratio = k < 3 ? 2 : 1, E = kPagePos / ratio;
     const KvSrc& dst = kvs[k];
@@ -646,44 +782,13 @@ void Model::Impl::state_load(int h, int to) {
     for (int j = 0, j1 = to / ratio; j < j1;) {
       const int pi = j / E, n = std::min(j1, (pi + 1) * E) - j;
       for (int a = 0; a < 4; ++a)
-        CUDA_CHECK(cudaMemcpyAsync(arr[a] + (size_t)j * kArr[a], ss.pages[pi] + page_off(k, a) + (size_t)(j - pi * E) * kArr[a],
-                                   (size_t)n * kArr[a], cudaMemcpyDeviceToDevice, st));
+        batch.add(arr[a] + (size_t)j * kArr[a], ss.pages[pi] + page_off(k, a) + (size_t)(j - pi * E) * kArr[a],
+                  (size_t)n * kArr[a]);
       j += n;
     }
   }
+  batch.flush(st);
 }
-
-namespace {
-
-// positions [p0, p1) between a ring and a linear buffer (row bytes per position), at most 256 of them
-void ring_rows(uint8_t* ring, uint8_t* lin, size_t row, int p0, int p1, bool to_lin, cudaStream_t st) {
-  for (int q = p0; q < p1;) {
-    const int slot = q & (attn::kRing - 1), n = std::min(p1 - q, attn::kRing - slot);
-    uint8_t* r = ring + (size_t)slot * row;
-    uint8_t* l = lin + (size_t)(q - p0) * row;
-    CUDA_CHECK(cudaMemcpyAsync(to_lin ? l : r, to_lin ? r : l, (size_t)n * row, cudaMemcpyDeviceToDevice, st));
-    q += n;
-  }
-}
-
-// the draft module's windows, positions [p0, p1) or whole (p0 < 0), to or from b
-void spec_windows(const Spec& sp, uint8_t* b, int p0, int p1, bool to_buf, cudaStream_t st) {
-  const size_t n = p0 < 0 ? attn::kRing : (size_t)(p1 - p0);
-  for (int k = 0; k < dspark::kBlocks; ++k) {
-    const attn::Window w = sp.draft->window(k);
-    uint8_t* kv = b + (size_t)k * n * kSpecSlot;
-    uint8_t* sc = kv + n * kHead;
-    if (p0 < 0) {
-      CUDA_CHECK(cudaMemcpyAsync(to_buf ? kv : w.kv, to_buf ? w.kv : kv, n * kHead, cudaMemcpyDeviceToDevice, st));
-      CUDA_CHECK(cudaMemcpyAsync(to_buf ? sc : w.sc, to_buf ? w.sc : sc, n * kHead / 32, cudaMemcpyDeviceToDevice, st));
-    } else {
-      ring_rows(w.kv, kv, kHead, p0, p1, to_buf, st);
-      ring_rows(w.sc, sc, kHead / 32, p0, p1, to_buf, st);
-    }
-  }
-}
-
-}  // namespace
 
 // A snapshot's block (the caller fills it), or nullptr when the store has no room for it.
 uint8_t* Model::Impl::state_snap_buf(int h, int pos) {
@@ -707,11 +812,14 @@ void Model::Impl::state_snap(int h, int pos) {
   if (pos < kSnapRows) die("state: snapshot at %d", pos);
   uint8_t* b = state_snap_buf(h, pos);
   if (!b) return;
+  D2DBatch batch;
+  batch.reserve(kLayers * 4 + dspark::kBlocks * 4);
   for (int L = 0; L < kLayers; ++L) {
-    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, true, st);
-    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, true, st);
+    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, true, batch);
+    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, true, batch);
   }
-  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, true, st);
+  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, true, batch);
+  batch.flush(st);
 }
 
 // The draft module's windows into the snapshot at pos, which the prefill took (none: not taken).
@@ -720,7 +828,12 @@ void Model::Impl::state_snap_spec(int h, int pos) {
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
   const auto b = it->second.snaps.find(pos);
-  if (b != it->second.snaps.end()) spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, st);
+  if (b != it->second.snaps.end()) {
+    D2DBatch batch;
+    batch.reserve(dspark::kBlocks * 4);
+    spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, batch);
+    batch.flush(st);
+  }
 }
 
 void Model::Impl::state_restore(int h, int pos) {
@@ -728,11 +841,14 @@ void Model::Impl::state_restore(int h, int pos) {
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.snaps.count(pos)) die("state: session %d has no snapshot at %d", h, pos);
   uint8_t* b = ss.snaps.at(pos);
+  D2DBatch batch;
+  batch.reserve(kLayers * 4 + dspark::kBlocks * 4);
   for (int L = 0; L < kLayers; ++L) {
-    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, false, st);
-    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, false, st);
+    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, false, batch);
+    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, false, batch);
   }
-  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, false, st);
+  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, false, batch);
+  batch.flush(st);
 }
 
 void Model::Impl::state_snap_end(int h, int pos) {
@@ -744,16 +860,18 @@ void Model::Impl::state_snap_end(int h, int pos) {
   }
   ss.end_pos = pos;
   uint8_t* b = ss.end;
+  D2DBatch batch;
+  batch.reserve(kLayers * 2 + kKvSlots * 2 + dspark::kBlocks * 2);
   for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
-    CUDA_CHECK(cudaMemcpyAsync(b, ring_kv[L], (size_t)attn::kRing * kHead, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(b + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32,
-                               cudaMemcpyDeviceToDevice, st));
+    batch.add(b, ring_kv[L], (size_t)attn::kRing * kHead);
+    batch.add(b + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32);
   }
   for (int k = 0; k < kKvSlots; ++k, b += kCarryBytes) {
-    CUDA_CHECK(cudaMemcpyAsync(b, kvs[k].carry_kv, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(b + kCarryBytes / 2, kvs[k].carry_sc, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
+    batch.add(b, kvs[k].carry_kv, kCarryBytes / 2);
+    batch.add(b + kCarryBytes / 2, kvs[k].carry_sc, kCarryBytes / 2);
   }
-  if (spec) spec_windows(*spec, ss.end + kEndBytes, -1, 0, true, st);
+  if (spec) spec_windows(*spec, ss.end + kEndBytes, -1, 0, true, batch);
+  batch.flush(st);
 }
 
 void Model::Impl::state_restore_end(int h) {
@@ -761,16 +879,18 @@ void Model::Impl::state_restore_end(int h) {
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.end) die("state: session %d has no end snapshot", h);
   const uint8_t* b = ss.end;
+  D2DBatch batch;
+  batch.reserve(kLayers * 2 + kKvSlots * 2 + dspark::kBlocks * 2);
   for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
-    CUDA_CHECK(cudaMemcpyAsync(ring_kv[L], b, (size_t)attn::kRing * kHead, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(ring_sc[L], b + (size_t)attn::kRing * kHead, (size_t)attn::kRing * kHead / 32,
-                               cudaMemcpyDeviceToDevice, st));
+    batch.add(ring_kv[L], b, (size_t)attn::kRing * kHead);
+    batch.add(ring_sc[L], b + (size_t)attn::kRing * kHead, (size_t)attn::kRing * kHead / 32);
   }
   for (int k = 0; k < kKvSlots; ++k, b += kCarryBytes) {
-    CUDA_CHECK(cudaMemcpyAsync(kvs[k].carry_kv, b, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(kvs[k].carry_sc, b + kCarryBytes / 2, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
+    batch.add(kvs[k].carry_kv, b, kCarryBytes / 2);
+    batch.add(kvs[k].carry_sc, b + kCarryBytes / 2, kCarryBytes / 2);
   }
-  if (spec) spec_windows(*spec, ss.end + kEndBytes, -1, 0, false, st);
+  if (spec) spec_windows(*spec, ss.end + kEndBytes, -1, 0, false, batch);
+  batch.flush(st);
 }
 
 // What session h holds from position `from` on no longer belongs to its history: snapshots above it,
@@ -864,12 +984,26 @@ void Model::Impl::state_drop_snap(int h, int pos) {
   it->second.snaps.erase(i);
 }
 
-void Model::state_reserve(size_t bytes, size_t attic_bytes) { d_->state_reserve(bytes, attic_bytes); }
-size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->pool.size : 0; }
+void Model::state_reserve(size_t bytes, size_t attic_bytes, size_t limit) { d_->state_reserve(bytes, attic_bytes, limit); }
+size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->limit : 0; }
+size_t Model::state_pool() const { return d_->store_s ? d_->store_s->pool.size : 0; }
 size_t Model::state_attic_capacity() const {
-  return (d_->store_s && d_->store_s->attic_pool) ? d_->store_s->attic_pool->attic_size() : 0;
+  return (d_->store_s && d_->store_s->mem) ? d_->store_s->mem->attic_size() : 0;
 }
-void Model::state_pin(const std::vector<int>& h) { d_->store_of().pinned = h; }
+void Model::state_pin(const std::vector<int>& h, const std::vector<int>& in_slots) {
+  Store& s = d_->store_of();
+  s.pinned = h;
+  s.in_slots.clear();
+  for (const int k : in_slots)
+    if (std::find(h.begin(), h.end(), k) == h.end()) s.in_slots.push_back(k);
+  s.pinned.insert(s.pinned.end(), s.in_slots.begin(), s.in_slots.end());
+}
+void Model::kv_trim(int slot, int positions) { d_->kv_trim(slot, positions); }
+size_t Model::kv_bytes(int slot) const {
+  if (!d_->live) return 0;
+  return slot < 0 ? d_->live->bytes() : d_->live->held(slot) * LiveKv::kChunk;
+}
+size_t Model::kv_full_bytes() const { return d_->live ? d_->live->full_bytes() : 0; }
 std::vector<int> Model::state_evicted() {
   std::vector<int> v;
   if (d_->store_s) v.swap(d_->store_s->evicted);

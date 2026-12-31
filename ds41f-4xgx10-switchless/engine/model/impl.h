@@ -18,6 +18,9 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "model/live_kv.h"
+#include "kernels/edit.h"
+#include "model/edits.h"
 #include "model/model.h"
 #include "model/ops.h"
 
@@ -84,16 +87,17 @@ struct LayerW {
 
 struct KvSrc {  // a kv-source layer's compressed KV, index keys and compressor carry (replicated)
   uint8_t *ckv, *csc, *ik, *iksc;
-  int cap;
+  int cap;   // entries a slot unit may hold
+  int step;  // entries from a unit to the next (LiveKv::step(cap): the addresses of whole chunks; the pool's: cap)
   float *carry_kv, *carry_sc;
   attn::Compressed compressed() const { return attn::Compressed{ckv, csc, cap}; }
   attn::IndexKeys keys() const { return attn::IndexKeys{ik, iksc, cap}; }
-  // session slots: slot s's buffers are slot 0's + s strides (whole caches of cap entries; the carries' 16
+  // session slots: slot s's buffers are slot 0's + s strides (whole caches of step entries; the carries' 16
   // rows of kHead floats)
-  size_t ckv_stride() const { return (size_t)cap * 256; }
-  size_t csc_stride() const { return (size_t)cap * 32; }
-  size_t ik_stride() const { return (size_t)cap * 64; }
-  size_t iksc_stride() const { return (size_t)cap * 4; }
+  size_t ckv_stride() const { return (size_t)step * 256; }
+  size_t csc_stride() const { return (size_t)step * 32; }
+  size_t ik_stride() const { return (size_t)step * 64; }
+  size_t iksc_stride() const { return (size_t)step * 4; }
   static constexpr size_t kCarryStride = 16 * kHead;  // floats
   KvSrc at(int s, int extent) const {
     KvSrc k = *this;
@@ -151,6 +155,7 @@ struct Model::Impl {
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
   int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
+  std::unique_ptr<detail::LiveKv> live;  // the memory behind kvs0 (live_kv.h; none with opt.kv_pool)
   int kv_unit[kMaxSlots] = {};  // address in kvs0, distinct from the window/Engram slot
   // Eager and paired prefill must see the same movable planes and fixed carries.
   detail::KvSrc slot_kv(int s, int k) const {
@@ -217,6 +222,11 @@ struct Model::Impl {
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
   dsk::L2pfState* l2s = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  // Optional CUDA 13.5 Green Contexts (DSGB10_GREEN_CTX) owning st, sa, sb, sc.
+  cudaExecutionContext_t gctx[4] = {};
+  int ngctx = 0;
+#endif
 
   // Engram
   const engram::HashMap* emap = nullptr;
@@ -301,6 +311,54 @@ struct Model::Impl {
   void cert_head(int R);
   ops::CertSample cert_sample_ctx(cudaGraphConditionalHandle h_fb, bool has_hfb, bool fb_switch, int max_r = 16) const;
 
+  // run-time refusal edits (docs/refusal-edits.md; edits.h, kernels/edit.h, edit_step.cu). With no edit file loaded
+  // nothing below is launched or captured: the steps are the unedited engine's.
+  struct Edits {
+    uint32_t loaded = 1;     // bit v: variant v is served (stock always)
+    uint64_t digest = 0;     // of the loaded files (every rank's must be rank 0's)
+    int sites[kVars] = {};   // per variant: the edited (layer, site) pairs, a row's count after a full pass
+    EditFile file[kVars];    // the parsed files (host)
+    dsk::EditSite attn[kLayers], shexp[kLayers];  // each layer's wo_b and shared-expert w2 sites (device tables)
+    std::vector<void*> bufs;
+    // DSGB10_EDIT_CHECK=1: graph steps count each row's corrections (cnt) against its variant (exp), rings by step;
+    // eager prefill calls count each (layer, site)'s corrected rows (pf_cnt [kLayers][2])
+    bool check = false;
+    uint32_t* cnt = nullptr;
+    int32_t* exp = nullptr;
+    uint32_t* pf_cnt = nullptr;
+    uint32_t *cnt_h = nullptr;
+    int32_t* exp_h = nullptr;
+    cudaEvent_t ev[ops::kOutSlots] = {};
+    bool pending[ops::kOutSlots] = {};
+    uint64_t steps = 0, rows = 0;  // checked
+    // and the values the shared expert's decode correction reads (kernels/edit.h edit_check_h): the prefill GEMM's
+    // activations in chk_ws, each step's results in chk ([kOutSlots][kEditHOut], a ring as cnt)
+    void* chk_ws = nullptr;
+    uint32_t* chk = nullptr;
+    uint32_t* chk_h = nullptr;
+    uint64_t h_rows = 0;
+    float h_max = 0.f;
+    bool pf_ffn[kLayers] = {};     // the prefill call ran layer L's MoE (its shared expert)
+  } ed;
+  int32_t slot_edit[kMaxSlots] = {};  // the variant of the session each slot holds (Model::set_slot_edits)
+  int32_t pf_var = 0;                 // the variant of the prefill call in progress: its slot's
+  bool edits_any() const { return ed.loaded != 1; }
+  void load_edits(const std::string* paths);
+  void fill_edits(ops::StepIn& in, const int* sess_slot, int nsess);  // StepIn::edit_var from the sessions' slots
+  dsk::EditRows edit_step_rows(int row0 = 0) const;  // a graph step's rows: their variants from in_d
+  // graph steps (model.cu attention / ffn): wo_b's partial (x: this rank's input slice oq/os) and the MoE partial
+  void edit_attn_step(int L, int R);
+  void edit_shared_step(int L, int r0, int m, const dsk::SharedH& h);
+  const dsk::EditHook* edit_shared_hook(int L, bool step);  // moe_prefill's shout (step: rows from in_d), or null
+  void edit_expect_step();    // forward_body: the debug check's expected variants
+  void edit_check_launch(uint64_t n);  // after step n's launch (debug): its counts to the host
+  void edit_check_wait(uint64_t n);    // wait(n) (debug): the counts against the variants
+  // eager prefill calls (prefill.cu): the call's variant is pf_var
+  void pf_edit_begin();
+  void pf_edit_end(int l0, int l1, bool replay, bool rows);  // rows: this rank owned rows of the call
+  void pf_edit_wob(int L, int k, bf16* y, int rows, const uint8_t* xq, const uint8_t* xs);  // input slice k's partial
+  void pf_edit_attn_out(int L, bf16* sub, int rows);  // the summed attention output (projections)
+
   Impl(int r, const Options& op);
   ~Impl();
 
@@ -363,6 +421,8 @@ struct Model::Impl {
   uint64_t run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // fill the next StepIn slot (the step's number n) and record its Engram seqs
   ops::StepIn& next_in(uint64_t n, int R, int pos0, const int32_t* tokens, const Sampling& sp);
+  ops::StepIn& next_in_pack(uint64_t n, int m, const int* pos, const int32_t* tokens, const int* units,
+                            const int* slots, const Sampling* const* sps);
   void engram_late(int pos0, int R, const int32_t* tokens);
   const ops::SampleOut& wait(uint64_t n);
   void wait_done(uint64_t n) {  // step n has finished (its StepIn slot and Engram buffers are free)
@@ -376,6 +436,10 @@ struct Model::Impl {
 
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
   void prefill_alloc(comm::Ring* ring = nullptr);
+  dsw::WeightFile* file = nullptr;  // bind's, for the groups prefill_alloc replaces
+  // The steps read this rank's slices of layers 0 .. n - 1 in the gathered copies from now on; group g's go.
+  // Only at startup (prefill_init): a captured step graph holds the weights' addresses.
+  void use_gathered(int g, int n);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set, int next_set_ag = -1);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
@@ -384,12 +448,12 @@ struct Model::Impl {
   void index_prep_p(int L, int M, bool wpf_ready = false);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
-  void prefill_engram_pair(int u0, int M0, int u1, int M1, int set);
+  void prefill_engram_pack(const int* units, const int* lens, int nseg, int set);
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void attention_p_pair(int L, int s0, int M0, int s1, int M1);
+  void attention_p_pack(int L, const int* slots, const int* lens, int nseg);
   void local_wob_rs_p(int L, int M, bool do_rs_join, bool prof);
-  bool ffn_p(int L, int M, int bos2 = -1, bool allow_pre_engram = true, const int* term_rows = nullptr,
-             int term_n = -1);
+  bool ffn_p(int L, int M, const int* bos_rows = nullptr, int n_bos = 0, bool allow_pre_engram = true,
+             const int* term_rows = nullptr, int term_n = -1);
   void ffn_front_ab_p(int L, int M, bool leave_ag1_async, const uint8_t* sh0_yq = nullptr,
                       const uint8_t* sh0_ys = nullptr, int sh0_M0 = 0, int sh0_M1 = 0);
   uint64_t prefill_paired(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos);
@@ -399,8 +463,10 @@ struct Model::Impl {
                  uint8_t* rk_override = nullptr, uint8_t* rs_override = nullptr, int lin_off = 0);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced,
                    int lbeg = 0, int lend = 0);
+  void prefill_pack(const Model::PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows = nullptr);
   void prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int s1, int M1, int h1, const Sampling* sp1,
-                    int lbeg, int lend, uint64_t* out0, uint64_t* out1);
+                    int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                    int* out_row0 = nullptr, int* out_row1 = nullptr);
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle, const std::vector<int>& snaps,
                               int lbeg = 0, int lend = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
@@ -412,7 +478,17 @@ struct Model::Impl {
 
   // ---- sessions' saved state (state.cu) -----------------------------------------------------
   detail::Store& store_of();
-  void state_reserve(size_t bytes, size_t attic_bytes = 0);
+  void state_reserve(size_t bytes, size_t attic_bytes, size_t limit);
+  // Memory behind slot s's live KV for positions [0, to): before anything that writes them is queued. A step
+  // grows its session kStepRows further, past every row it may still choose on the device.
+  static constexpr int kStepRows = 4 * kMaxRows;
+  void kv_ensure(int s, int to) {
+    if (live && to > live->covered(s)) kv_grow(s, to);
+  }
+  void kv_ensure_step(int s, int pos) { kv_ensure(s, std::min(pos + kStepRows, slot_ctx_[s])); }
+  void kv_grow(int s, int to);
+  void kv_trim(int s, int to);  // slot s's session ends at `to`: the memory past it goes back
+  bool store_make_room(int h);  // state.cu: one stored session less; false: none may go
   uint8_t* store_alloc(int h, size_t bytes);  // a block of the pool for session h (evicting), or nullptr
   void store_release(uint8_t* p, size_t bytes);
   uint64_t state_kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes, std::string* why);
@@ -445,8 +521,8 @@ struct Model::Impl {
   // replay (of the chunk that samples) runs layers 37-39: its 128 rows, and a snapshot at its end.
   void spec_prefill_hidden(int L, int a, int M, const std::vector<int>& snaps);
   void spec_prefill_accept(int a, int M, int handle, const std::vector<int>& snaps, bool ced, bool sampled);
-  void spec_prefill_hidden_pair(int L, int M0, int M1);
-  void spec_prefill_accept_pair(int u0, int M0, int u1, int M1);
+  void spec_prefill_hidden_pack(int L, const int* lens, int nseg);
+  void spec_prefill_accept_pack(const int* units, const int* lens, int nseg);
   cudaGraphExec_t spec_graph(int ctx);
   void spec_graphs();
   void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c, int limit);

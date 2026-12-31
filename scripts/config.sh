@@ -46,7 +46,7 @@ fi
 : "${DERISKED:=0}"                  # 0 = deepseek-ai/DeepSeek-V4.1-Flash-1214; 1 = Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
 if [[ "$DERISKED" == 1 ]]; then
   : "${HF_REPO:=Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
-  : "${HF_REVISION:=aa4197369d1c97db667bf5ae2f0cdd40b8489311}"
+  : "${HF_REVISION:=492de51351f7e1c579df7a09a947a4c27e98e1e3}"
   : "${MODEL_NAME:=DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
   : "${CHECKPOINT_DIR:=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
   : "${WEIGHTS_SUBDIR:=ds41f-1214-derisked}" # stored at ~/dsgb10/{weights,engram}/$WEIGHTS_SUBDIR on every rank
@@ -68,6 +68,16 @@ if [[ "$TP_RANKS" == 8 && "$WEIGHTS_SUBDIR" != *-tp8 ]]; then
   WEIGHTS_SUBDIR+="-tp8"
 fi
 
+# --- Run-time refusal edits (ds41f-4xgx10-switchless/docs/refusal-edits.md): variants chosen per request --------------
+# One set of stock weights serves each variant whose edit file is set; a request picks one by model name
+# ("$MODEL_NAME-stock", "-ablit", "-derisked"; a name without a suffix gets DEFAULT_VARIANT). Paths are on rank 0
+# (relative to ds41f-4xgx10-switchless/); start.sh copies them to every rank. Needs DERISKED=0 (the stock checkpoint).
+# The two published files are not in git: start.sh fetches them from Hugging Face into tools/edits/data/ on first use
+# (tools/edits/fetch.sh; repository and revision in tools/edits/data/HF_SOURCE, checked against data/SHA256SUMS).
+: "${EDIT_ABLIT_FILE:=}"            # empty = off; tools/edits/data/ablit-mrfakename-3c7192a4.dsedit (mrfakename's abliteration)
+: "${EDIT_DERISKED_FILE:=}"         # empty = off; tools/edits/data/derisked-blackfrost-492de513.dsedit (Blackfrost's DERISKED)
+: "${DEFAULT_VARIANT:=stock}"       # stock | ablit | derisked (its edit file must be set)
+
 # --- Endpoint ---------------------------------------------------------------------------------------------------------
 : "${PORT:=8888}"
 : "${API_KEY_FILE:=none}"           # none = unauthenticated LAN serving; or path to a mode-600 key file
@@ -85,7 +95,7 @@ fi
 : "${SESSION_DISK:=1}"              # 1 = persist/spill sessions on disk; 0 = RAM-only privacy mode (--disk-gib 0 --keep-gib 0, no table file)
 : "${TABLE_SESSIONS:=512}"          # frontend prefix-reuse table session cap (--table-sessions)
 : "${TABLE_TOKENS:=16777216}"       # frontend prefix-reuse table aggregate token cap (--table-tokens)
-: "${SESSION_MARGIN_GIB:=}"         # host/device headroom kept outside the session store (auto: 4 with VISION=1, 2 with VISION=0; relaxes toward 2 GiB if store < 1 GiB)
+: "${SESSION_MARGIN_GIB:=}"         # host/device headroom kept outside the session store (auto: 4; relaxes toward 2 GiB if store < 1 GiB)
 : "${ATTIC:=auto}"                  # spark-attic display carveout (+2 GiB/rank CUDA VMM): auto | 1 | 0
 : "${SPARK_ATTIC_SOCK:=/run/spark-attic/attic.sock}"
 : "${SPARK_ATTIC_KEY_FILE:=/etc/spark-attic/key}"
@@ -101,11 +111,11 @@ fi
 : "${VISION_IDLE_UNLOAD_S:=0}"      # 0 = keep vision weights resident; >0 = unload after idle seconds
 : "${VISION_MALLOC_TUNING:=1}"      # 1 = bound glibc malloc arenas (MALLOC_ARENA_MAX=2) for vision sidecar
 : "${VISION_WARMUP:=}"              # empty = default warm-up; 0 = skip warm-up; 1 = explicit warm-up (warns if VISION_IDLE_UNLOAD_S>0)
-: "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
+: "${VISION_PYTHON:=auto}"          # auto = find python with torch+numpy+PIL+safetensors, or explicit path
 : "${VISION_HOST:=}"                # empty = run the encoder on rank 0; or an SSH target (e.g. the value of WORKER3) to run it there
 : "${VISION_BIND:=}"                # with VISION_HOST: a private IPv4 address of that host to listen on (use its fabric address)
 : "${VISION_REMOTE_DIR:=dsgb10/vision}" # with VISION_HOST: staging dir on that host, relative to its home
-: "${VISION_REMOTE_PYTHON:=}"       # with VISION_HOST: python on that host with torch+PIL+safetensors+av (empty = VISION_PYTHON when it is a path)
+: "${VISION_REMOTE_PYTHON:=}"       # with VISION_HOST: python on that host with torch+numpy+PIL+safetensors+av (empty = VISION_PYTHON when it is a path)
 
 # --- Memory guard (dsfront on rank 0; empty = built-in default) -------------------------------------------------------
 : "${MEMORY_GUARD:=1}"              # 0 = admit everything regardless of MemAvailable
@@ -131,6 +141,11 @@ fi
 # --- Operations -------------------------------------------------------------------------------------------------------
 : "${DRY_RUN:=0}"
 : "${REBUILD:=0}"                   # 1 = force rebuild of engine and frontend binaries
+: "${INSTALL_CUDA_135:=0}"          # 1 = install cuda-toolkit-13-5 side-by-side on rank 0 if missing (driver untouched)
+if [[ "$INSTALL_CUDA_135" != 0 && "$INSTALL_CUDA_135" != 1 ]]; then
+  printf '[E_CONFIG] INSTALL_CUDA_135 must be 0 or 1 (got: %s)\n' "$INSTALL_CUDA_135" >&2
+  exit 1
+fi
 : "${AUTO_DOWNLOAD:=1}"             # 1 = auto-download, convert, and distribute 1214 weights if missing
 : "${FORCE_PREPARE:=0}"             # 1 = force re-conversion even if rank files already exist
 : "${SKIP_SMOKE:=0}"

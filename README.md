@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="CHANGELOG.md"><strong>v1.9</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><a href="CHANGELOG.md"><strong>v1.10</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -23,6 +23,7 @@ spark4  rank 3 ┘
 What you get with `./start.sh`:
 
 - **Native FP8/FP4 weights (`DERISKED=0|1`):** defaults to [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`DERISKED=0`, `8108c1f4`, 510 GB, 96,085 tensors, nothing requantised) — or set `DERISKED=1` for [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8). Auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
+- **Per-request refusal edits (`EDIT_ABLIT_FILE`, `EDIT_DERISKED_FILE`):** one set of stock weights also serves [mrfakename's abliteration](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated) and [Blackfrost's DERISKED](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) edit as `MODEL_NAME-ablit` / `MODEL_NAME-derisked`, applied at run time as low-rank corrections on the requests that ask for them, never on stock rows ([docs/refusal-edits.md](ds41f-4xgx10-switchless/docs/refusal-edits.md); tested on four Sparks: [runbook and results](ds41f-4xgx10-switchless/docs/refusal-edits-hardware-test.md)).
 - **16M total live KV (16 × 1M context window, `1,048,576` tokens/slot):** 16 simultaneous full-1M slots, prefix reuse, and kept sessions across planned restarts.
 - **Images & video (enabled by default, up to 50 images/frames per request):** Native DeepSeek-V4.1-Flash ViT + aligner side-encoder (`127.0.0.1:18950`) supporting OpenAI `image_url` / `video_url` and Anthropic `image` blocks, with PyAV (`av`) video frame extraction.
 - **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
@@ -33,29 +34,29 @@ What you get with `./start.sh`:
 
 ## Performance
 
-Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_GCOUPLE=0`, `DSGB10_BATCH_EXACT=1`, `OEA=off`).
+Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`, CUDA 13.5, Driver `620.85.02`, `DeepSeek-V4.1-Flash-1214-DERISKED-FP8`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_GCOUPLE=0`, `DSGB10_BATCH_EXACT=1`, `OEA=off`).
 
 ### Decode (Prose, `temperature=1.0`, thinking on)
 
 | Concurrency | Aggregate | Per stream | TTFT |
 |---:|---:|---:|---:|
-| **×1** | **92.9 tok/s** | 92.9 tok/s | 48 ms |
-| **×2** | **129.6 tok/s** | 66.5 tok/s | 60 ms |
-| **×4** | **174.4 tok/s** | 46.4 tok/s | 546 ms |
-| **×8** | **228.8 tok/s** | 31.5 tok/s | 1.14 s |
-| **×16** | **286.6 tok/s** | 20.3 tok/s | 2.46 s |
+| **×1** | **100.2 tok/s** | 100.2 tok/s | 41 ms |
+| **×2** | **142.8 tok/s** | 72.4 tok/s | 155 ms |
+| **×4** | **185.5 tok/s** | 48.5 tok/s | 377 ms |
+| **×8** | **252.1 tok/s** | 32.9 tok/s | 520 ms |
+| **×16** | **309.4 tok/s** | 21.6 tok/s | 1.40 s |
 
 ### Prefill
 
 | Context | Prefill | TTFT | Tokens |
 |---:|---:|---:|---:|
-| **4K** | **14,290.7 tok/s** | 406 ms | 4,115 |
-| **8K** | **15,136.6 tok/s** | 661 ms | 8,211 |
-| **16K** | **14,585.1 tok/s** | 1.24 s | 16,404 |
-| **32K** | **14,920.5 tok/s** | 2.32 s | 32,791 |
-| **64K** | **12,960.5 tok/s** | 5.18 s | 65,557 |
-| **128K** | **12,992.9 tok/s** | 10.21 s | 131,091 |
-| **256K** | **12,822.7 tok/s** | 20.56 s | 262,161 |
+| **4K** | **13,668.5 tok/s** | 406 ms | 4,116 |
+| **8K** | **14,547.2 tok/s** | 669 ms | 8,210 |
+| **16K** | **14,505.7 tok/s** | 1.24 s | 16,403 |
+| **32K** | **15,000.2 tok/s** | 2.29 s | 32,788 |
+| **64K** | **14,893.9 tok/s** | 4.51 s | 65,559 |
+| **128K** | **14,809.5 tok/s** | 8.96 s | 131,093 |
+| **256K** | **14,583.9 tok/s** | 18.08 s | 262,161 |
 
 ### Quality & optional `OEA=4,12,9` (16 concurrent streams, `temperature=0`)
 
@@ -71,7 +72,7 @@ Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DG
 
 ### 1. Prerequisites
 
-- Four DGX Spark / GB10 boxes (`spark1`–`spark4`), passwordless SSH from rank 0 to ranks 1–3, Ubuntu 24.04 with CUDA 13.0, `libibverbs-dev`, CMake 3.28+, Rust (`cargo`), Python 3, `rsync`, `curl`, `flock`, `hf` (or `huggingface-cli`), and `kho=off` in `/proc/cmdline` on every box.
+- Four DGX Spark / GB10 boxes (`spark1`–`spark4`), passwordless SSH from rank 0 to ranks 1–3, Ubuntu 24.04 with CUDA 13.0+ (CUDA 13.5 recommended; optional opt-in install below), `libibverbs-dev`, CMake 3.28+, Rust (`cargo`), Python 3, `rsync`, `curl`, `flock`, `hf` (or `huggingface-cli`), and `kho=off` in `/proc/cmdline` on every box.
 - Uniform GPU clock ceiling on all four Sparks (`sudo nvidia-smi -lgc 0,2200` on each): all ranks synchronize twice per layer, so the slowest GPU sets the pace.
 - Free NVMe: ~650 GB on rank 0 (510 GB checkpoint + rank 0 files), ~200 GB each on ranks 1–3.
 
@@ -100,6 +101,38 @@ Preview resolved settings without changing anything:
 ```bash
 DRY_RUN=1 ./start.sh
 ```
+
+### Enabling CUDA 13.5 (optional, recommended)
+
+The engine automatically builds with `/usr/local/cuda-13.5` when present (providing **+2.5% to +4.8% faster cold prefill**, faster warm prefill, and faster decode across all concurrencies on GB10 `sm_121a` with 0-bit lossless parity), and falls back cleanly to your existing CUDA 13.0 toolkit if 13.5 is not installed.
+
+To install `cuda-toolkit-13-5` side-by-side and rebuild with CUDA 13.5, pass `--install-cuda-13-5` (or `INSTALL_CUDA_135=1`):
+
+```bash
+./start.sh --install-cuda-13-5            # install cuda-toolkit-13-5 if missing, rebuild, and start
+./start.sh restart --install-cuda-13-5    # install/rebuild and restart a running cluster
+INSTALL_CUDA_135=1 ./start-tp8.sh         # also works with ./start-tp8.sh and ./start-switchless.sh
+DRY_RUN=1 ./start.sh --install-cuda-13-5  # preview detected toolkit without making changes
+```
+
+- **Rank 0 only:** `cuda-toolkit-13-5` only needs to be installed on the build host (rank 0). `dsgb10_rank` statically links the CUDA 13.5 runtime, so worker Sparks only need the stock driver's `libcuda.so.1` (compatible with Driver `580+` via CUDA 13.x Minor Version Compatibility).
+- **Non-destructive:** installs `cuda-toolkit-13-5` via `apt` (`--no-install-recommends`) alongside `/usr/local/cuda-13.0`, does **not** touch the NVIDIA GPU driver, and automatically resets any stale CUDA 13.0 CMake cache before rebuilding.
+- **Zero-change default:** without the flag (`INSTALL_CUDA_135=0`), `./start.sh` never runs `apt` or `sudo`.
+- **Automatic CUDA 13.5 runtime features (ON by default):**
+  - Native `sm_121a` PTX ISA 9.5 codegen, register/spill-free kernel tuning, and exhaustively verified `expf` (`CUDART_VERSION == 13050`).
+  - Batched D2D session save/load/snapshot/restore via **`cudaMemcpyBatchAsync`** (`engine/model/state.cu`), collapsing hundreds of individual `cudaMemcpyAsync` calls into one submission (automatic fallback on drivers `< 13.0`).
+- **Optional CUDA 13.5 Green Contexts (`DSGB10_GREEN_CTX`, OFF by default; requires Driver `620+` / CUDA UMD `13.5`):**
+  - Keeps shortest single-prompt TTFT by default (`DSGB10_GREEN_CTX=0`), or opt in on long-context / high-concurrency clusters:
+    ```bash
+    DSGB10_GREEN_CTX=wq ./start.sh restart     # 48 SMs on every stream with balanced non-overlapping HW workqueues
+    DSGB10_GREEN_CTX=sc2ov ./start.sh restart  # 2-SM balanced Green Context for L2 prefetch (sc) + 48-SM balanced WQs for st/sa/sb
+    ```
+  - **Upgrading DGX Spark to Driver `620` (CUDA UMD `13.5`) with Secure Boot enabled:** include the signed prebuilt kernel-module metapackage on every rank so `apt` does not pull unsigned DKMS modules, then reboot:
+    ```bash
+    sudo apt-get update
+    sudo apt-get install linux-modules-nvidia-620-open-nvidia-hwe-24.04 nvidia-driver-620-open
+    sudo reboot
+    ```
 
 ### Four Sparks cabled as a ring (no switch)
 
@@ -187,8 +220,12 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `LISTEN_ADDRS` | `auto` | `auto` binds loopback + all non-Docker local IPv4 addresses |
 | `DERISKED` | `0` | `0`: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214); `1`: [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) |
 | `MODEL_NAME` | `DeepSeek-V4.1-Flash-1214` | Served model ID (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8` when `DERISKED=1`) |
+| `EDIT_ABLIT_FILE`, `EDIT_DERISKED_FILE` | empty | Per-request refusal edits on the stock weights ([docs](ds41f-4xgx10-switchless/docs/refusal-edits.md)): e.g. `tools/edits/data/ablit-mrfakename-3c7192a4.dsedit` and `tools/edits/data/derisked-blackfrost-492de513.dsedit` (paths under `ds41f-4xgx10-switchless/`; these two are fetched from Hugging Face on first use by `tools/edits/fetch.sh`). Requests then pick `MODEL_NAME-stock`, `-ablit` or `-derisked` (any name with that suffix); needs `DERISKED=0` |
+| `DEFAULT_VARIANT` | `stock` | The variant of a request whose model name has no such suffix (`stock`, `ablit` or `derisked`; its file must be set) |
 | `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
+| `INSTALL_CUDA_135` | `0` | `1` (or `--install-cuda-13-5`): install `cuda-toolkit-13-5` side-by-side on rank 0 via `apt` if missing (leaves GPU driver untouched) |
+| `DSGB10_GREEN_CTX` | unset (`0`) | Opt-in CUDA 13.5 Green Contexts (requires Driver `620+` / CUDA UMD `13.5`): `wq` (48-SM balanced HW workqueues) or `sc2ov` (2-SM `sc` L2PF + 48-SM balanced WQs) |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
 | `ENGINE_EXTRA_ARGS` | empty | Optional [shared KV pool](ds41f-4xgx10-switchless/docs/engine.md#shared-kv-pool) with `--slice 0 --kv-pool 8388608` for 16 slots sharing 8M positions |
 | `MAX_TOKENS` | `262144` | Default and cap for per-request `max_tokens` (`--max-tokens`; prevents `dsfront`'s 32,768 default from silently truncating long thinking replies) |
@@ -197,7 +234,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `VISION_MAX_IMAGES` | `50` | Max images or extracted video frames per request |
 | `VISION_MAX_ROWS`, `VISION_MAX_ROWS_IN_FLIGHT` | `55000`, `55000` | Max vision token rows per request and in-flight on rank 0 |
 | `VISION_CACHE_MB` | `1024` | Host-RAM cache of encoded image rows by image sha256, so a repeated image skips the ViT (`0` to disable) |
-| `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
+| `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, NumPy, Pillow, safetensors, and PyAV (`av`) |
 | `VISION_HOST`, `VISION_BIND` | empty | Run the vision encoder on another box: an SSH target (e.g. a worker) and a private IPv4 address of that box to listen on (its fabric address). Frees the encoder's memory on rank 0 ([docs/vision.md](ds41f-4xgx10-switchless/docs/vision.md#encoder-on-another-box)) |
 | `VISION_REMOTE_PYTHON`, `VISION_REMOTE_DIR` | `VISION_PYTHON`, `dsgb10/vision` | With `VISION_HOST`: the Python on that box, and its staging directory (relative to home) |
 | `MEMORY_GUARD` | `1` | `0` turns off `dsfront`'s `MemAvailable` admission guard on rank 0 |
@@ -237,6 +274,7 @@ See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and li
 - **Multi-user serving, 1M context, wide-step batching, stack4, stack5, and copy drafts:** authored by Pico (Patrick Moorhead, [`@Picom-code`](https://github.com/Picom-code)) in [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (MIT).
 - **Model weights, reference code, DSpark drafter, and chat encoding:** authored by DeepSeek ([`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT).
 - **Optional `DERISKED=1` FP8 weights:** authored by Blackfrost Research ([`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8)).
+- **Run-time refusal edits (`ablit`, `derisked` variants):** the abliteration subspace and strengths by mrfakename ([`mrfakename/DeepSeek-V4.1-Flash-1214-abliterated`](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated), MIT, made with [Lucid](https://github.com/fakerybakery/lucid)); the derisked edit derived from Blackfrost Research's checkpoint above (MIT). Provenance in [`tools/edits/`](ds41f-4xgx10-switchless/tools/edits/README.md).
 - **Hardware platform and SPEED-Bench / AIPerf tooling:** NVIDIA (DGX Spark / GB10).
 - **Integrated upstream pull requests:**
   - [`@ajclark`](https://github.com/ajclark) — PR [`#40`](https://github.com/Picom-code/pico-dgx-ds4/pull/40) (`+inf` Gumbel noise fix in `sample.cu` and `dspark.cu`).

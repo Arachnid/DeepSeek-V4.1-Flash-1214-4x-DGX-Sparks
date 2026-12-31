@@ -44,6 +44,19 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // vision (sparse prefix skip): with kFlagImages, the image part inserts a 128-bit presence mask
+  // (uint64_t present_lo, uint64_t present_hi) after ImageSpan[n_images] and carries BF16 rows only
+  // for spans whose bit is 1. Spans with bit 0 are expected to fall inside the engine's reused KV prefix.
+  kFlagImagesSparse = 32,
+  // Cold-burst coalescing hint (2 bits: bits 6..7): encoded by dsfront as min(in_flight + waiting - 1, 3),
+  // i.e. 0 for C=1 (0.00 ms tax), 1 for >=2, 2 for >=3, 3 for >=4 concurrent requests.
+  kFlagBurstShift = 6,
+  kFlagBurstMask = 3u << 6,
+};
+
+// Capability bits carried in FrameHeader::reserved on kHelloEngine (0 on older engines, ignored by older front-ends).
+enum EngineCaps : uint16_t {
+  kCapSparseImages = 1,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -58,6 +71,12 @@ constexpr int kImageDim = 5120;
 constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;
+
+// run-time refusal edits (docs/refusal-edits.md): flags bits 8..11 hold the request's variant (0 stock, 1 ablit,
+// 2 derisked; 3..15 reserved), so every SUBMIT of before is a stock one. Sent nonzero only to an engine whose HELLO
+// has kFeatureVariants and the variant's bit; the engine refuses a variant it has not loaded.
+constexpr uint32_t kFlagVariantShift = 8, kFlagVariantMask = 0xF00u;
+inline int submit_variant(uint32_t flags) { return (int)((flags & kFlagVariantMask) >> kFlagVariantShift); }
 
 struct SubmitHeader {
   uint64_t req_id;           // unique per connection
@@ -92,6 +111,10 @@ struct HelloEngine {
   uint32_t max_sessions;  // resident sessions rank 0 can hold (advisory)
   uint32_t name_len;      // bytes of model/engine name that follow
 };
+// HELLO_ENGINE: after name[name_len] an engine may send uint32_t features (absent: 0). kFeatureVariants: the engine
+// reads the variant field; bits kFeatureVariantShift + v: variant v is loaded (+ 0, stock, always set when sent).
+// An engine with no edit file loaded sends no features word (the frame of before).
+constexpr uint32_t kFeatureVariants = 2, kFeatureVariantShift = 16;
 
 enum TokensFlags : uint32_t {
   kTokLogprobs = 1,  // float logprob[n] follows the ids
@@ -110,11 +133,12 @@ struct TopLogprob {
 };
 
 enum DoneReason : uint32_t {
-  kStop = 0,       // sampled a stop id (sent as the last token)
-  kLength = 1,     // max_new_tokens reached
-  kCancelled = 2,  // CANCEL
-  kContext = 3,    // context window full
-  kError = 4,      // rejected or failed; error text follows
+  kStop = 0,        // sampled a stop id (sent as the last token)
+  kLength = 1,      // max_new_tokens reached
+  kCancelled = 2,   // CANCEL
+  kContext = 3,     // context window full
+  kError = 4,       // rejected or failed; error text follows
+  kNeedImages = 5,  // sparse image SUBMIT needed omitted rows (cached_tokens holds engine restart point q)
 };
 
 struct DoneHeader {

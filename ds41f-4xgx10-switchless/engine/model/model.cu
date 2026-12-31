@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "attn/launch.h"
@@ -252,15 +253,91 @@ bool unfused16() {
 Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   if (opt.kv_pool && !valid_pool(opt.kv_pool, opt.max_ctx, opt.slots, opt.big_slots))
     die("model: invalid KV pool layout");
-  CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  // the side streams' few small kernels go ahead of the main stream's queued GEMV CTAs, or they wait
-  // for whole GEMVs to drain (and their results, e.g. the mixes, end up on the critical path)
   int pri_lo = 0, pri_hi = 0;
   CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&pri_lo, &pri_hi));
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
-  CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
+  bool gctx_ok = false;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  const char* gc_env = getenv("DSGB10_GREEN_CTX");
+  if (gc_env && *gc_env && strcmp(gc_env, "0") != 0 && strcmp(gc_env, "off") != 0) {
+    int drv = 0;
+    if (cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 13050) {
+      int dev = 0;
+      cudaGetDevice(&dev);
+      cudaDevResource sm_all{}, wq_base{};
+      if (cudaDeviceGetDevResource(dev, &sm_all, cudaDevResourceTypeSm) == cudaSuccess &&
+          cudaDeviceGetDevResource(dev, &wq_base, cudaDevResourceTypeWorkqueueConfig) == cudaSuccess) {
+        cudaDevResource sm_st = sm_all, sm_side = sm_all, sm_sc = sm_all;
+        bool split_ok = true;
+        auto do_split = [&](unsigned cnt, cudaDevResource& grp, cudaDevResource& rem) {
+          cudaDevSmResourceGroupParams p{};
+          p.smCount = cnt;
+          p.coscheduledSmCount = sm_all.sm.smCoscheduledAlignment;
+          return cudaDevSmResourceSplit(&grp, 1, &sm_all, &rem, 0, &p) == cudaSuccess;
+        };
+        if (strcmp(gc_env, "wq") == 0) {
+          // All streams keep all SMs (required by full-grid comm::wait_all barriers on st)
+          // with balanced non-overlapping hardware workqueues.
+        } else if (strcmp(gc_env, "sc2ov") == 0) {
+          // sc (l2pf only) gets a dedicated 2-SM balanced green context; st/sa/sb keep all SMs + balanced WQs.
+          cudaDevResource grp{}, rem{};
+          split_ok = do_split(2, grp, rem);
+          sm_sc = grp;
+        } else {
+          split_ok = false;
+          if (rank == 0) fprintf(stderr, "model: unknown DSGB10_GREEN_CTX=%s (supported: wq, sc2ov; ignoring)\n", gc_env);
+        }
+
+        auto make_ctx = [&](const cudaDevResource& sm_r, unsigned wq_lim, cudaExecutionContext_t& out) {
+          cudaDevResource wq_r = wq_base;
+          wq_r.wqConfig.sharingScope = cudaDevWorkqueueConfigScopeGreenCtxBalanced;
+          wq_r.wqConfig.wqConcurrencyLimit = wq_lim;
+          cudaDevResource res[2] = {sm_r, wq_r};
+          cudaDevResourceDesc_t desc{};
+          if (cudaDevResourceGenerateDesc(&desc, res, 2) != cudaSuccess) return false;
+          return cudaGreenCtxCreate(&out, desc, dev, 0) == cudaSuccess;
+        };
+
+        if (split_ok) {
+          const int want = opt.l2pf ? 4 : 3;
+          bool ok = make_ctx(sm_st, 2, gctx[0]) && make_ctx(sm_side, 1, gctx[1]) && make_ctx(sm_side, 1, gctx[2]);
+          if (ok && want == 4) ok = make_ctx(sm_sc, 1, gctx[3]);
+          if (ok) {
+            ngctx = want;
+            ok = (cudaExecutionCtxStreamCreate(&st, gctx[0], cudaStreamNonBlocking, 0) == cudaSuccess) &&
+                 (cudaExecutionCtxStreamCreate(&sa, gctx[1], cudaStreamNonBlocking, pri_hi) == cudaSuccess) &&
+                 (cudaExecutionCtxStreamCreate(&sb, gctx[2], cudaStreamNonBlocking, pri_hi) == cudaSuccess) &&
+                 (!opt.l2pf || cudaExecutionCtxStreamCreate(&sc, gctx[3], cudaStreamNonBlocking, pri_hi) == cudaSuccess);
+          }
+          if (ok) {
+            gctx_ok = true;
+            if (rank == 0)
+              fprintf(stderr, "model: CUDA 13.5 green contexts on (mode=%s, st=%u SMs, sa/sb=%u SMs, sc=%u SMs, balanced WQ)\n",
+                      gc_env, sm_st.sm.smCount, sm_side.sm.smCount, opt.l2pf ? sm_sc.sm.smCount : 0u);
+          } else {
+            if (sc) { cudaStreamDestroy(sc); sc = nullptr; }
+            if (sb) { cudaStreamDestroy(sb); sb = nullptr; }
+            if (sa) { cudaStreamDestroy(sa); sa = nullptr; }
+            if (st) { cudaStreamDestroy(st); st = nullptr; }
+            for (int i = 0; i < 4; ++i) {
+              if (gctx[i]) { cudaExecutionCtxDestroy(gctx[i]); gctx[i] = nullptr; }
+            }
+            ngctx = 0;
+            if (rank == 0) fprintf(stderr, "model: DSGB10_GREEN_CTX=%s fallback to default streams\n", gc_env);
+          }
+        }
+      }
+    }
+  }
+#endif
+  if (!gctx_ok) {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    // the side streams' few small kernels go ahead of the main stream's queued GEMV CTAs, or they wait
+    // for whole GEMVs to drain (and their results, e.g. the mixes, end up on the critical path)
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sa, cudaStreamNonBlocking, pri_hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&sb, cudaStreamNonBlocking, pri_hi));
+    if (opt.l2pf) CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
+  }
   if (opt.l2pf) {
-    CUDA_CHECK(cudaStreamCreateWithPriority(&sc, cudaStreamNonBlocking, pri_hi));
     l2s = dalloc<dsk::L2pfState>(1);
     dsk::l2pf_tune_env(rank);  // DSGB10_L2PF
   }
@@ -296,13 +373,24 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   for (int L : {2, 8, 14, 20}) {
     KvSrc& k = kvs0[kv_slot(L)];
     k.cap = opt.kv_pool ? kKvGuard / ratio_of(L) : unit_ctx / ratio_of(L) + 64;
-    k.ckv = dalloc<uint8_t>(kv_units * k.ckv_stride());
-    k.csc = dalloc<uint8_t>(kv_units * k.csc_stride());
-    k.ik = dalloc<uint8_t>(kv_units * k.ik_stride());
-    k.iksc = dalloc<uint8_t>(kv_units * k.iksc_stride());
+    k.step = opt.kv_pool ? k.cap : LiveKv::step(k.cap);
+    if (opt.kv_pool) {
+      k.ckv = dalloc<uint8_t>(kv_units * k.ckv_stride());
+      k.csc = dalloc<uint8_t>(kv_units * k.csc_stride());
+      k.ik = dalloc<uint8_t>(kv_units * k.ik_stride());
+      k.iksc = dalloc<uint8_t>(kv_units * k.iksc_stride());
+    } else {  // addresses only: the memory follows the sessions (kv_ensure)
+      if (!live) live = std::make_unique<LiveKv>();
+      k.ckv = live->plane(256, ratio_of(L), k.step, nunits);
+      k.csc = live->plane(32, ratio_of(L), k.step, nunits);
+      k.ik = live->plane(64, ratio_of(L), k.step, nunits);
+      k.iksc = live->plane(4, ratio_of(L), k.step, nunits);
+    }
     k.carry_kv = dalloc<float>(nunits * KvSrc::kCarryStride);
     k.carry_sc = dalloc<float>(nunits * KvSrc::kCarryStride);
   }
+  if (live)
+    for (int s = 0; s < nslots; ++s) live->slot(s, unit_of[s], slot_ctx_[s]);
   if (rank == 0 && nunits != nslots)
     std::printf("model: %d session slots, %d of %d positions and %d of %d (%d units)\n", nslots, nbig, opt.max_ctx,
                 nslots - nbig, unit_ctx, nunits);
@@ -330,9 +418,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     route_f = fopen(rd, "wb");
     if (!route_f) die("model: DSGB10_ROUTE_DUMP %s", rd);
   }
-  rope_plain = dalloc<float2>((size_t)opt.max_ctx * 32);
+  // the draft module's too, which looks up to 8 positions past the context (bind_spec)
+  rope_plain = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
   rope_yarn = dalloc<float2>((size_t)opt.max_ctx * 32);
-  attn::rope_table_build(rope_plain, opt.max_ctx, false, st);
+  attn::rope_table_build(rope_plain, opt.max_ctx + 8, false, st);
   attn::rope_table_build(rope_yarn, opt.max_ctx, true, st);
   kstride = std::max(opt.max_ctx, kPoolBlocks * 8);
   kstride = (kstride + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
@@ -433,8 +522,14 @@ Model::Impl::~Impl() {
   if (exact_mask) cudaFree(exact_mask);
   if (exact_ctl) cudaFree(exact_ctl);
   if (exact_stats) cudaFree(exact_stats);
-  cudaStreamDestroy(sa);
-  cudaStreamDestroy(sb);
+  if (sc) cudaStreamDestroy(sc);
+  if (sa) cudaStreamDestroy(sa);
+  if (sb) cudaStreamDestroy(sb);
+  if (st) cudaStreamDestroy(st);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+  for (int i = 0; i < ngctx; ++i)
+    if (gctx[i]) cudaExecutionCtxDestroy(gctx[i]);
+#endif
 }
 
 void Model::Impl::dump(Sink* sink, int L, const char* name, int pos0, int R, const void* dev, size_t row_bytes) {
@@ -455,6 +550,8 @@ void Model::Impl::inject(Sink* sink, int L, const char* name, int pos0, int R, v
 // ---- weights ----------------------------------------------------------------------------------
 
 void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
+  file = &wf;
+  if (wide_gq() & 16) die("DSGB10_WIDE_EXACT_GQ=%d: bit 16 reads the experts' scales, which go once they are coded", wide_gq());
   ch = ring.dev();
   auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape) -> uint8_t* {
     const dsw::DeviceTensor& d = wf[n];
@@ -509,7 +606,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   }
   float* hc_local = nullptr;
   double code_share = 0;  // the experts' scale codes: the share of 32-scale groups coded, summed over layers
-  size_t code_bytes = 0;
+  size_t code_bytes = 0, raw_bytes = 0;
   for (int L = opt.first_layer; L < opt.n_layers; ++L) {
     LayerW& w = lw[L];
     const std::string p = "layers." + std::to_string(L) + ".";
@@ -638,19 +735,12 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       }
       m.w1 = w1, m.s1 = s1, m.w3 = w3, m.s3 = s3, m.w2 = w2, m.s2 = s2;
       m.w2_pack288 = pack288;
-      // the scales' 1-bit codes (dsk::scale_code), which the decode and prefill MoE kernels read; the codes'
-      // raw groups read the scales themselves, which stay
-      const size_t n13 = dsk::scale_code_words(kExperts, kInterTile, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(kExperts, kDim, kInterTile / 32);
-      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      code_share += dsk::scale_code(s1, kExperts, kInterTile, kDim / 32, code, &b1, st) / 3;  // as many groups each
-      code_share += dsk::scale_code(s3, kExperts, kInterTile, kDim / 32, code + n13, &b3, st) / 3;
-      code_share += dsk::scale_code(s2, kExperts, kDim, kInterTile / 32, code + 2 * n13, &b2, st) / 3;
-      m.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      m.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      m.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      code_bytes += (2 * n13 + n2) * 4;
+      // The kernels read the scales from their 1-bit codes, and the few groups the codes leave out from beside them.
+      // The scales themselves go with their weight group (weight_group), below.
+      const dsk::CodedScales cs = dsk::code_scales(m, kExperts, st);
+      m.s1 = m.s3 = m.s2 = nullptr;
+      code_share += (cs.share[0] + cs.share[1] + cs.share[2]) / 3;  // as many groups each
+      code_bytes += cs.code_bytes, raw_bytes += cs.raw_bytes;
       f8("ffn.shared_experts.w1", kInterTile, kDim, &m.sh_w1, &m.sh_s1);
       f8("ffn.shared_experts.w3", kInterTile, kDim, &m.sh_w3, &m.sh_s3);
       f8("ffn.shared_experts.w2", kDim, kInterTile, &m.sh_w2, &m.sh_s2);
@@ -693,14 +783,17 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   scratch = nullptr;
   scratch_bytes = 0;
   if (hc_local) CUDA_CHECK(cudaFree(hc_local));
+  const uint64_t freed = wf.drop(1);
   if (opt.n_layers > opt.first_layer)
-    std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
-                100 * code_share / (opt.n_layers - opt.first_layer));
+    std::printf("moe: the experts' scales as codes, %.1f MiB: %.2f %% of their 32-scale groups coded, the others' %.1f MiB "
+                "beside them; %.2f GiB freed (the scales, the router's and mHC's slices)\n",
+                code_bytes / 1048576.0, 100 * code_share / (opt.n_layers - opt.first_layer), raw_bytes / 1048576.0,
+                freed / 1073741824.0);
   bound = true;
 }
 
-// The head's coding: made beside the head, decoded and compared with it in full, then copied over it (the
-// weight file's arena cannot give back the rest of the slot). Every reader moves at once: the head GEMVs
+// The head's coding: made beside the head, decoded and compared with it in full, then takes its place:
+// the raw head goes with its weight group, or, loaded without groups, is copied over. Every reader moves at once: the head GEMVs
 // here and in prefill.cu by head_coded, DSpark's bf16 head by spec_head_coded (its FP8 copy, made in bind_spec, is
 // not touched). No step graph may hold the raw head's GEMV yet.
 size_t Model::Impl::code_head(int* raw_tiles) {
@@ -714,11 +807,17 @@ size_t Model::Impl::code_head(int* raw_tiles) {
     die("model: the coded head decodes wrong in %llu places", (unsigned long long)bad);
   if (raw_tiles) *raw_tiles = raw;
   if (bytes < (size_t)kVocabPart * kDim * 2) {
-    CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
     head_coded = true;
+    if ((*file)["head.weight"].group) {
+      sync();
+      head = std::exchange(x, nullptr);
+      file->drop(4);
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(head), x, bytes, cudaMemcpyDeviceToDevice, st));
+    }
   }
   sync();
-  CUDA_CHECK(cudaFree(x));
+  if (x) CUDA_CHECK(cudaFree(x));
   if (head_coded && spec) spec_head_coded();
   return head_coded ? bytes : 0;
 }
@@ -983,12 +1082,17 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
+  } else if ((R > dsk::kLowRows || (model::unfused_r5() && R >= 5)) &&
+             unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
+    const int q_nt = R <= dsk::kLowRows ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R);
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, q_nt);  // o: scratch for the bf16 copy
     if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)
       dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);
-    else
-      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st, sk_ix);
+    else {
+      dsk::GemvCfg cq = c8k;
+      if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
+      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st, sk_ix);
+    }
   } else {
     dsk::GemvCfg cq = c8k;
     if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
@@ -1043,6 +1147,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
   }
   l2pf(4, L, R);
+  edit_attn_step(L, R);  // run-time refusal edits (edit_step.cu): the rows of edited variants, on this rank's partial
   join(sa);
   const int attn_fuse_rs = ar_fuse_rs();
   const size_t attn_cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
@@ -1116,10 +1221,12 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
   // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
   const bool wsh = wide && !(wx & 8) && wide_sh();
+  const dsk::EditHook* sh_edit = wide ? edit_shared_hook(L, true) : nullptr;  // run-time refusal edits
   auto shared_side = [&] {
     fork(sb);
     dsk::MoePCfg sh;
     sh.phases = 2;
+    sh.edit = sh_edit;
     dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, sb, sh);
   };
   if (lx & 4) {  // exact: the fused gate of a step of at most 8 rows, in two groups
@@ -1140,8 +1247,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wsh) shared_side();
     dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
-    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
+  } else if ((R > dsk::kLowRows || (model::unfused_r5() && R >= 5)) &&
+             unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
+    const int g_nt = R <= dsk::kLowRows ? 32 * cgate.wn * cgate.wk : norm_nt(cgate, R);
+    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, g_nt);
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
@@ -1168,6 +1277,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     else
       dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, true, gb_bos, gb_pos);
     dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    edit_shared_step(L, 0, R, dsk::moe_rows_shared_h(moe_pws, R));  // run-time refusal edits
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
@@ -1177,6 +1287,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, gb, kExperts,
                       kRouteScale, w.moe, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
                       rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, gb_bos, gb_pos ? gb_pos + r0 : nullptr);
+      edit_shared_step(L, r0, m, dsk::moe_shared_h(moe_ws, m));  // before the next group reuses the workspace
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
@@ -1200,7 +1311,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       mc.phases = 8 | 16;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     } else {
-      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st);
+      dsk::MoePCfg mc;
+      mc.edit = sh_edit;
+      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     }
   } else {
     static const bool use_compact = !getenv("DSGB10_MOE_COMPACT") || atoi(getenv("DSGB10_MOE_COMPACT")) != 0;
@@ -1223,6 +1336,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_routed(yq, ys, R, gl, gb, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
                       &in_d->rows, 0, gb_bos, gb_pos);
     }
+    edit_shared_step(L, 0, R, dsk::moe_shared_h(moe_ws, R));  // run-time refusal edits (edit_step.cu)
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
@@ -1279,8 +1393,37 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
     in.sess[r] = 0;
   }
   for (ops::StepSamp& s : in.samp) s = samp_of(sp);
+  fill_edits(in, nullptr, 1);
   in.rows = R;
   in.nsess = 1;
+  in.step = (uint32_t)n;
+  in.sbatch = 0;
+  in.spec = ops::kSpecOff;
+  return in;
+}
+
+ops::StepIn& Model::Impl::next_in_pack(uint64_t n, int m, const int* pos, const int32_t* tokens, const int* units,
+                                       const int* slots, const Sampling* const* sps) {
+  if (m < 1 || m > Model::kMaxPackSegs) die("model: next_in_pack bad m=%d", m);
+  ops::StepIn& in = in_h[n % ops::kInSlots];
+  for (int r = 0; r < kMaxRows; ++r) {
+    if (r < m) {
+      in.tokens[r] = tokens[r];
+      in.pos[r] = pos[r];
+      in.slot[r] = units[r];
+      if (opt.kv_pool) in.kv_slot[r] = kv_unit[slots[r]];
+      in.sess[r] = r;
+      in.samp[r] = samp_of(*sps[r]);
+    } else {
+      in.tokens[r] = 0;
+      in.pos[r] = 0;
+      in.slot[r] = units[0];
+      if (opt.kv_pool) in.kv_slot[r] = kv_unit[slots[0]];
+      in.sess[r] = 0;
+    }
+  }
+  in.rows = m;
+  in.nsess = m;
   in.step = (uint32_t)n;
   in.sbatch = 0;
   in.spec = ops::kSpecOff;
@@ -1295,6 +1438,7 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
     die("model: bad step R=%d pos0=%d", R, pos0);
   if (opt.first_layer > 0 && !(flags & kFlagInject) && (flags & (kFlagDump | kFlagLogits)))
     die("model: starting at layer %d needs golden injection", opt.first_layer);
+  kv_ensure_step(cur_slot, pos0);
   bool device_tokens = false;
   for (int r = 0; r < R; ++r) device_tokens |= tokens[r] < 0;
   if (device_tokens && (flags & ~kFlagProfile)) die("model: golden checks need the step's tokens");
@@ -1345,6 +1489,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     pos_last = std::max(pos_last, b.pos[r]);
   }
   if (device_tokens && (b.flags & ~kFlagProfile)) die("model: golden checks need the batch step's tokens");
+  for (int r = 0; r < R; ++r) kv_ensure_step(b.slot[r], b.pos[r]);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);  // its StepIn slot has been read
   ops::StepIn& in = in_h[n % ops::kInSlots];
@@ -1355,6 +1500,11 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     if (opt.kv_pool) in.kv_slot[r] = kv_unit[b.slot[q]];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
+  {
+    int ss[ops::kMaxSess];  // each session's slot: its first row's
+    for (int r = R - 1; r >= 0; --r) ss[b.sess[r]] = b.slot[r];
+    fill_edits(in, ss, b.nsess);
+  }
   in.rows = R;
   in.nsess = b.nsess;
   in.step = (uint32_t)n;
@@ -1391,6 +1541,7 @@ uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink*
     warm[R] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
   }
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  edit_check_launch(n);
   n_steps = n + 1;
   return n;
 }
@@ -1445,6 +1596,7 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   last_n = n;
   // Invalidate this retired slot's verified-ready sequence before reuse (want - 1 != want + kOutSlots mod 2^32).
   if (ver_seq_h) __atomic_store_n(&ver_seq_h[n % ops::kOutSlots].v, want - 1u, __ATOMIC_RELEASE);
+  edit_check_wait(n);  // DSGB10_EDIT_CHECK
   if (route_f) {
     RouteRec r;
     CUDA_CHECK(cudaMemcpy(&r, route_ring + n % kRouteRing, sizeof r, cudaMemcpyDeviceToHost));
@@ -1788,9 +1940,11 @@ void Model::Impl::cert_head(int R) {
   const float* Bptr = fp4 ? cert.B4 : cert.B;
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   if (fp4)
-    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog,
+                       R <= 8 ? dsk::GemvCfg{1, 1, 8} : dsk::GemvCfg{1, 2, 8}, st);
   else
-    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog,
+                       R > 8 ? dsk::GemvCfg{1, 2, 8} : dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)Bptr, (const ops::StepIn*)in_d, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask,
                cert.stats, cert.bscale);
@@ -1880,6 +2034,7 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
 void Model::Impl::forward_body(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
   const bool lead = rank == 0 && sink;
   const bool inj = flags & kFlagInject, sub_in = flags & kFlagInjectSub, dumps = (flags & kFlagDump) && lead;
+  edit_expect_step();  // DSGB10_EDIT_CHECK: the rows' variants, for the counts
   ops::embed(embed, tok_d, R, x, pm[0], st);
   // Each sublayer starts from yraw, its input collapsed by the pre mix but not yet normed: the
   // all-reduce kernel ending the previous sublayer makes it; here only where the stream changed since.
@@ -1954,6 +2109,21 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
 Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {}
 Model::~Model() = default;
 void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
+
+int Model::weight_group(const std::string& name) {
+  if (name == "head.weight") return 4;
+  int L = -1, at = 0;
+  if (std::sscanf(name.c_str(), "layers.%d.%n", &L, &at) != 1 || !at) return 0;
+  const std::string n = name.substr(at);
+  if ((n.starts_with("ffn.experts.") && n.ends_with(".scale")) || n == "ffn.gate.weight" || n == "hc_attn_fn" ||
+      n == "hc_ffn_fn")
+    return 1;
+  for (const char* t : {"attn.wq_a.", "attn.wkv.", "attn.wo_b."})
+    if (n.starts_with(t)) return 2;
+  for (const char* t : {"attn.wq_b.", "attn.wo_a."})
+    if (L < 20 && n.starts_with(t)) return 3;
+  return 0;
+}
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }
@@ -2203,7 +2373,7 @@ bool pf_woa_fp8() {
 
 int pf_scratch() {
   static const int m = [] {
-    const int v = parse_strict_int_env("DSGB10_PF_SCRATCH", 0);
+    const int v = parse_strict_int_env("DSGB10_PF_SCRATCH", 1);
     if (v != 0 && v != 1) die("DSGB10_PF_SCRATCH=%d: expected 0 or 1", v);
     return v;
   }();

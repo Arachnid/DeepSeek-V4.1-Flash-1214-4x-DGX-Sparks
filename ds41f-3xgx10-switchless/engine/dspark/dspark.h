@@ -357,9 +357,13 @@ class Draft {
   const int* batch_tokens(int k) const { return batch_ids(k) + 1; }
   const float* batch_confidence(int k) const;    // [5]
   const float* batch_survival(int k) const { return batch_confidence(k) + 8; }
-  // Weights::head_coded from now on (the runner's head coded in place after the module was made); before any
-  // draft() a graph captures.
-  void set_head_coded(const uint8_t* hc) { w_.head_coded = hc; }
+  // Weights::head_coded from now on (the runner's head coded after the module was made); before any
+  // draft() a graph captures. Clears raw head so the runner may free Slab::RawHead.
+  void set_head_coded(const uint8_t* hc) {
+    w_.head_coded = hc;
+    w_.head = nullptr;
+  }
+  void clear_raw_head() { w_.head = nullptr; }
   // stack4: a learned confidence gate for one-session drafts (draft() only; batch passes keep the shipped head).
   // After the Markov chain every rank reduces each depth's biased logits to (max, second max, sum of exp(v - max)), one
   // all-gather brings the ranks' records together, and a small MLP on [shipped logit, top-1 margin, top-1 log p] of

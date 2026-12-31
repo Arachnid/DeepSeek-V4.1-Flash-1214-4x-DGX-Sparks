@@ -933,7 +933,6 @@ Spec::~Spec() {
   for (auto& g : bgraphs) cudaGraphExecDestroy(g.second);
   for (auto& g : cgraphs) cudaGraphExecDestroy(g.second);
   for (void* p : whole) cudaFree(p);
-  cudaFree(rope);
   cudaFree(mh);
   cudaFree(ss);
   cudaFree(row0);
@@ -968,8 +967,6 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
   if (sc) sp.comm->set_pf(sc);  // DSGB10_L2PF "d:" budgets (default: nothing launched)
-  sp.rope = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
-  attn::rope_table_build(sp.rope, opt.max_ctx + 8, false, st);
   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
@@ -1106,7 +1103,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     if (rank == 0) std::printf("DSPARK_SIM=%s: %d tensors rounded in place\n", sim, n);
   }
   sync();
-  sp.draft = std::make_unique<dspark::Draft>(dw, rank, sp.comm.get(), sp.rope, nunits);
+  sp.draft = std::make_unique<dspark::Draft>(dw, rank, sp.comm.get(), rope_plain, nunits);
   sp.draft->use_slot(cur_unit);
   if (opt.tree_probe) sp.draft->enable_probe();
   // stack4: DSGB10_CF_MLP=FILE (dspark::kCfWords fp32 words; the same file on every rank, or the start dies) turns the
@@ -1208,9 +1205,14 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sync();
 }
 
+bool Model::Impl::spec_graphs_empty() const {
+  return !spec || (spec->graphs.empty() && spec->bgraphs.empty() && spec->cgraphs.empty());
+}
+
 void Model::Impl::spec_head_coded() {
-  if (!spec->graphs.empty()) die("model: code_head after a spec step was captured");
-  if (!opt.draft_fp8 && !opt.draft_head4) spec->draft->set_head_coded(head);  // dspark's Weights::head is this slot too
+  if (!spec_graphs_empty()) die("model: code_head after a spec step was captured");
+  if (!opt.draft_fp8 && !opt.draft_head4) spec->draft->set_head_coded(head);
+  else spec->draft->clear_raw_head();
 }
 
 void Model::Impl::spec_copy_save(int k, int R, cudaStream_t s) {
@@ -1288,9 +1290,10 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle h, h_head, h_fb{};
+  cudaGraphConditionalHandle h, h_head, h_fb{}, h_exact{};
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
   const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + neon (greedy + Gumbel + top-p)
   if (cert_bodies > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
   // the step's rows, and the body/head switches' values
@@ -1346,16 +1349,16 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     nodes += k;
   }
   sp.nodes = nodes;
-  // the verdicts (with certified top-p tail check), optional exact fallback If node, then draft pass
+  // the verdicts (with certified top-p tail check), optional exact fallback If node, exact recovery If node, then draft pass
   const int vbase = vocab_lo(rank), vn = vocab_n(rank);
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &hsw_node, nullptr, 1, mode));
   ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows,
-              cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{});
-  std::vector<cudaGraphNode_t> after_samp;
+              cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{},
+              exact_sample_ctx(h_exact, true));
+  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  std::vector<cudaGraphNode_t> after_samp(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   if (cert_bodies > 0) {
-    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-    after_samp.assign(deps, deps + nd);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     cudaGraphNodeParams fbp{};
     fbp.type = cudaGraphNodeTypeConditional;
     fbp.conditional.handle = h_fb;
@@ -1371,10 +1374,13 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kMaxSessRows, this->head, vn, kDim, logits, chead,
                                   cert.mask, st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
+    ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, {},
+                exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &fbnode, nullptr, 1, mode));
+    after_samp.assign(1, fbnode);
   }
+  const cudaGraphNode_t exact_node = add_exact_recover_node(g, after_samp, h_exact, sp.ss);
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &exact_node, nullptr, 1, mode));
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
   // the step's session's windows (every entry of its slot table holds its slot)
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
@@ -1454,8 +1460,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle hsw, h_head{}, h_fb{}, hpass;
+  cudaGraphConditionalHandle hsw, h_head{}, h_fb{}, h_exact{}, hpass;
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hsw, g, 0, 0));
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hpass, g, 0, 0));
   // DIAGNOSTICS (the batch graph's first instantiation failed on the ring, 2026-10-13): --bgraph-bodies N
   // captures N switch bodies only; --bgraph-noif runs the entries' accepts without if nodes (every entry's,
@@ -1518,7 +1525,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     } else {
       forward_rows(R, ctx, 0, nullptr, 0);
       ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                  R > kDecodeRows ? kMaxRows : kDecodeRows);
+                  R > kDecodeRows ? kMaxRows : kDecodeRows, {}, exact_sample_ctx(h_exact, true));
     }
     g_xbody = false, g_ctail = false;
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -1554,7 +1561,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       forward_head(R, is_cert, 0, nullptr, 0);
       ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
                   R > kDecodeRows ? kMaxRows : kDecodeRows,
-                  is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{});
+                  is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{},
+                  exact_sample_ctx(h_exact, true));
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
     for (int b = 0; b < pb + xbodies + cert_b; ++b) {
@@ -1583,7 +1591,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, dsk::kLowRows, head, vn, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows);
+    ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+                exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     // branch 2: R = 9..16 exact fallback
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[2], nullptr, nullptr, 0, mode));
@@ -1593,10 +1602,13 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kDecodeRows, head, vn, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, true);
-    ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows);
+    ops::sample(ch, logits, vbase, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+                exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     tail.assign(1, fbnode);
   }
+  // Full-vocab exact 192-bit sampling recovery If node (runs only when any row fails single-exchange certification)
+  tail.assign(1, add_exact_recover_node(g, tail, h_exact, sp.ss));
   // copy drafts (spec.h): the entries' accepts and the loop's first chunk; a wide step's carries
   cudaGraphConditionalHandle hw{};
   if (copyt) {

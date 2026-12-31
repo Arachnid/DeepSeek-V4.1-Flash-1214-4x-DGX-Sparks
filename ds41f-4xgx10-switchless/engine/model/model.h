@@ -241,6 +241,17 @@ class Model {
   // A new binding has no source. A move may have zero live positions.
   void bind_kv(int s, int base, int positions, int preserve = -1);
 
+  // Run-time refusal edits (docs/refusal-edits.md, model/edits.h): paths[v] (v = 1 .. kVars - 1; empty: not loaded)
+  // are the variants' edit files, read and checked on every rank after bind, before the first step. A variant not
+  // loaded is never selected. edits_loaded(): bit v for each variant served (bit 0, stock, always);
+  // edits_digest(): of the files, the same on every rank; edit_sites(v): its edited (layer, site) pairs.
+  void load_edits(const std::string* paths);
+  uint32_t edits_loaded() const;
+  uint64_t edits_digest() const;
+  int edit_sites(int v) const;
+  // The variant of the session in each of the kMaxSlots slots: every step and prefill chunk computes a row with its
+  // slot's variant (StepIn::edit_var). Every rank must make the same calls (each command carries the table).
+  void set_slot_edits(const int32_t* v);
   // Queue one step of R rows at positions pos0 .. pos0 + R - 1 on every rank, without waiting for it;
   // returns its number. tokens[r] >= 0 is the token; -1 - j stands for row j of the previous step's
   // sample, which the device fills in (a decode step queued before the one before it has ended): call
@@ -265,6 +276,12 @@ class Model {
   // launch_verify: the rows the step before chose (queued before it ends; pos_bound: their last
   // position at most, for the context bucket). A verify step's SampleOut holds the tokens it emits:
   // rows (1 + the drafts accepted) of row[], then next_* for the step after it.
+  // dsw::LoadOptions::group for bind()'s file: the weights startup replaces, which it then frees. 1: the experts'
+  // scales (coded by bind) and this rank's slices of the router and the mHC projections (gathered by bind); 4: the head
+  // (code_head); 2 and 3: this rank's slices of the attention weights that prefill_init gathers from every
+  // rank (3: those only its token-owner attention takes), which the steps then read in the gathered copy. A file
+  // loaded without groups works the same and keeps them.
+  static int weight_group(const std::string& name);
   void bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft = nullptr);  // draft: mtp.* from it
   // the spec step's graph of every context bucket, captured now rather than at its first step (serve's
   // startup: ~0.2 GiB of device memory each)
@@ -336,9 +353,19 @@ class Model {
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false, int lbeg = 0, int lend = 0);
   // Two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2): both segments start at pos 0,
-  // 9 <= M0, M1 <= 63, M0 + M1 <= 126, distinct slots/handles, no CED/replay/images/snapshots.
+  // 9 <= M0, M1 <= 63 (TP=8: <= 127), distinct slots/handles, no CED/replay/images/snapshots.
+  static constexpr int kMaxPackSegs = 4;
+  struct PackSeg {
+    int slot = -1;
+    int rows = 0;
+    int handle = -1;
+    const Sampling* sp = nullptr;
+  };
   void prefill_pair(int slot0, int M0, int handle0, const Sampling* sp0, int slot1, int M1, int handle1,
-                    const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1);
+                    const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1,
+                    int* out_row0 = nullptr, int* out_row1 = nullptr);
+  // Multi-session segmented cold exact prefill (2..4 segments on TP=8, 2 segments on TP=4).
+  void prefill_pack(const PackSeg* segs, int nseg, int lbeg, int lend, uint64_t* outs, int* out_rows = nullptr);
   // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20
   // rows already kept by the encoder phase ending at P (p.ced_end == P). Zero extra VRAM.
   uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle = -1, const std::vector<int>& snaps = {},
@@ -360,10 +387,20 @@ class Model {
   // command does not use (state_pin: its operations' sessions and its handle), the same on every rank,
   // and skips what still does not fit: a snapshot not taken, pages saved only as far as they go.
   // state_evicted() returns the sessions evicted since it was last called.
-  void state_reserve(size_t bytes, size_t attic_bytes = 0);
-  size_t state_capacity() const;
+  // The pool also backs the live KV, which comes first (live_kv.h): state_pin's in_slots are the sessions
+  // whose state a slot holds and whose stored pages the command does not need, so they may go for it.
+  // `limit`: what the sessions stored take of it at most.
+  void state_reserve(size_t bytes, size_t attic_bytes = 0, size_t limit = SIZE_MAX);
+  size_t state_capacity() const;  // the sessions stored: at most
+  size_t state_pool() const;      // the pool: the sessions stored and the live KV
   size_t state_attic_capacity() const;
-  void state_pin(const std::vector<int>& h);
+  void state_pin(const std::vector<int>& h, const std::vector<int>& in_slots = {});
+  // The live KV's memory follows the sessions: steps and chunks grow it, and here slot s gives back what
+  // lies past `positions`. kv_bytes: what the slots hold now; kv_full_bytes: with a whole context in each.
+  static constexpr int kKvIdle = 8192;  // an empty slot keeps this much, so that a short session maps nothing
+  void kv_trim(int slot, int positions);
+  size_t kv_bytes(int slot = -1) const;  // -1: every slot's
+  size_t kv_full_bytes() const;
   std::vector<int> state_evicted();
   void state_save(int h, int from, int to);    // compressed caches of positions [from, to) -> session h
   void state_load(int h, int to);              // session h's compressed caches of positions [0, to) -> working
@@ -459,6 +496,6 @@ bool pf_local_pair();
 // Explicit DSGB10_PF_WOA_FP8 wins; otherwise default off when DSGB10_REUSE_EXACT >= 2 so
 // level-2 cold-vs-warm bit-equality never mixes MXFP8 (n>=256) and BF16 (n<256) wo_a.
 bool pf_woa_fp8();
-int pf_scratch();
+int pf_scratch();  // DSGB10_PF_SCRATCH: 1 (the default) shares one buffer among a chunk's temporaries, 0 keeps them apart
 
 }  // namespace model

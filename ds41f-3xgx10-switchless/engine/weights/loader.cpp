@@ -17,13 +17,23 @@ ScaleMode compact_scales() {
   die("DSGB10_COMPACT_SCALES must be 0, up or 1");
 }
 
-void WeightFile::release_scales(uint64_t expected_bytes) {
-  if (!scales_ || expected_bytes != scale_bytes_) die("%s: incomplete scale conversion", path_.c_str());
-  CUDA_CHECK(cudaFree(scales_));
-  scales_ = nullptr;
-  scale_bytes_ = 0;
+uint64_t WeightFile::release_slab(Slab s, uint64_t expected_bytes) {
+  const size_t idx = static_cast<size_t>(s);
+  if (s == Slab::Permanent || idx >= kSlabCount) die("%s: cannot release slab %zu", path_.c_str(), idx);
+  const uint64_t bytes = slab_bytes_[idx];
+  if (expected_bytes && bytes != expected_bytes)
+    die("%s: slab %zu release mismatch (%llu vs %llu bytes)", path_.c_str(), idx, (unsigned long long)bytes,
+        (unsigned long long)expected_bytes);
+  if (!slab_[idx]) {
+    if (expected_bytes) die("%s: slab %zu already released or empty", path_.c_str(), idx);
+    return 0;
+  }
+  CUDA_CHECK(cudaFree(slab_[idx]));
+  slab_[idx] = nullptr;
+  slab_bytes_[idx] = 0;
   for (auto& t : tensors_)
-    if (t.temporary_scale) t.data = nullptr;
+    if (t.slab == s) t.data = nullptr;
+  return bytes;
 }
 
 WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(path) {
@@ -72,8 +82,8 @@ WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(pat
 }
 
 WeightFile::~WeightFile() {
-  if (arena_) cudaFree(arena_);
-  if (scales_) cudaFree(scales_);
+  for (void* p : slab_)
+    if (p) cudaFree(p);
   if (fd_ >= 0) ::close(fd_);
 }
 
@@ -98,14 +108,15 @@ void WeightFile::read_checked(const std::string& name, void* dst, size_t capacit
 }
 
 LoadStats WeightFile::load(const LoadOptions& opt) {
-  if (arena_) die("%s: already loaded", path_.c_str());
+  for (void* p : slab_)
+    if (p) die("%s: already loaded", path_.c_str());
   const uint64_t chunk = align_up(opt.chunk);
 
-  // The chosen tensors are packed in file order within each allocation.
-  // Coalesce only extents adjacent both on disk and in the same allocation.
+  // The chosen tensors are packed in file order within each slab allocation.
+  // Coalesce only extents adjacent both on disk and in the same slab.
   struct Job {
-    uint64_t file, arena, len;
-    bool temporary;
+    uint64_t file, dst, len;
+    Slab slab;
   };
   std::vector<Job> ext, jobs;
   std::vector<size_t> chosen;
@@ -117,28 +128,33 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
     if (opt.select && !opt.select(t)) continue;
     const uint64_t padded = align_up(t.bytes);
     if (opt.limit && total + padded > opt.limit) break;
-    const bool tmp = opt.split_main_scales != ScaleMode::off && t.name.starts_with("layers.") &&
-                     (t.name.ends_with(".ffn.experts.w1.scale") || t.name.ends_with(".ffn.experts.w3.scale") ||
-                      (opt.split_main_scales == ScaleMode::all && t.name.ends_with(".ffn.experts.w2.scale")));
-    if (tmp && (t.layout != Layout::L3 || t.dtype != DType::F8_E8M0 || t.ndim != 3 || t.bytes != padded))
+    const bool main_scale = opt.split_main_scales != ScaleMode::off && t.name.starts_with("layers.") &&
+                            (t.name.ends_with(".ffn.experts.w1.scale") || t.name.ends_with(".ffn.experts.w3.scale") ||
+                             (opt.split_main_scales == ScaleMode::all && t.name.ends_with(".ffn.experts.w2.scale")));
+    if (main_scale && (t.layout != Layout::L3 || t.dtype != DType::F8_E8M0 || t.ndim != 3 || t.bytes != padded))
       die("%s: unexpected K3 scale layout for %s", path_.c_str(), t.name.c_str());
-    t.temporary_scale = tmp;
-    uint64_t& used = tmp ? scale_bytes_ : arena_bytes_;
+    Slab slab = main_scale ? Slab::MainScales : (opt.slab_of ? opt.slab_of(t) : Slab::Permanent);
+    const size_t sidx = static_cast<size_t>(slab);
+    if (sidx >= kSlabCount) die("%s: invalid slab %zu for %s", path_.c_str(), sidx, t.name.c_str());
+    t.slab = slab;
+    uint64_t& used = slab_bytes_[sidx];
     t.offset = used;
     chosen.push_back(i);
-    if (!ext.empty() && ext.back().temporary == tmp && ext.back().file + ext.back().len == t.file_offset)
+    if (!ext.empty() && ext.back().slab == slab && ext.back().file + ext.back().len == t.file_offset)
       ext.back().len += padded;
-    else ext.push_back({t.file_offset, used, padded, tmp});
+    else ext.push_back({t.file_offset, used, padded, slab});
     used += padded;
     total += padded;
   }
-  if (!arena_bytes_) die("%s: no permanent tensor selected", path_.c_str());
-  if (opt.split_main_scales != ScaleMode::off && !scale_bytes_) die("%s: no main scales selected", path_.c_str());
+  if (!slab_bytes_[static_cast<size_t>(Slab::Permanent)]) die("%s: no permanent tensor selected", path_.c_str());
+  if (opt.split_main_scales != ScaleMode::off && !slab_bytes_[static_cast<size_t>(Slab::MainScales)])
+    die("%s: no main scales selected", path_.c_str());
   for (auto& x : ext)
-    for (uint64_t o = 0; o < x.len; o += chunk) jobs.push_back({x.file + o, x.arena + o, std::min(chunk, x.len - o), x.temporary});
-  CUDA_CHECK(cudaMalloc(&arena_, arena_bytes_));
-  if (scale_bytes_) CUDA_CHECK(cudaMalloc(&scales_, scale_bytes_));
-  auto base = [&](bool tmp) { return static_cast<uint8_t*>(tmp ? scales_ : arena_); };
+    for (uint64_t o = 0; o < x.len; o += chunk)
+      jobs.push_back({x.file + o, x.dst + o, std::min(chunk, x.len - o), x.slab});
+  for (size_t s = 0; s < kSlabCount; s++)
+    if (slab_bytes_[s]) CUDA_CHECK(cudaMalloc(&slab_[s], slab_bytes_[s]));
+  auto base = [&](Slab s) { return static_cast<uint8_t*>(slab_[static_cast<size_t>(s)]); };
 
   double t0 = now_s();
   std::atomic<size_t> next{0};
@@ -157,7 +173,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
       const Job& j = jobs[k];
       if (pending[cur]) CUDA_CHECK(cudaEventSynchronize(ev[cur]));
       pread_all(fd_, buf[cur], j.len, j.file);
-      CUDA_CHECK(cudaMemcpyAsync(base(j.temporary) + j.arena, buf[cur], j.len, cudaMemcpyHostToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(base(j.slab) + j.dst, buf[cur], j.len, cudaMemcpyHostToDevice, st));
       CUDA_CHECK(cudaEventRecord(ev[cur], st));
       pending[cur] = true;
       cur ^= 1;
@@ -177,7 +193,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   s.bytes = total;
   s.seconds = now_s() - t0;
   s.gbps = total / s.seconds / 1e9;
-  for (size_t i : chosen) tensors_[i].data = base(tensors_[i].temporary_scale) + tensors_[i].offset;
+  for (size_t i : chosen) tensors_[i].data = base(tensors_[i].slab) + tensors_[i].offset;
 
   if (opt.verify_crc) {
     double t1 = now_s();

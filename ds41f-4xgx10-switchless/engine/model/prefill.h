@@ -2,6 +2,7 @@
 #pragma once
 #include "model/impl.h"
 #include "model/v17_flags.h"
+#include "model/vmm.h"
 
 namespace model::detail {
 
@@ -18,6 +19,12 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // Arrays of every row have kRanks*q rows, rank r's at row r q, so that all-gathers fill them in place; the
 // rows past M are padding.
 inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
+// v24 Bet 1B: 2-aligned per-rank rows for M < 64 (toa, local_pair, SwaGather, index_stride, plan.ab all inactive;
+// every collective segment stays 16-byte aligned while cutting 2x-4x dead padded rows from small-M RDMA).
+inline int q_rows_small(int M) {
+  if (M > 0 && M < 64) return ((M + kRanks - 1) / kRanks + 1) & ~1;
+  return q_rows(M);
+}
 
 // In TOA, queries read this owner's keys and at most kWindow-1 preceding rows.
 // Replicate each owner's tail for those reads and the full ring writeback.
@@ -143,6 +150,7 @@ struct Prefill {
   int ced_end = -1;
   // Engram: two sets of lookups, so the next chunk's run while this one computes
   uint8_t *e_send[2][2], *e_gath, *e_xq, *e_xs, *e_part;
+  model::vmm::Growing e_send_mem[2][2], e_gath_mem;  // what backs e_send and e_gath: as much as the lookups needed
   uint32_t* e_off[2][2];
   int *e_usrc = nullptr, *e_umap = nullptr;  // device staging for exact Engram projection dedup
   int *e_usrc_h = nullptr, *e_umap_h = nullptr;  // pinned host staging

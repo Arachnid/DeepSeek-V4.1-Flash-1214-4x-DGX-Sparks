@@ -63,6 +63,10 @@ struct Split {
   }
 };
 
+// Tight static upper bound on how many of the kCols columns in one position can ever hash into a
+// single rank's shard, computed by exact interval overlap of [offset, offset + prime) against Split.
+int max_cols_per_rank(const HashMap& m, const Split& s);
+
 // The hand-off to the all-gather, for one Engram layer of one step. Every rank builds the same map
 // from the same row ids: cell (p, c) is record `index` of its owner's packed segment, and each
 // rank's segment lists the cells it owns in (p, c) order. After the all-gather, the row of cell

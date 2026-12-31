@@ -105,6 +105,26 @@ Split Split::of(const HashMap& m) {
   return s;
 }
 
+int max_cols_per_rank(const HashMap& m, const Split& s) {
+  int worst = 1;
+  for (int l = 0; l < kLayers; l++) {
+    for (int r = 0; r < kWorld; r++) {
+      const int64_t rlo = s.lo[l][r], rhi = s.lo[l][r + 1];
+      int cols = 0;
+      for (int o = 0; o < kOrders; o++) {
+        for (int hd = 0; hd < kHeads; hd++) {
+          const int c = o * kHeads + hd;
+          const int64_t clo = m.offset[l][c];
+          const int64_t chi = clo + m.prime[l][o][hd];
+          if (clo < rhi && chi > rlo) ++cols;
+        }
+      }
+      if (cols > worst) worst = cols;
+    }
+  }
+  return worst;
+}
+
 void CellMap::build(const Split& s, int layer, const uint32_t* ids, int n) {
   n_pos = n;
   owner.resize(size_t(n) * kCols);

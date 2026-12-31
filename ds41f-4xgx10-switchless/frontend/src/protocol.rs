@@ -29,6 +29,46 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// vision (sparse prefix skip): with FLAG_IMAGES, a 128-bit presence mask (`u64 lo, u64 hi`) follows
+/// the span table and BF16 rows are sent only for spans whose bit is 1.
+pub const FLAG_IMAGES_SPARSE: u32 = 32;
+/// Cold-burst coalescing hint (2 bits: bits 6..7 = min(in_flight + waiting - 1, 3), 0 on C=1).
+pub const FLAG_BURST_SHIFT: u32 = 6;
+pub const FLAG_BURST_MASK: u32 = 3 << FLAG_BURST_SHIFT;
+
+/// Capability bits carried in FrameHeader::reserved on T_HELLO_ENGINE (0 on older engines).
+pub const HELLO_CAP_SPARSE_IMAGES: u16 = 1;
+/// selectable refusal edits (docs/refusal-edits.md): the variant id in flags bits 8..11 (0 = stock, so
+/// every SUBMIT of before means stock). Sent nonzero only to an engine whose HELLO lists the variant.
+pub const VARIANT_SHIFT: u32 = 8;
+pub const VARIANT_MASK: u32 = 0xF00;
+pub const VARIANT_STOCK: u8 = 0;
+pub const VARIANT_ABLIT: u8 = 1;
+pub const VARIANT_DERISKED: u8 = 2;
+/// By id; 3..15 are reserved.
+pub const VARIANT_NAMES: [&str; 3] = ["stock", "ablit", "derisked"];
+
+/// HELLO_ENGINE's optional features word: the engine reads the SUBMIT variant field; bits 16..31 then
+/// say which variants it serves (bit 16 + v: variant v; bit 16, stock, always).
+pub const FEATURE_VARIANTS: u32 = 2;
+pub const FEATURE_VARIANT_SHIFT: u32 = 16;
+
+pub fn variant_of_flags(flags: u32) -> u8 {
+    ((flags & VARIANT_MASK) >> VARIANT_SHIFT) as u8
+}
+
+pub fn flags_with_variant(flags: u32, v: u8) -> u32 {
+    (flags & !VARIANT_MASK) | (((v as u32) << VARIANT_SHIFT) & VARIANT_MASK)
+}
+
+/// The variant's name ("variant 7" for a reserved id).
+pub fn variant_name(v: u8) -> String {
+    VARIANT_NAMES.get(v as usize).map_or_else(|| format!("variant {v}"), |n| n.to_string())
+}
+
+pub fn variant_by_name(name: &str) -> Option<u8> {
+    VARIANT_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|v| v as u8)
+}
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -40,6 +80,7 @@ pub enum DoneReason {
     Cancelled = 2,
     Context = 3,
     Error = 4,
+    NeedImages = 5,
 }
 
 impl DoneReason {
@@ -49,6 +90,7 @@ impl DoneReason {
             1 => DoneReason::Length,
             2 => DoneReason::Cancelled,
             3 => DoneReason::Context,
+            5 => DoneReason::NeedImages,
             _ => DoneReason::Error,
         }
     }
@@ -107,6 +149,20 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// Capability bits from FrameHeader::reserved (0 on older engines).
+    pub caps: u16,
+    /// FEATURE_* bits, from the optional word after the name; 0 from an engine that sends none
+    pub features: u32,
+}
+
+impl HelloEngine {
+    /// Bit v: variant v is served. Stock only from an engine without FEATURE_VARIANTS.
+    pub fn variants_loaded(&self) -> u16 {
+        if self.features & FEATURE_VARIANTS == 0 {
+            return 1;
+        }
+        ((self.features >> FEATURE_VARIANT_SHIFT) as u16) | 1
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,10 +205,13 @@ struct W(Vec<u8>);
 
 impl W {
     fn new(ty: u16) -> W {
+        Self::new_with_reserved(ty, 0)
+    }
+    fn new_with_reserved(ty: u16, reserved: u16) -> W {
         let mut v = Vec::with_capacity(64);
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(&ty.to_le_bytes());
-        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&reserved.to_le_bytes());
         W(v)
     }
     fn u32(&mut self, x: u32) -> &mut Self {
@@ -218,10 +277,14 @@ impl Frame {
                 w.finish()
             }
             Frame::HelloEngine(h) => {
-                let mut w = W::new(T_HELLO_ENGINE);
+                let mut w = W::new_with_reserved(T_HELLO_ENGINE, h.caps);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
+                // the features word is optional: an engine without features sends the frame of before
+                if h.features != 0 {
+                    w.u32(h.features);
+                }
                 w.finish()
             }
             Frame::Tokens(t) => {
@@ -250,9 +313,14 @@ impl Frame {
         }
     }
 
-    /// Decode one frame's payload. `n_top` is the request's n_top_logprobs, needed to size the
-    /// top-logprob array of a TOKENS frame (pass 0 if it is not known; such arrays are then rejected).
+    /// Decode one frame's payload (reserved defaults to 0).
     pub fn decode(ty: u16, p: &[u8], n_top: impl Fn(u64) -> u32) -> Result<Frame, String> {
+        Self::decode_with_reserved(ty, 0, p, n_top)
+    }
+
+    /// Decode one frame's payload along with the FrameHeader::reserved field. `n_top` is the
+    /// request's n_top_logprobs, needed to size the top-logprob array of a TOKENS frame.
+    pub fn decode_with_reserved(ty: u16, reserved: u16, p: &[u8], n_top: impl Fn(u64) -> u32) -> Result<Frame, String> {
         let mut r = R { p, i: 0 };
         let f = match ty {
             T_HELLO => {
@@ -279,14 +347,14 @@ impl Frame {
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
                 // vision: the image part, taken only when it is laid out as rank 0 requires it
-                // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
+                // (engine/server/serve.cpp): u32 n, n spans, [u64 present_lo, u64 present_hi], then present spans' rows
                 let images = if flags & FLAG_IMAGES != 0 {
                     let part = &r.p[r.i..];
                     let n = r.u32()? as usize;
                     if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
                         return Err(format!("SUBMIT with {n} images"));
                     }
-                    let mut rows = 0usize;
+                    let mut span_rows = Vec::with_capacity(n);
                     for _ in 0..n {
                         r.u32()?; // start
                         let span = r.u32()? as usize;
@@ -294,11 +362,32 @@ impl Frame {
                         if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
                             return Err(format!("SUBMIT with an image span of {span} rows"));
                         }
-                        rows += span;
+                        span_rows.push(span);
                     }
+                    let valid_lo = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                    let valid_hi = if n > 64 { (1u64 << (n - 64)) - 1 } else { 0 };
+                    let (present_lo, present_hi) = if flags & FLAG_IMAGES_SPARSE != 0 {
+                        let lo = r.u64()?;
+                        let hi = r.u64()?;
+                        if (lo & !valid_lo) != 0 || (hi & !valid_hi) != 0 {
+                            return Err("SUBMIT: sparse image mask has bits past n_images".to_string());
+                        }
+                        (lo, hi)
+                    } else {
+                        (valid_lo, valid_hi)
+                    };
+                    let rows: usize = span_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| if i < 64 { (present_lo >> i) & 1 != 0 } else { (present_hi >> (i - 64)) & 1 != 0 })
+                        .map(|(_, &span)| span)
+                        .sum();
                     r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
                     Some(part[..part.len() - (r.p.len() - r.i)].to_vec())
                 } else {
+                    if flags & FLAG_IMAGES_SPARSE != 0 {
+                        return Err("SUBMIT: FLAG_IMAGES_SPARSE without FLAG_IMAGES".to_string());
+                    }
                     None
                 };
                 Frame::Submit(Submit {
@@ -329,7 +418,9 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                // the optional features word: there iff the payload holds four more bytes
+                let features = if r.p.len() - r.i >= 4 { r.u32()? } else { 0 };
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, caps: reserved, features })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -397,8 +488,8 @@ impl<'a> R<'a> {
     }
 }
 
-/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
-pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+/// Read one frame: (type, reserved, payload). Ok(None) on a clean end of stream between frames.
+pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
     match rd.read_exact(&mut h).await {
         Ok(_) => {}
@@ -407,12 +498,13 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     }
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
+    let reserved = u16::from_le_bytes(h[6..8].try_into().unwrap());
     if size > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
-    Ok(Some((ty, p)))
+    Ok(Some((ty, reserved, p)))
 }
 
 #[cfg(test)]
@@ -549,5 +641,123 @@ mod tests {
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));
+    }
+
+    #[test]
+    fn sparse_images_and_caps_roundtrip_and_reject_invalid() {
+        use crate::vision::{sparse_payload, suffix_mask, IMAGE_DIM, IMAGE_TOKEN_ID};
+        // HelloEngine caps travel in FrameHeader::reserved (bytes 6..8)
+        let hello = HelloEngine {
+            version: VERSION,
+            max_context: 1024,
+            vocab_size: 128,
+            eos_id: 1,
+            max_sessions: 4,
+            name: "tp4".into(),
+            caps: HELLO_CAP_SPARSE_IMAGES,
+            features: 0,
+        };
+        let hb = Frame::HelloEngine(hello.clone()).encode();
+        let reserved = u16::from_le_bytes(hb[6..8].try_into().unwrap());
+        assert_eq!(reserved, HELLO_CAP_SPARSE_IMAGES);
+        assert_eq!(Frame::decode_with_reserved(T_HELLO_ENGINE, reserved, &hb[8..], |_| 0).unwrap(), Frame::HelloEngine(hello));
+        // Sparse payload with 0 present spans (all cached): 4 + 16*2 + 16 = 52 bytes
+        let mut prompt = vec![0u32; 12];
+        prompt[1..4].fill(IMAGE_TOKEN_ID);
+        prompt[5..9].fill(IMAGE_TOKEN_ID);
+        let zero = sparse_payload(&[1, 5], &[3, 4], &[11, 22], 0, 0, &[]);
+        assert_eq!(zero.len(), 4 + 16 * 2 + 16);
+        let s0 = Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 4,
+            flags: FLAG_IMAGES | FLAG_IMAGES_SPARSE,
+            n_top_logprobs: 0,
+            prefix_hint: 9,
+            stop_ids: vec![1],
+            prompt: prompt.clone(),
+            images: Some(zero),
+            prediction: Vec::new(),
+        };
+        let b0 = Frame::Submit(s0.clone()).encode();
+        assert_eq!(Frame::decode(T_SUBMIT, &b0[8..], |_| 0).unwrap(), Frame::Submit(s0.clone()));
+        assert_eq!(s0.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+        // Partial sparse payload: only span 1 present (4 rows)
+        let (lo, hi) = suffix_mask(1, 2);
+        let row_bytes = vec![0x55u8; 4 * IMAGE_DIM * 2];
+        let part = sparse_payload(&[1, 5], &[3, 4], &[11, 22], lo, hi, &row_bytes);
+        let s1 = Submit { images: Some(part), ..s0.clone() };
+        let b1 = Frame::Submit(s1.clone()).encode();
+        assert_eq!(Frame::decode(T_SUBMIT, &b1[8..], |_| 0).unwrap(), Frame::Submit(s1));
+        // Reject high mask bits past n_images
+        let bad_mask = sparse_payload(&[1, 5], &[3, 4], &[11, 22], 0b100, 0, &[]);
+        let sb = Submit { images: Some(bad_mask), ..s0.clone() };
+        assert!(Frame::decode(T_SUBMIT, &Frame::Submit(sb).encode()[8..], |_| 0).is_err());
+        // Reject FLAG_IMAGES_SPARSE without FLAG_IMAGES
+        let sf = Submit { flags: FLAG_IMAGES_SPARSE, images: None, ..s0 };
+        assert!(Frame::decode(T_SUBMIT, &Frame::Submit(sf).encode()[8..], |_| 0).is_err());
+        // DoneReason::NeedImages round-trips with cached_tokens = q
+        let d = Done {
+            req_id: 9,
+            reason: DoneReason::NeedImages,
+            prompt_tokens: 12,
+            cached_tokens: 4,
+            completion_tokens: 0,
+            queue_us: 0,
+            prefill_us: 0,
+            decode_us: 0,
+            error: String::new(),
+        };
+        let db = Frame::Done(d.clone()).encode();
+        assert_eq!(Frame::decode(T_DONE, &db[8..], |_| 0).unwrap(), Frame::Done(d));
+    }
+
+    /// HELLO_ENGINE's features word is optional: absent, the frame of before and stock only.
+    #[test]
+    fn hello_engine_features_word_and_variants() {
+        let old = HelloEngine { version: VERSION, max_context: 1024, vocab_size: 99, eos_id: 1, max_sessions: 4, name: "dsgb10".into(), caps: 0, features: 0 };
+        let b = Frame::HelloEngine(old.clone()).encode();
+        assert_eq!(b.len(), 8 + 24 + 6, "no features, no word");
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &b[8..], |_| 0).unwrap(), Frame::HelloEngine(old.clone()));
+        assert_eq!(old.variants_loaded(), 1);
+        let f = FEATURE_VARIANTS | (1 << FEATURE_VARIANT_SHIFT) | (1 << (FEATURE_VARIANT_SHIFT + VARIANT_DERISKED as u32));
+        let new = HelloEngine { features: f, ..old.clone() };
+        let nb = Frame::HelloEngine(new.clone()).encode();
+        assert_eq!(nb.len(), b.len() + 4);
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &nb[8..], |_| 0).unwrap(), Frame::HelloEngine(new.clone()));
+        assert_eq!(new.variants_loaded(), 0b101);
+        // variant bits without FEATURE_VARIANTS mean nothing
+        assert_eq!(HelloEngine { features: 1 << 17, ..old }.variants_loaded(), 1);
+    }
+
+    #[test]
+    fn submit_variant_rides_in_flags() {
+        assert_eq!(flags_with_variant(FLAG_KEEP | FLAG_SEED, VARIANT_ABLIT), FLAG_KEEP | FLAG_SEED | 0x100);
+        assert_eq!(variant_of_flags(flags_with_variant(0xFFFF_FFFF, VARIANT_DERISKED)), VARIANT_DERISKED);
+        assert_eq!(flags_with_variant(0xFFFF_FFFF, 0) & VARIANT_MASK, 0);
+        assert_eq!(variant_of_flags(FLAG_IMAGES | FLAG_PREDICTION), VARIANT_STOCK);
+        let s = Submit {
+            req_id: 1, session_id: 2, base_session_id: 0, seed: 0, temperature: 1.0, top_p: 1.0, top_k: 0,
+            max_new_tokens: 4, flags: flags_with_variant(FLAG_KEEP, VARIANT_DERISKED), n_top_logprobs: 0, prefix_hint: 0,
+            stop_ids: vec![1], prompt: vec![0, 3], images: None, prediction: Vec::new(),
+        };
+        let b = Frame::Submit(s.clone()).encode();
+        assert_eq!(b.len(), 8 + 72 + 4 + 8, "the frame of before");
+        assert_eq!(u32::from_le_bytes(b[8 + 48..8 + 52].try_into().unwrap()), FLAG_KEEP | 0x200);
+        match Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap() {
+            Frame::Submit(d) => {
+                assert_eq!(variant_of_flags(d.flags), VARIANT_DERISKED);
+                assert_eq!(d, s);
+            }
+            f => panic!("{f:?}"),
+        }
+        assert_eq!(variant_by_name("ABLIT"), Some(1));
+        assert_eq!(variant_name(2), "derisked");
+        assert_eq!(variant_name(9), "variant 9");
     }
 }
