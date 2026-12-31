@@ -56,7 +56,8 @@ struct SubmitHeader {            // 72 bytes
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
   uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION,
-                                 // 32 GRAMMAR (a grammar section ends the payload: "Constrained decoding")
+                                 // 32 IMAGES_SPARSE, bits 6..7 the burst hint, 4096 GRAMMAR (a grammar section ends
+                                 // the payload: "Constrained decoding")
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
@@ -66,7 +67,8 @@ struct SubmitHeader {            // 72 bytes
 
 struct DoneHeader {              // 56 bytes
   uint64_t req_id;
-  uint32_t reason;               // 0 STOP, 1 LENGTH, 2 CANCELLED, 3 CONTEXT, 4 ERROR, 5 GRAMMAR_ERROR, 6 GRAMMAR_INVALID
+  uint32_t reason;               // 0 STOP, 1 LENGTH, 2 CANCELLED, 3 CONTEXT, 4 ERROR, 5 NEED_IMAGES, 6 GRAMMAR_ERROR,
+                                 // 7 GRAMMAR_INVALID
   uint32_t prompt_tokens;        // n_prompt
   uint32_t cached_tokens;        // prompt tokens whose KV was reused, not computed
   uint32_t completion_tokens;    // ids sent in TOKENS frames for this request
@@ -108,7 +110,7 @@ never checks the reply against the grammar.
   sent as 0. The front-end only sends `GRAMMAR` to an engine that set the bit; a constrained request
   for an engine without it is answered HTTP 400 (`invalid_request_error`, "structured output not
   supported by this engine build") and never sent unconstrained.
-- **The section.** With `flags & GRAMMAR` (32), the last part of the `SUBMIT` payload, after `prompt[]`,
+- **The section.** With `flags & GRAMMAR` (4096), the last part of the `SUBMIT` payload, after `prompt[]`,
   after the prediction ids (`PREDICTION`) and after the image part (`IMAGES`), is:
 
   ```

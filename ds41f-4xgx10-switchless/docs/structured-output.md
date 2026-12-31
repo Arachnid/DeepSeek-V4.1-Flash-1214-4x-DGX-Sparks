@@ -163,6 +163,11 @@ A step launched ahead is filled when the step before it reports, i.e. during its
 the host knows before launch (the first token sampled by a prefill chunk, a short prompt run as one step, a resumed
 run) are filled before they launch.
 
+A request with a grammar is never paired or packed with other cold prompts (`pair_eligible` in `server/serve.cpp`):
+v1.10's batched prefill head samples every segment's first token in one step, and the pack path sends those tokens
+before a matcher could check them. Its prompt is prefilled on its own, as before v1.10; other requests are paired and
+packed as ever. `run_prefill_pair` fails loudly if a constrained segment ever reaches it.
+
 If a loop ever waits for an armed step it did not fill, `Model::wait` (and so `wait_done`) publishes "no row masked"
 and logs an error rather than hang. That net covers waits for the step itself, not other host calls that block on
 the stream behind it; the loops therefore fill the queued step before anything that can (window snapshots). The tokens of such a step are still checked by rule 1, so the request ends with a grammar error
