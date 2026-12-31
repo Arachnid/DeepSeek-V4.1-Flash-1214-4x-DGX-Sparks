@@ -58,6 +58,8 @@ fn usage() -> ! {
       --delay-ms N              per generated token: 5
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
+      --no-grammar              do not advertise grammar support (also DSFRONT_MOCK_NO_GRAMMAR=1): a
+                                constrained request is then answered 400, as by an engine built without it
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
   dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
   dsfront tokenize <file>                             print ids of a file's text
@@ -266,6 +268,7 @@ fn mock_engine(args: &[String]) {
         delay: std::time::Duration::from_millis(parse_opt(args, "--delay-ms", 5u64)),
         prefill_tok_per_s: parse_opt(args, "--prefill-tps", 20000f64),
         max_context: parse_opt(args, "--max-context", 1048576u32),
+        grammar: !args.iter().any(|a| a == "--no-grammar") && std::env::var("DSFRONT_MOCK_NO_GRAMMAR").map_or(true, |v| v != "1"),
     };
     if let Err(e) = runtime().block_on(dsfront::mock::run(cfg)) {
         eprintln!("mock engine: {e}");
@@ -537,7 +540,26 @@ fn enccheck(args: &[String]) {
     }
 }
 
+/// Freed large blocks go back to the system at once. glibc raises its mmap threshold to the size of the
+/// blocks a program frees (up to 32 MiB), and from then on such blocks come from the arenas of the threads
+/// that ask, where they stay once freed: a request of 50 full-size images (10 MB of rows each) left
+/// about 490 MiB behind, 1.6 GiB after four. Setting the threshold keeps it where it is.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_large_blocks() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_MMAP_THRESHOLD: i32 = -3;
+    // SAFETY: mallopt takes two ints and may be called at any time; main calls it before any thread starts.
+    if unsafe { mallopt(M_MMAP_THRESHOLD, 1 << 20) } != 1 {
+        eprintln!("mallopt(M_MMAP_THRESHOLD) refused: freed image data may stay resident");
+    }
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_large_blocks() {}
+
 fn main() {
+    return_large_blocks();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("tokcheck") => tokcheck(&args),

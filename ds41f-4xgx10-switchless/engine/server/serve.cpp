@@ -47,8 +47,10 @@
 // their sessions as before the stop.
 #include "dspark/dspark.h"
 #include "model/batch_cost.h"
+#include "model/v18_flags.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "server/gram.h"
 #include "server/weave.h"
 
 #include <poll.h>
@@ -142,10 +144,24 @@ struct Request {
   fe::SubmitHeader h{};
   std::vector<int32_t> stop, prompt;
   double t_recv = 0;
-  // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
+  // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum present rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
+  uint64_t span_present_lo = ~0ull, span_present_hi = ~0ull;
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
+
+  bool span_has_rows(size_t i) const {
+    return i < 64 ? ((span_present_lo >> i) & 1ull) != 0 : (i < 128 && ((span_present_hi >> (i - 64)) & 1ull) != 0);
+  }
+  bool missing_image_rows(int q) const {
+    for (size_t i = 0; i < spans.size(); ++i)
+      if (weave::needs_image_rows(spans[i].start, spans[i].rows, q) && !span_has_rows(i)) return true;
+    return false;
+  }
+  // constrained decoding (fe::kFlagGrammar; docs/structured-output.md): the request's grammar spec, compiled once on
+  // arrival (the reader's thread) so that a spec the compiler rejects never reaches the engine's loop
+  bool has_gram = false;
+  grammar::Spec gram;
 };
 
 struct Event {
@@ -157,8 +173,8 @@ struct Event {
 // A frame: header, fixed struct, then arrays.
 struct Frame {
   std::vector<char> buf;
-  explicit Frame(uint16_t type) : buf(sizeof(fe::FrameHeader)) {
-    const fe::FrameHeader h{0, type, 0};
+  explicit Frame(uint16_t type, uint16_t reserved = 0) : buf(sizeof(fe::FrameHeader)) {
+    const fe::FrameHeader h{0, type, reserved};
     std::memcpy(buf.data(), &h, sizeof h);
   }
   template <class T>
@@ -220,6 +236,17 @@ class Io {
     for (const Event& e : ev_)
       if (!e.release && !e.rq.conn->dead) return &e.rq;
     return nullptr;
+  }
+  bool wait_submit_us(int timeout_us) {
+    std::unique_lock<std::mutex> l(mu_);
+    auto has = [&] {
+      for (const Event& e : ev_)
+        if (!e.release && !e.rq.conn->dead) return true;
+      return false;
+    };
+    if (has()) return true;
+    if (timeout_us <= 0) return false;
+    return cv_.wait_for(l, std::chrono::microseconds(timeout_us), has);
   }
   void send(const ConnP& c, std::vector<char> f) {
     if (c->dead) return;
@@ -318,7 +345,13 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
-      if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
+      const bool gflag = (r.h.flags & fe::kFlagGrammar) != 0;  // the grammar section follows everything else
+      size_t tail = base;                                       // where the parts before it end
+      if (!(r.h.flags & fe::kFlagImages)) {
+        if ((r.h.flags & fe::kFlagImagesSparse) || (gflag ? p.size() < base : p.size() != base)) return false;
+      } else if (p.size() < base + 4) {
+        return false;
+      }
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
       const char* a = p.data() + sizeof r.h;
@@ -330,26 +363,59 @@ class Io {
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
       }
-      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
+      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, [sparse present mask], their rows
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
-        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
+        const bool sparse = (r.h.flags & fe::kFlagImagesSparse) != 0;
+        const size_t mask_bytes = sparse ? 16 : 0;
+        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan) + mask_bytes)
+          return false;
         r.spans.resize(ni);
         std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
-        size_t rows = 0;
-        for (const auto& s : r.spans) {
-          if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
-          rows += s.rows;
+        const uint64_t valid_lo = ni >= 64 ? ~0ull : ((1ull << ni) - 1ull);
+        const uint64_t valid_hi = ni > 64 ? ((1ull << (ni - 64)) - 1ull) : 0ull;
+        if (sparse) {
+          std::memcpy(&r.span_present_lo, p.data() + base + 4 + ni * sizeof(fe::ImageSpan), 8);
+          std::memcpy(&r.span_present_hi, p.data() + base + 4 + ni * sizeof(fe::ImageSpan) + 8, 8);
+          if ((r.span_present_lo & ~valid_lo) || (r.span_present_hi & ~valid_hi)) return false;
+        } else {
+          r.span_present_lo = valid_lo;
+          r.span_present_hi = valid_hi;
         }
-        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
-        if (p.size() != off + rows * fe::kImageDim * 2) return false;
+        size_t rows = 0;
+        for (size_t i = 0; i < r.spans.size(); ++i) {
+          const auto& s = r.spans[i];
+          if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
+          if (r.span_has_rows(i)) rows += s.rows;
+        }
+        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan) + mask_bytes;
+        tail = off + rows * fe::kImageDim * 2;
+        if (gflag ? p.size() < tail : p.size() != tail) return false;
         r.img.resize(rows * fe::kImageDim);
-        std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        if (!r.img.empty()) std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
       }
       r.conn = c;
       r.t_recv = now_s();
+      std::string gerr;  // constrained decoding: a spec that cannot be honoured is the client's error (HTTP 400)
+      if (gflag) {
+        grammar::Hub* hub = gram_hub();
+        if (!hub) gerr = "structured output not supported by this engine build";
+        else if (!grammar::parse_spec(p.data() + tail, p.size() - tail, &r.gram, &gerr)) {
+        } else {
+          std::string cerr;
+          double ms = 0;
+          if (!hub->engine().compile(r.gram, &cerr, &ms)) gerr = "grammar rejected: " + cerr;
+          else if (ms > 50.0)
+            std::printf("serve: grammar %s compiled in %.1f ms (kind %d, %zu bytes)\n", grammar::hex(r.gram.hash).c_str(), ms,
+                        (int)r.gram.kind, r.gram.body.size());
+          r.has_gram = gerr.empty();
+        }
+      }
       const std::string err = validate(r);
-      if (!err.empty()) {
+      if (!gerr.empty()) {
+        done(r, fe::kGrammarInvalid, 0, 0, r.t_recv, 0, gerr);
+        forget(r);
+      } else if (!err.empty()) {
         done(r, fe::kError, 0, 0, r.t_recv, 0, err);
         forget(r);
       } else {
@@ -567,7 +633,17 @@ struct Flight {
   int next_slot = -1, next_rows = 0, next_pos0 = 0;
   int32_t next_tok[model::ops::kSessTok] = {};
   void clear_cont() { next_slot = -1, next_rows = 0, next_pos0 = 0; }
+  // constrained decoding: the request's grammar id on every rank (0: none; kCmdGrammar at its start, dropped at its
+  // finish), and why it failed
+  int32_t gram = 0;
 };
+// the request's grammar in a command that samples its next token: the id, the tokens emitted so far, the last one
+void gram_of(Cmd& c, const Flight& f) {
+  c.gram = f.gram, c.gram_n = (uint32_t)f.out.size(), c.gram_last = f.out.empty() ? -1 : f.out.back();
+}
+void gram_of2(Cmd& c, const Flight& f) {
+  c.gram2 = f.gram, c.gram_n2 = (uint32_t)f.out.size(), c.gram_last2 = f.out.empty() ? -1 : f.out.back();
+}
 
 int valid_cont(const Flight& f, int slot, int pos, int pos_end) {
   if (f.next_rows <= 1 || f.next_slot != slot || f.next_pos0 != pos) return 0;
@@ -594,6 +670,7 @@ struct Read : weave::Entry {
   int src_pf = 0;             // WARM: the source's prefill frontier
   model::SampleOut first{};   // the last chunk's sample
   int first_row = 0;
+  bool first_emitted = false; // token 0 already sent to front-end before m_.drain() (packed prefill)
   float ops_gpu_ms = 0;       // its state operations' GPU time, read when another read took the marks
   double t_chunk = 0, idle_s = 0;  // when its last chunk ended; the time between its chunks, summed
   bool replay_pending = false;     // CED encoder finished at n; awaiting separate replay-only phase
@@ -617,8 +694,9 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
 
 class Server {
  public:
-  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
-      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
+  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget,
+         size_t pool_budget)
+      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), pool_budget_(pool_budget), slot_(m.slots(), 0) {}
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then the work in flight: with prompt reads in progress a
@@ -644,11 +722,18 @@ class Server {
         ws_.ran();  // clear due so we fall through and service events/releases or blocked reads
         suppress_run = true;
       }
-      if (!ready_.empty()) {
+      static const bool loop_serial_req =
+          getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+      // With opt-in serial admission enabled, keep global FIFO fairness: an older waiter must be
+      // considered before a same-session continuation moved into ready_.
+      if (!loop_serial_req && !ready_.empty()) {
         admit(ready_.front());
         ready_.pop_front();
       } else if (!wait_.empty() && admit(wait_.front(), true)) {
         continue;
+      } else if (!ready_.empty()) {
+        admit(ready_.front());
+        ready_.pop_front();
       } else if (io_.pop(e, rot_.empty() && reads_.empty() ? 250 : 0)) {
         if (e.release) {
           if (flying_.count(e.session)) later_.insert(e.session);
@@ -769,6 +854,7 @@ class Server {
     for (size_t s = 0; s < slot_.size(); ++s) {
       const auto it = slot_[s] ? sess_.find(slot_[s]) : sess_.end();
       c.live[s] = it == sess_.end() ? 0 : it->second.h;
+      if (!slot_[s] && (int)s != c.slot && (int)s != c.slot2) c.empty |= 1u << s;
     }
     bcast(ring_, c);
     apply_ops(m_, c);
@@ -927,8 +1013,8 @@ class Server {
     const bool disk = m_.state_disk_capacity() > 0;
     std::vector<StateOp> v;
     std::vector<uint64_t> out;
-    size_t bytes = m_.state_bytes();
-    while (bytes > budget_) {
+    size_t bytes = m_.state_bytes(), live = m_.kv_bytes();
+    while (bytes > budget_ || bytes + live > pool_budget_) {
       auto victim = sess_.end();
       for (auto it = sess_.begin(); it != sess_.end(); ++it)
         if (it->first != keep && !flying_.count(it->first) && std::find(out.begin(), out.end(), it->first) == out.end() &&
@@ -940,6 +1026,7 @@ class Server {
       std::printf("serve: %s session %016llx (%.1f MiB, %zu positions)\n", disk ? "spill" : "evict",
                   (unsigned long long)victim->first, b / 1048576.0, victim->second.hist.size());
       bytes -= std::min(bytes, b);
+      if (victim->second.slot >= 0) live -= std::min(live, m_.kv_bytes(victim->second.slot));
       if (disk) {
         if (victim->second.slot >= 0) persist_slot(victim->second.slot, true);  // what it holds live goes with it
         v.push_back({kStSpill, victim->second.h, 0, 0});
@@ -1120,7 +1207,12 @@ class Server {
   bool admit(Request& pending, bool waiting = false) {
     const bool cancelled = Io::cancelled(pending);
     const bool busy = flying_.count(pending.h.session_id);
-    if (!cancelled && !busy && ((!waiting && m_.kv_pool() && !wait_.empty()) || !can_start(pending))) {
+    // Opt-in (DSGB10_SERIAL_REQ=1): queue a new request while any flight is active so a second
+    // request's prefill cannot contend with the active request's decode. Off by default because it
+    // trades concurrent serving for per-stream latency/wall time under long-context contention.
+    static const bool serial_req = getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+    const bool blocked = serial_req && !flying_.empty();
+    if (!cancelled && !busy && ((!waiting && m_.kv_pool() && !wait_.empty()) || !can_start(pending) || blocked)) {
       if (waiting) return false;
       if (m_.kv_pool()) std::printf("kvpool: wait need=%d used=%d queue=%zu\n",
                                     need_clamped(pending), pool_used(), wait_.size() + 1);
@@ -1157,11 +1249,59 @@ class Server {
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
+    if (f.rq.has_gram) {  // constrained decoding: the spec to every rank, once; each compiles it and runs its own matcher
+      if (++gram_seq_ <= 0) gram_seq_ = 1;
+      f.gram = gram_seq_;
+      std::vector<uint8_t> pay = gram_payload(f.rq.gram, (f.rq.gram.flags & grammar::kAfterThink) != 0, f.rq.stop);
+      Cmd c{};
+      c.op = kCmdGrammar;
+      c.gram = f.gram;
+      c.n = (int32_t)pay.size();
+      issue(c);
+      bcast_payload(ring_, pay.data(), pay.size(), 0);
+      gram_apply(f.gram, pay.data(), pay.size());
+    }
     flying_.insert(h.session_id);
     reads_.emplace_back();
     const auto it = std::prev(reads_.end());
     it->f = std::move(f);
-    begin(*it, {});
+    if (!begin(*it, {})) {
+      reads_.erase(it);
+      return;
+    }
+    if (tp8_pf_pair127_on() && rot_.empty() &&
+        weave::can_interleave(o_.weave_ms, o_.ced, it->owns_images)) {
+      const int max_pack = tp8_pf_pack4_on() ? model::Model::kMaxPackSegs : 2;
+      int same_elig = 0;
+      bool other_elig = false;
+      const bool my_elig = pair_eligible(*it);
+      const bool my_toa = it->n >= 64;
+      int burst_target = 1;
+      for (auto r = reads_.begin(); r != reads_.end(); ++r) {
+        const int bt = 1 + (int)((r->f.rq.h.flags & fe::kFlagBurstMask) >> fe::kFlagBurstShift);
+        if (bt > burst_target) burst_target = bt;
+        if (pair_eligible(*r)) {
+          if (r != it) other_elig = true;
+          if (my_elig && (r->n >= 64) == my_toa) ++same_elig;
+        }
+      }
+      if (my_elig && same_elig < max_pack) {
+        // Zero tax on short-cold 17-tok C=1 (M<=32 when no concurrent burst hint); capture C=2/C=4 bursts
+        // within one bounded burst deadline so all 2..4 cold requests pack into a single joint pass.
+        const bool burst_window =
+            tp8_pf_pack4_on() && (burst_target > same_elig || same_elig >= 2 || it->n >= 33);
+        const int wait_us = burst_window ? pf_burst_us() : pf_coalesce_us();
+        if (wait_us > 0 && !io_.next_submit()) {
+          const double tnow = now_s();
+          if (same_elig == 1 || burst_deadline_s_ <= 0.0) burst_deadline_s_ = tnow + 1e-6 * wait_us;
+          const int rem_us = (int)((burst_deadline_s_ - tnow) * 1e6);
+          if (rem_us > 0) io_.wait_submit_us(std::min(wait_us, rem_us));
+        }
+        if (io_has_cold_pair_partner(it->n)) return;
+      }
+      if (other_elig) return;  // weave() packs or runs shortest-first without long-read jump
+    }
+    burst_deadline_s_ = 0.0;
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
     const bool had_decoders = !rot_.empty();
     const bool did_prefill = it->n - it->q > o_.small_rows;
@@ -1276,8 +1416,8 @@ class Server {
           die("serve: pair owner serials=%llu,%llu missing from reads_",
               (unsigned long long)owner_.serial, (unsigned long long)owner_.serial2);
         if (step_owner_pair(*it1, *it2, false)) {
-          settle(it2);
-          settle(it1);
+          std::list<Read>::iterator its[2] = {it2, it1};
+          settle_pack(its, 2);
         }
         return;
       }
@@ -1300,31 +1440,45 @@ class Server {
       if (chunk(*it, has_decoders)) settle(it);
       return;
     }
-    if (has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
-        rot_.size() >= 1 && rot_.size() <= 14) {
+    const bool can_cold_pair =
+        !has_decoders && tp8_pf_pair127_on() && weave::can_interleave(o_.weave_ms, o_.ced, false) && reads_.size() >= 2;
+    const bool can_active_pair =
+        has_decoders && model::pf_segment() == 2 && (pf_slice_mask() & 1) && reads_.size() >= 2 &&
+        rot_.size() >= 1 && rot_.size() <= 14;
+    if (can_cold_pair || can_active_pair) {
       const auto it1 = weave::pick(reads_.begin(), reads_.end(), ws_.picks + 1);
       if (pair_eligible(*it1)) {
-        const auto it2 = pick_second_for_pair(it1);
-        if (it2 != reads_.end() && pair_schedule_ok(it1->n + it2->n, (int)rot_.size())) {
-          it1->picked = ++ws_.picks;
-          it2->picked = ++ws_.picks;
-          owner_ = SliceOwner{};
-          owner_.active = true;
-          owner_.pair = true;
-          owner_.serial = it1->serial;
-          owner_.serial2 = it2->serial;
-          owner_.rows = it1->n;
-          owner_.rows2 = it2->n;
-          owner_.next_layer = 0;
-          owner_.end_layer = model::kLayers;
-          owner_.pc_last = true;
-          owner_.pc_fresh = true;
-          it1->t_chunk = it2->t_chunk = now_s();
-          if (step_owner_pair(*it1, *it2, false)) {
-            settle(it2);
-            settle(it1);
+        if (can_cold_pair && tp8_pf_pack4_on()) {
+          std::list<Read>::iterator its[model::Model::kMaxPackSegs];
+          const int nseg = pick_pack_partners(it1, its);
+          if (nseg >= 2) {
+            for (int i = 0; i < nseg; ++i) its[i]->picked = ++ws_.picks;
+            run_cold_pack(its, nseg);
+            return;
           }
-          return;
+        } else {
+          const auto it2 = pick_second_for_pair(it1);
+          if (it2 != reads_.end() && (can_cold_pair || pair_schedule_ok(it1->n + it2->n, (int)rot_.size()))) {
+            it1->picked = ++ws_.picks;
+            it2->picked = ++ws_.picks;
+            owner_ = SliceOwner{};
+            owner_.active = true;
+            owner_.pair = true;
+            owner_.serial = it1->serial;
+            owner_.serial2 = it2->serial;
+            owner_.rows = it1->n;
+            owner_.rows2 = it2->n;
+            owner_.next_layer = 0;
+            owner_.end_layer = model::kLayers;
+            owner_.pc_last = true;
+            owner_.pc_fresh = true;
+            it1->t_chunk = it2->t_chunk = now_s();
+            if (step_owner_pair(*it1, *it2, false)) {
+              std::list<Read>::iterator its[2] = {it2, it1};
+              settle_pack(its, 2);
+            }
+            return;
+          }
         }
       }
     }
@@ -1415,10 +1569,28 @@ class Server {
     Session* src = S;
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
+    // Check sparse-image availability before mutating any slot or KV reservation.
+    const int need = need_clamped(f.rq);
+    const bool src_will_live =
+        src && ((S && S->slot >= 0 && fits(S->slot, need)) ||
+                (!S && src->slot >= 0 && !m_.kv_pool() && !flying_.count(src_id) && fits(src->slot, need)));
+    const int p = src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
+    const Plan pl = src ? choose(*src, src_will_live, p, n) : Plan{};
+    const int q = pl.q;
+    if (f.rq.missing_image_rows(q)) {
+      if (!resume) {
+        std::printf("serve: req %llu images: sparse submit needs rows past reused %d, asking front-end\n",
+                    (unsigned long long)h.req_id, q);
+        io_.done(f.rq, fe::kNeedImages, (uint32_t)q, 0, f.t_start, 0, "");
+        io_.forget(f.rq);
+        flying_.erase(h.session_id);
+        return false;
+      }
+      return ended(f, fe::kError);
+    }
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
-    const int need = need_clamped(f.rq);
     int s = S ? S->slot : -1;
     if (m_.kv_pool() && s >= 0) die("kv pool: inactive session still owns a slot");
     if (s >= 0 && !fits(s, need)) persist_slot(s, true), s = -1;  // a small slot: the session moves to a big one
@@ -1430,9 +1602,6 @@ class Server {
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     if (m_.kv_pool()) reserve_kv(s, need);
     const bool src_live = src && src->slot == s;
-    const int p = src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
-    const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
-    const int q = pl.q;
     r.src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
     r.all_pf = true;               // every row of this run went through the prefill path
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
@@ -1475,6 +1644,7 @@ class Server {
       ns.h = next_h_++;
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
     }
+    if (!m_.kv_pool()) v.push_back({kStKvTrim, s, n, 0});  // what the slot's last session had past this prompt
     if (src) {
       if (!src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
       if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
@@ -1599,10 +1769,54 @@ class Server {
     return kTable[rbin][lbin];
   }
 
+  static bool tp8_pf_pair127_on() {
+    return model::pf_pair127() && model::pf_segment() == 2;
+  }
+
+  static bool tp8_pf_pack4_on() {
+    return tp8_pf_pair127_on() && model::pf_pack4();
+  }
+
+  static int pair_max_seg() { return tp8_pf_pair127_on() ? 127 : 63; }
+
+  static int pf_coalesce_us() {
+    static const int v = [] {
+      const char* s = std::getenv(model::kRanks == 8 ? "DSGB10_TP8_PF_COALESCE_US" : "DSGB10_PF_COALESCE_US");
+      if (!s || !*s) return 0;
+      const int n = std::atoi(s);
+      return n < 0 ? 0 : (n > 5000 ? 5000 : n);
+    }();
+    return v;
+  }
+
+  static int pf_burst_us() {
+    static const int v = [] {
+      const char* s = std::getenv(model::kRanks == 8 ? "DSGB10_TP8_PF_BURST_US" : "DSGB10_PF_BURST_US");
+      if (!s || !*s) return 2000;
+      const int n = std::atoi(s);
+      return n < 0 ? 0 : (n > 10000 ? 10000 : n);
+    }();
+    return v;
+  }
+
+  bool io_has_cold_pair_partner(int first_n) const {
+    const Request* next = io_.next_submit();
+    if (!next) return false;
+    if (Io::cancelled(*next) || flying_.count(next->h.session_id)) return false;
+    const int n = (int)next->prompt.size();
+    if (n < 9 || n > pair_max_seg() || n <= o_.small_rows || !next->spans.empty()) return false;
+    if ((n >= 64) != (first_n >= 64)) return false;
+    if (o_.snap_every > 0 && n >= o_.snap_every) return false;
+    return can_start(*next);
+  }
+
   bool pair_eligible(const Read& r) const {
-    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > 63 || r.n <= o_.small_rows) return false;
-    if (r.n > active_chunk_rows(true)) return false;
+    const int lim = pair_max_seg();
+    if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > lim || r.n <= o_.small_rows) return false;
+    if (r.n > active_chunk_rows(!rot_.empty())) return false;
     if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
+    // grammar: never paired or packed (cmd.cpp run_prefill_pair): its first token goes through its matcher alone
+    if (r.f.gram || r.f.rq.has_gram) return false;
     if (o_.snap_every > 0 && r.n >= o_.snap_every) return false;
     return !Io::cancelled(r.f.rq);
   }
@@ -1610,24 +1824,181 @@ class Server {
   std::list<Read>::iterator pick_second_for_pair(std::list<Read>::iterator it1) {
     const uint64_t no = ws_.picks + 2;
     const bool waited = (no % weave::kWaitedEvery) == 0;
+    const bool toa1 = it1->n >= 64;
+    const int cap = std::max(o_.prefill_rows, kReplay);
+    const int max_m = std::min(2 * pair_max_seg(), cap);
+    auto pair_ok = [&](const Read& r) {
+      if (!pair_eligible(r) || (r.n >= 64) != toa1) return false;
+      if (r.slot == it1->slot || r.f.rq.h.session_id == it1->f.rq.h.session_id) return false;
+      const int tot = it1->n + r.n;
+      if (tot > max_m) return false;
+      if (toa1) {
+        const int qr = ((tot + model::kRanks - 1) / model::kRanks + 7) & ~7;
+        if (model::kRanks * qr > cap) return false;
+      }
+      return true;
+    };
+    if (waited) {
+      // Preserve weave fairness (kWaitedEvery): never let a short pair consume a reserved turn
+      // belonging to a longer or opposite-bucket read.
+      auto old = reads_.end();
+      for (auto it = reads_.begin(); it != reads_.end(); ++it)
+        if (it != it1 && (old == reads_.end() || it->picked < old->picked)) old = it;
+      return (old != reads_.end() && pair_ok(*old)) ? old : reads_.end();
+    }
     auto best = reads_.end();
     for (auto it = reads_.begin(); it != reads_.end(); ++it) {
-      if (it == it1) continue;
-      if (best == reads_.end() || (waited ? it->picked < best->picked : (it->n - it->pos) < (best->n - best->pos)))
-        best = it;
+      if (it == it1 || !pair_ok(*it)) continue;
+      if (best == reads_.end() || (it->n - it->pos) < (best->n - best->pos)) best = it;
     }
-    if (best == reads_.end() || !pair_eligible(*best)) return reads_.end();
-    if (best->slot == it1->slot || best->f.rq.h.session_id == it1->f.rq.h.session_id) return reads_.end();
-    if (it1->n + best->n > 126) return reads_.end();
     return best;
   }
 
+  int pick_pack_partners(std::list<Read>::iterator it1, std::list<Read>::iterator out[model::Model::kMaxPackSegs]) {
+    out[0] = it1;
+    int nseg = 1;
+    int tot = it1->n;
+    const bool toa1 = it1->n >= 64;
+    const int cap = std::max(o_.prefill_rows, kReplay);
+    const int max_m = std::min(model::Model::kMaxPackSegs * pair_max_seg(), std::min(512, cap));
+    auto already = [&](std::list<Read>::iterator cand) {
+      for (int i = 0; i < nseg; ++i)
+        if (out[i] == cand) return true;
+      return false;
+    };
+    auto pack_ok = [&](const Read& r) {
+      if (!pair_eligible(r) || (r.n >= 64) != toa1) return false;
+      for (int i = 0; i < nseg; ++i) {
+        if (r.slot == out[i]->slot || r.f.rq.h.session_id == out[i]->f.rq.h.session_id) return false;
+      }
+      const int ntot = tot + r.n;
+      if (ntot > max_m) return false;
+      if (toa1) {
+        const int qr = ((ntot + model::kRanks - 1) / model::kRanks + 7) & ~7;
+        if (model::kRanks * qr > cap) return false;
+      }
+      return true;
+    };
+    while (nseg < model::Model::kMaxPackSegs) {
+      const uint64_t no = ws_.picks + (uint64_t)(nseg + 1);
+      const bool waited = (no % weave::kWaitedEvery) == 0;
+      std::list<Read>::iterator next = reads_.end();
+      if (waited) {
+        auto old = reads_.end();
+        for (auto it = reads_.begin(); it != reads_.end(); ++it)
+          if (!already(it) && (old == reads_.end() || it->picked < old->picked)) old = it;
+        if (old != reads_.end() && pack_ok(*old)) next = old;
+      } else {
+        for (auto it = reads_.begin(); it != reads_.end(); ++it) {
+          if (already(it) || !pack_ok(*it)) continue;
+          if (next == reads_.end() || (it->n - it->pos) < (next->n - next->pos)) next = it;
+        }
+      }
+      if (next == reads_.end()) break;
+      out[nseg++] = next;
+      tot += next->n;
+    }
+    return nseg;
+  }
+
+  // Pre-emit sampled first tokens for all uncancelled packed segments BEFORE m_.drain() (matching solo end()),
+  // then settle every segment in reverse order so its decode priority and drain/accounting match settle().
+  void settle_pack(std::list<Read>::iterator* its, int nseg) {
+    for (int i = nseg - 1; i >= 0; --i) {
+      Read& r = *its[i];
+      if (!r.replay_done || Io::cancelled(r.f.rq)) continue;
+      if (r.first.row[r.first_row].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) continue;
+      if (!r.first_emitted) {
+        const double t_emit = now_s();
+        if (!r.resume) r.f.t_first = t_emit;
+        const int32_t tok0 = r.first.row[r.first_row].token;
+        tokens(r.f.rq, r.first, r.first_row);
+        r.f.last_token_enqueue_s = t_emit;
+        r.f.out.push_back(tok0);
+        r.first_emitted = true;
+      }
+    }
+    for (int i = 0; i < nseg; ++i) settle(its[i]);
+  }
+
+  void run_cold_pack(std::list<Read>::iterator* its, int nseg) {
+    Session* ss[model::Model::kMaxPackSegs];
+    bool canc[model::Model::kMaxPackSegs];
+    const double now = now_s();
+    int M = 0;
+    Cmd c{};
+    c.op = kCmdPrefillPack;
+    c.pack_n = nseg;
+    c.pf_lbeg = 0;
+    c.pf_lend = model::kLayers;
+    c.flags = kPfFresh;
+    for (int i = 0; i < nseg; ++i) {
+      Read& r = *its[i];
+      ss[i] = find(r.f.rq.h.session_id);
+      if (!ss[i] || ss[i]->slot != r.slot || !ss[i]->hist.empty()) die("serve: cold pack session mismatch");
+      canc[i] = Io::cancelled(r.f.rq);
+      r.idle_s += now - r.t_chunk;
+      r.t_chunk = now;
+      c.pack_slot[i] = r.slot;
+      c.pack_rows[i] = r.n;
+      c.pack_handle[i] = ss[i]->h;
+      c.pack_sp[i] = r.f.sp;
+      if (!canc[i]) c.pack_sample_mask |= (1u << i);
+      M += r.n;
+    }
+    const bool sl_trace = gap_trace_lvl() > 0;
+    const double t_sl0 = sl_trace ? now_s() : 0.0;
+    uint64_t ks[model::Model::kMaxPackSegs];
+    int krows[model::Model::kMaxPackSegs] = {};
+    for (auto& k : ks) k = ~0ull;
+    {
+      WatchdogGuard wd_guard(wd_);
+      issue(c);
+      run_prefill_pack(m_, c, ks, krows);
+      for (int i = 0; i < nseg; ++i) {
+        if (ks[i] != ~0ull) {
+          its[i]->first = m_.wait(ks[i]);
+          its[i]->first_row = krows[i];
+          if (its[i]->first.row[krows[i]].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) {
+            std::fprintf(stderr, "ERROR: uncertified/numerical packed terminal sample req=%llu (flags=0x%x)\n",
+                         (unsigned long long)its[i]->f.rq.h.req_id, its[i]->first.row[krows[i]].flags);
+          }
+        }
+      }
+    }
+    if (sl_trace) {
+      std::fprintf(stderr, "PACK_TRACE nseg=%d M=%d sl_ms=%.2f\n", nseg, M, (now_s() - t_sl0) * 1e3);
+    }
+    bool set_pend = false;
+    for (int i = 0; i < nseg; ++i) {
+      Read& r = *its[i];
+      const auto& pr = r.prompt();
+      ++r.tu().chunks;
+      ss[i]->prefilled(0, r.n);
+      ss[i]->hist.insert(ss[i]->hist.end(), pr.begin(), pr.begin() + r.n);
+      r.pos = r.n;
+      r.replay_done = !canc[i];
+      if (!canc[i] && !set_pend) {
+        r.tu().pending = true;
+        set_pend = true;
+      } else {
+        r.tu().pending = false;
+      }
+    }
+    ws_.pf = {};
+    burst_deadline_s_ = 0.0;
+    // Reverse order so its[0] settles last and lands at rot_.front() (matching pair convention).
+    std::list<Read>::iterator rev[model::Model::kMaxPackSegs];
+    for (int i = 0; i < nseg; ++i) rev[i] = its[nseg - 1 - i];
+    settle_pack(rev, nseg);
+    if (!rot_.empty() && !reads_.empty()) ws_.decode_due = true;
+  }
+
   // Conservative upper bound (us) for a paired prefill slice of `layers` (5 or 10) at total M.
-  // Calibrated above observed PAIR_TRACE maxima (M=50..62: 10L <=33.9, 5L <=17.1, term <=21.6 ms;
-  // M=65: 10L <=33.5, term <=36.1 ms; M=106..115: 10L <=44.0, 5L <=22.2, term <=27.6 ms).
+  // M<=126 bins calibrated from PAIR_TRACE; M=128..254 TP=8 bins are conservative upper bounds (10L <=46..52 ms).
   static uint32_t pair_slice_upper_us(int M, int layers, bool terminal) {
-    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : 3;
-    static constexpr uint32_t k10[4] = {26000, 35000, 42000, 46000};
+    const int mbin = M <= 32 ? 0 : M <= 64 ? 1 : M <= 96 ? 2 : M <= 192 ? 3 : 4;
+    static constexpr uint32_t k10[5] = {26000, 35000, 42000, 46000, 52000};
     const uint32_t base = (layers == 10) ? k10[mbin] : (k10[mbin] * 55u) / 100u;
     return base + (terminal ? 5000u : 0u);
   }
@@ -1676,7 +2047,7 @@ class Server {
     const int M = owner_.rows + owner_.rows2;
     const int lbeg = owner_.next_layer;
     int lend = owner_.end_layer;
-    if (!draining_stop) {
+    if (!draining_stop && (!rot_.empty() || !tp8_pf_pair127_on())) {
       const int S = (int)rot_.size();
       const bool can10 = (lbeg + 10 <= owner_.end_layer);
       const bool term10 = (lbeg + 10 == owner_.end_layer);
@@ -1702,6 +2073,7 @@ class Server {
     c.rows2 = owner_.rows2;
     c.handle2 = S2->h;
     c.sp2 = f2.sp;
+    gram_of(c, f1), gram_of2(c, f2);
     c.pf_lbeg = lbeg;
     c.pf_lend = lend;
     c.flags = (last_slice && !owner_.cancelled ? kPfSample : 0) |
@@ -1710,20 +2082,21 @@ class Server {
     const bool sl_trace = gap_trace_lvl() > 0;
     const double t_sl0 = sl_trace ? now_s() : 0.0;
     uint64_t k0 = ~0ull, k1 = ~0ull;
+    int kr0 = 0, kr1 = 0;
     {
       WatchdogGuard wd_guard(wd_);
       issue(c);
-      run_prefill_pair(m_, c, &k0, &k1);
-      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = 0;
-      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = 0;
-      m_.drain();
-      if (k0 != ~0ull && (r1.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+      run_prefill_pair(m_, c, &k0, &k1, &kr0, &kr1);
+      if (k0 != ~0ull) r1.first = m_.wait(k0), r1.first_row = kr0;
+      if (k1 != ~0ull) r2.first = m_.wait(k1), r2.first_row = kr1;
+      if (!last_slice || draining_stop || !tp8_pf_pair127_on()) m_.drain();
+      if (k0 != ~0ull && (r1.first.row[kr0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
-                     (unsigned long long)f1.rq.h.req_id, r1.first.row[0].flags);
+                     (unsigned long long)f1.rq.h.req_id, r1.first.row[kr0].flags);
       }
-      if (k1 != ~0ull && (r2.first.row[0].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
+      if (k1 != ~0ull && (r2.first.row[kr1].flags & (model::ops::kSampNumerical | model::ops::kSampApprox))) {
         std::fprintf(stderr, "ERROR: uncertified/numerical paired terminal sample req=%llu (flags=0x%x)\n",
-                     (unsigned long long)f2.rq.h.req_id, r2.first.row[0].flags);
+                     (unsigned long long)f2.rq.h.req_id, r2.first.row[kr1].flags);
       }
     }
     if (sl_trace) {
@@ -1787,6 +2160,7 @@ class Server {
     c.pos0 = owner_.pos;
     c.rows = owner_.rows;
     c.sp = f.sp;
+    gram_of(c, f);
     c.handle = S->h;
     c.pf_lbeg = lbeg;
     c.pf_lend = lend;
@@ -1928,6 +2302,7 @@ class Server {
       c.rows = kReplay;
       c.flags = kPfCed | kPfSample | kPfReplayOnly;
       c.sp = f.sp;
+      gram_of(c, f);
       c.handle = S->h;
       if (r.end_snap) c.snaps[c.n_snaps++] = n;
       {
@@ -1990,6 +2365,7 @@ class Server {
       c.pos0 = pos;
       c.rows = R;
       c.sp = f.sp;
+      gram_of(c, f);
       c.handle = S->h;
       for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
         if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
@@ -2001,6 +2377,7 @@ class Server {
         if (use_rows_step) {
           r.all_pf = false;
           c.op = kCmdRows;
+          if (pos + R != n) c.gram = 0;  // (never: a rows step is the read's last; only its sample is the request's token)
           std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
           issue(c);
           const uint64_t k = run_rows(m_, c);
@@ -2083,7 +2460,7 @@ class Server {
     S->pf = r.all_pf && q <= r.src_pf ? pos : std::min(r.src_pf, q);
     const double t_first = now_s();
     if (resume) f.resume_s += t_first - r.t0;
-    else f.t_first = t_first;
+    else if (!r.first_emitted) f.t_first = t_first;
     if (ced && !cancelled) S->dec_lo = n - kReplay;
     auto drain = [&] {
       WatchdogGuard wd_guard(wd_);
@@ -2113,12 +2490,27 @@ class Server {
         c.ops[c.n_ops++] = {kStDropSnap, S->h, n, 0};
         issue(c);
       }
-      return ended(f, fe::kError);
+      return ended(f, (r.first.row[r.first_row].flags & model::ops::kSampMaskEmpty) ? (uint32_t)fe::kGrammarError : (uint32_t)fe::kError);
     }
     const int32_t tok0 = r.first.row[r.first_row].token;
-    tokens(f.rq, r.first, r.first_row);
-    f.last_token_enqueue_s = now_s();
-    f.out.push_back(tok0);
+    if (!r.first_emitted) {
+      // constrained decoding: the token is the matcher's before it is sent (the other ranks did the same after their wait)
+      if (f.gram && !gram_commit(f.gram, tok0)) {
+        drain();
+        if (r.end_snap && !r.replay_done) {
+          Cmd c{};
+          c.op = kCmdState;
+          c.slot = s;
+          c.ops[c.n_ops++] = {kStDropSnap, S->h, n, 0};
+          issue(c);
+        }
+        return ended(f, fe::kGrammarError);
+      }
+      tokens(f.rq, r.first, r.first_row);
+      f.last_token_enqueue_s = now_s();
+      f.out.push_back(tok0);
+      r.first_emitted = true;
+    }
     drain();
     tu.ops_gpu_ms = r.ops_gpu_ms;
     if (tu.pending) tu.add_split(m_);  // the last chunk's
@@ -2146,12 +2538,16 @@ class Server {
   // True only when this read installed shared model state.
   bool images(const Request& rq, int q) {
     std::vector<size_t> keep;
-    std::vector<size_t> offs(rq.spans.size());  // each span's rows' offset in rq.img
+    std::vector<size_t> offs(rq.spans.size());  // each present span's rows' offset in rq.img
     size_t acc = 0, rows = 0;
     for (size_t i = 0; i < rq.spans.size(); ++i) {
       const fe::ImageSpan& sp = rq.spans[i];
-      offs[i] = acc, acc += sp.rows;
-      if (weave::needs_image_rows(sp.start, sp.rows, q)) keep.push_back(i), rows += sp.rows;
+      offs[i] = acc;
+      if (rq.span_has_rows(i)) acc += sp.rows;
+      if (weave::needs_image_rows(sp.start, sp.rows, q)) {
+        if (!rq.span_has_rows(i)) die("serve: req %llu missing rows for image span %zu", (unsigned long long)rq.h.req_id, i);
+        keep.push_back(i), rows += sp.rows;
+      }
     }
     if (keep.empty()) {
       std::printf("serve: req %llu images: %zu spans, all within the reused %d tokens, nothing to send\n",
@@ -2280,15 +2676,23 @@ class Server {
   }
   // Peeking the oldest pending submit avoids pausing a full batch just to
   // move another request from the input queue to the capacity queue.
+  static bool serial_req_on() {
+    static const bool on = getenv("DSGB10_SERIAL_REQ") && atoi(getenv("DSGB10_SERIAL_REQ")) > 0;
+    return on;
+  }
+  // True while an active flight holds the opt-in serial-admission gate: queued requests cannot be
+  // admitted until it finishes, so they must not count as imminent admissions for pause/burst/ramp.
+  bool serial_gated() const { return serial_req_on() && !flying_.empty(); }
   const Request* pending_admission() const {
+    if (serial_gated()) return nullptr;
     if (!wait_.empty()) return &wait_.front();
     if (!ready_.empty()) return &ready_.front();
     return io_.next_submit();
   }
   bool pause_for_admission(bool retiring = false) const {
     const Request* next = pending_admission();
+    if (retiring && (next || (serial_req_on() && !wait_.empty()))) return true;  // finish() releases its extent only after this run
     if (!next) return false;
-    if (retiring) return true;  // finish() releases its extent only after this run
     if (!m_.kv_pool()) return o_.slice > 0 || pick_slot({}) >= 0;
     return Io::cancelled(*next) || flying_.count(next->h.session_id) || can_start(*next);
   }
@@ -2422,6 +2826,7 @@ class Server {
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
+    gram_of(c, f);
     c.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
     c.limit = m_.slot_ctx(S->slot);
     const int pos_end_solo = (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new);
@@ -2510,7 +2915,7 @@ class Server {
     add(f.de, e);
     ++f.slices;
     S->w = std::max(S->w, e.written);
-    if (e.fed > 0 && e.why != kEndNumerical) {  // the history: the token it started from, and the samples fed after it
+    if (e.fed > 0 && e.why != kEndNumerical && e.why != kEndGrammar) {  // the history: the token it started from, and the samples fed after it
       S->hist.push_back(c.tokens[0]);
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
@@ -2518,6 +2923,7 @@ class Server {
     const bool planned_pause = e.why == kEndPause && !pause;
     if (planned_pause) pause = woven = true;
     const uint32_t why = e.why == kEndNumerical                              ? fe::kError
+                         : e.why == kEndGrammar                              ? fe::kGrammarError
                          : cancel || e.why == kEndCancel                     ? fe::kCancelled
                          : e.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                          : e.why == kEndContext                              ? fe::kContext
@@ -2554,6 +2960,7 @@ class Server {
       rejoin(*S[k], pos, f.rq.h.req_id);
       BatchEntry& x = e[k];
       x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back();
+      x.gram = f.gram, x.gram_n = (uint32_t)f.out.size();
       const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
       x.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
       x.limit = m_.slot_ctx(S[k]->slot), x.snap_every = o_.snap_every;
@@ -2816,12 +3223,13 @@ class Server {
       } else {
         S[k]->w = std::max(S[k]->w, e[k].pos0 + x.fed);
       }
-      if (x.fed > 0 && x.why != kEndNumerical) {  // the history: the token it started from, and the samples fed after it
+      if (x.fed > 0 && x.why != kEndNumerical && x.why != kEndGrammar) {  // the history: the token it started from, and the samples fed after it
         S[k]->hist.push_back(e[k].token);
         S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
       why[k] = x.why == kEndNumerical                                          ? fe::kError
+               : x.why == kEndGrammar                                          ? fe::kGrammarError
                : cancel[k] || x.why == kEndCancel                              ? fe::kCancelled
                : x.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                : x.why == kEndContext                                          ? fe::kContext
@@ -2919,14 +3327,26 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
-    const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected" : "";
+    const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected"
+                            : why == fe::kGrammarError ? "grammar_error: the grammar allowed no token or rejected the sampled one; the reply is incomplete"
+                            : "";
     if (f.t_done <= 0) io_.done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, err);
+    if (f.gram) {  // constrained decoding: every rank lets the request's matcher go
+      Cmd c{};
+      c.op = kCmdGrammar;
+      c.gram = f.gram;
+      issue(c);
+      gram_apply(f.gram, nullptr, 0);
+      f.gram = 0;
+      static const bool glog = getenv("DSGB10_GRAMMAR_LOG") && atoi(getenv("DSGB10_GRAMMAR_LOG")) != 0;
+      if (glog || why == fe::kGrammarError) std::printf("serve: %s\n", gram_stats_line(m_).c_str());
+    }
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
-    Session* S = (h.flags & fe::kFlagKeep) && !released && why != fe::kError ? find(h.session_id) : nullptr;
+    Session* S = (h.flags & fe::kFlagKeep) && !released && why != fe::kError && why != fe::kGrammarError ? find(h.session_id) : nullptr;
     if (S) thin(*S);
     if (m_.kv_pool() && S && S->slot >= 0) persist_slot(S->slot, true);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
@@ -2957,13 +3377,14 @@ class Server {
       std::snprintf(sl + at, sizeof sl - at, "; done sent %.1f ms before its run returned", 1e3 * (now_s() - f.t_done));
     }
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
-                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
+                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB, live KV %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
                 why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
-                m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
+                m_.state_bytes() / 1048576.0, m_.kv_bytes() / 1048576.0, S ? (int)S->hist.size() : 0,
+                si.bytes / 1048576.0, si.snaps.size(), sl);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
                 "head %.1f ms, draft windows %.1f ms, rows %.1f ms; first token to decode %.1f ms, first decode step "
@@ -2990,6 +3411,7 @@ class Server {
   const ServeOptions& o_;
   Io& io_;
   const size_t budget_;  // the store's bytes kept between requests (the rest: room for the next one)
+  const size_t pool_budget_;  // and with the live KV's: of the pool that backs both
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
@@ -3044,6 +3466,7 @@ class Server {
     bool cancelled2 = false;
   };
   SliceOwner owner_{};
+  double burst_deadline_s_ = 0.0;
   double last_decode_out_s_ = 0.0;
   uint64_t pending_replay_serial_ = 0;  // serial of read awaiting standalone CED replay phase
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
@@ -3052,6 +3475,7 @@ class Server {
   int next_h_ = 1;
   uint64_t clock_ = 0;
   std::mt19937_64 rng_{std::random_device{}()};
+  int32_t gram_seq_ = 0;  // constrained decoding: the last grammar id given
 };
 
 }  // namespace
@@ -3071,9 +3495,15 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   // one holds ~0.25 GiB); a request that needs more evicts in the store (model.h state_reserve)
   const size_t cap = std::min(o.budget, m.state_capacity()), room = std::max<size_t>(256ull << 20, cap / 16);
   const size_t budget = cap > room ? cap - room : 0;
+  const size_t pool = m.state_pool(), pool_budget = pool > room ? pool - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.max_ctx);
+  // constrained decoding: the capability word after the name (a front-end never sends a grammar without the bit)
+  const uint32_t features = gram_hub() && m.grammar_on() ? (uint32_t)fe::kFeatureGrammar : 0u;
+  Io io(o.socket,
+        Frame(fe::kHelloEngine, fe::kCapSparseImages).add(&hi).add(o.name.data(), o.name.size()).add(&features).take(),
+        o.max_ctx);
+  if (features) std::printf("serve: constrained decoding on (xgrammar; docs/structured-output.md)\n");
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
@@ -3082,7 +3512,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
                 "%d ms of decode steps after each\n",
                 o.prefill_rows, o.weave_rows > 0 ? std::min(o.weave_rows, o.prefill_rows) : o.prefill_rows,
                 o.weave_ms);
-  Server s(m, ring, wd, o, io, budget);
+  Server s(m, ring, wd, o, io, budget, pool_budget);
   s.load_kept();
   s.loop();
   if (g_prof) CUDA_CHECK(cudaProfilerStop());

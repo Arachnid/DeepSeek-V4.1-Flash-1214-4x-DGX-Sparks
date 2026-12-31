@@ -44,6 +44,39 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // vision (sparse prefix skip): with kFlagImages, the image part inserts a 128-bit presence mask
+  // (uint64_t present_lo, uint64_t present_hi) after ImageSpan[n_images] and carries BF16 rows only
+  // for spans whose bit is 1. Spans with bit 0 are expected to fall inside the engine's reused KV prefix.
+  kFlagImagesSparse = 32,
+  // Cold-burst coalescing hint (2 bits: bits 6..7): encoded by dsfront as min(in_flight + waiting - 1, 3),
+  // i.e. 0 for C=1 (0.00 ms tax), 1 for >=2, 2 for >=3, 3 for >=4 concurrent requests.
+  kFlagBurstShift = 6,
+  kFlagBurstMask = 3u << 6,
+  // constrained decoding (docs/structured-output.md): a grammar section is the LAST part of the payload (after
+  // prompt[], the prediction and the image part): GrammarHeader, then body[body_len]. Only constrained requests
+  // set it; every other SUBMIT is unchanged. Sent only to an engine whose HELLO has kFeatureGrammar.
+  kFlagGrammar = 1u << 12,  // clear of the burst hint (bits 6..7) and bits 8..11
+};
+
+// Capability bits carried in FrameHeader::reserved on kHelloEngine (0 on older engines, ignored by older front-ends).
+enum EngineCaps : uint16_t {
+  kCapSparseImages = 1,
+};
+
+// The grammar section's header (engine/grammar/grammar.h parses it). kind: 1 json_schema (body: the schema),
+// 2 json_object (empty body), 3 structural_tag (xgrammar's structural-tag JSON: tool calls), 4 regex, 5 EBNF.
+// flags: bit 0 the grammar starts after the reply's </think> (thinking on), bit 1 parallel tool calls allowed,
+// bit 2 strict. hash: SHA-256 of kind, flags, body (1 + 1 + body_len bytes): the compile cache's key.
+struct GrammarHeader {
+  uint8_t kind;
+  uint8_t flags;
+  uint16_t reserved;  // 0
+  uint32_t body_len;  // <= 1 MiB
+  uint8_t hash[32];
+};
+// HELLO_ENGINE: after name[name_len] an engine may send uint32_t features (absent: 0).
+enum Features : uint32_t {
+  kFeatureGrammar = 1,  // SUBMITs may carry kFlagGrammar
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -110,11 +143,18 @@ struct TopLogprob {
 };
 
 enum DoneReason : uint32_t {
-  kStop = 0,       // sampled a stop id (sent as the last token)
-  kLength = 1,     // max_new_tokens reached
-  kCancelled = 2,  // CANCEL
-  kContext = 3,    // context window full
-  kError = 4,      // rejected or failed; error text follows
+  kStop = 0,        // sampled a stop id (sent as the last token)
+  kLength = 1,      // max_new_tokens reached
+  kCancelled = 2,   // CANCEL
+  kContext = 3,     // context window full
+  kError = 4,       // rejected or failed; error text follows
+  kNeedImages = 5,  // sparse image SUBMIT needed omitted rows (cached_tokens holds engine restart point q)
+  // constrained decoding: the grammar took no token (a dead end) or not the token sampled (a matcher fault) during
+  // generation: the tokens sent so far are valid, the reply is incomplete; error text follows
+  kGrammarError = 6,
+  // constrained decoding: the grammar was rejected before any token (the compiler's message follows: it names
+  // what is unsupported), or the engine has no grammar support
+  kGrammarInvalid = 7,
 };
 
 struct DoneHeader {
@@ -140,6 +180,7 @@ static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
 static_assert(sizeof(ImageSpan) == 16);
 static_assert(sizeof(DoneHeader) == 56);
+static_assert(sizeof(GrammarHeader) == 40);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 
 }  // namespace fe

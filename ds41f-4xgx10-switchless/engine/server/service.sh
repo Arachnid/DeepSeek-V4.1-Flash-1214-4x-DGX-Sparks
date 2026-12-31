@@ -24,6 +24,9 @@
 #   DSGB10_ENGINE_ARGS        the engine's arguments after --mode serve --socket <run/engine.sock>:
 #                             --max-ctx 262144 (the rest are serve's defaults)
 #   DSGB10_FRONT_ARGS         more of dsfront's arguments
+#   DSGB10_TOKENIZER          the checkpoint's tokenizer.json: installed beside the engine on every box as
+#                             bin/tokenizer.json, where each rank reads it for constrained decoding
+#                             (docs/structured-output.md); unset: the engine needs --tokenizer or DSGB10_GRAMMAR=0
 #   DSGB10_NOTE               added to ring.owner: how long the service will hold the ring, say
 #   DSGB10_BIN, DSGB10_FRONT_BIN  the binaries, copied at start (to the workers once the service has
 #                             the ring), so a later build does not change a running service:
@@ -80,6 +83,7 @@ KEEP=${KEEP:-5} LOG_MIB=${LOG_MIB:-64}
 READY_S=${READY_S:-600}           # rank 0 must be listening this long after it starts (it takes ~60 s)
 MAX_FAILS=${MAX_FAILS:-5}         # more failures than this within FAIL_WINDOW s: give up, stop everything
 FAIL_WINDOW=${FAIL_WINDOW:-3600}
+AWAY_S=${AWAY_S:-15}              # a box lost while the service ran is asked for again this often (away)
 ENGINE_DELAYS=(10 30 60 120 300)  # seconds before the n-th restart in a row
 FRONT_DELAYS=(2 5 10 30 60)
 
@@ -187,7 +191,12 @@ freeze() {  # the binaries as they are now, here, and the fleet file beside the 
     cp "$BIN" "$H/bin/$NAME.new" && mv -f "$H/bin/$NAME.new" "$H/bin/$NAME" &&
     cp "$FLEET" "$H/bin/fleet.conf.new" && mv -f "$H/bin/fleet.conf.new" "$H/bin/fleet.conf" &&
     cp "$FBIN" "$H/bin/dsfront.new" && mv -f "$H/bin/dsfront.new" "$H/bin/dsfront" &&
-    cp "$SRC/engine/server/tools/evict_cache.py" "$H/bin/"
+    cp "$SRC/engine/server/tools/evict_cache.py" "$H/bin/" || return 1
+  # constrained decoding (docs/structured-output.md): the checkpoint's tokenizer.json beside the engine on every box
+  # (every rank builds the grammars' vocabulary from its own copy; the ranks compare its hash at startup)
+  if [ -n "${DSGB10_TOKENIZER:-}" ]; then
+    cp "$DSGB10_TOKENIZER" "$H/bin/tokenizer.json.new" && mv -f "$H/bin/tokenizer.json.new" "$H/bin/tokenizer.json"
+  fi
 }
 BOXES=0
 freeze_boxes() {  # the frozen engine and fleet file on every worker, once, before the engine's first
@@ -200,14 +209,34 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
       log "copying the binary to $w failed"
       return 1
     }
+    if [ -f "$H/bin/tokenizer.json" ]; then  # constrained decoding: the tokenizer beside the engine
+      scp -q -o BatchMode=yes -o ConnectTimeout=10 "$H/bin/tokenizer.json" "$w:$RH/bin/tokenizer.json.new" &&
+        "${SSH[@]}" "$w" "mv -f $RH/bin/tokenizer.json.new $RH/bin/tokenizer.json" || {
+        log "copying tokenizer.json to $w failed"
+        return 1
+      }
+    fi
   done
   BOXES=1
+}
+
+away() {  # the workers whose box does not answer over ssh (its exit 255: no power, no network), in rank order
+  local w i ps=() out=
+  for w in "${WS[@]}"; do
+    "${SSH[@]}" "$w" true > /dev/null 2>&1 < /dev/null &
+    ps+=($!)
+  done
+  for i in "${!ps[@]}"; do
+    wait "${ps[i]}"
+    [ $? = 255 ] && out="$out${out:+, }rank $((i + 1)) (${WS[i]})"
+  done
+  echo "$out"
 }
 
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
 start_engine() {  # strays out, the model files' page cache dropped, memory checked; the workers, then rank 0
-  local ps=() w r a low= old
+  local ps=() w r a low= mute= old
   if [ "$MOCK" = 1 ]; then  # dsfront's mock engine in place of the ranks
     rotate "$LOGS/rank.0.log"
     rm -f "$SOCK"
@@ -231,8 +260,16 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="${FLEET_RANK0_NAME:-rank 0} $a GiB"
   for w in "${WS[@]}"; do
     a=$("${SSH[@]}" "$w" "awk '/^MemAvailable:/ { printf \"%d\", \$2 / 1048576 }' /proc/meminfo")
-    [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="$low${low:+, }$w ${a:-?} GiB"
+    if [ -z "$a" ]; then
+      mute="$mute${mute:+, }$w"
+    elif [ "$a" -lt "$MIN_AVAIL_GIB" ]; then
+      low="$low${low:+, }$w $a GiB"
+    fi
   done
+  if [ -n "$mute" ]; then
+    log "not starting: no MemAvailable from $mute (is the box up, and does ssh reach it?)"
+    return 1
+  fi
   if [ -n "$low" ]; then
     log "not starting: MemAvailable under $MIN_AVAIL_GIB GiB on $low (another model loaded?)"
     return 1
@@ -382,7 +419,7 @@ supervise() {
     rm -f "$RUN/supervisor.pid"
     exit 1
   fi
-  R0= FE= READY=0 READY_T=0 KILL_AT=0 R0_T=0 FE_T=0 LENT=0 LENT_T=0 RECLAIMING=0 FIRST=0
+  R0= FE= READY=0 READY_T=0 KILL_AT=0 R0_T=0 FE_T=0 LENT=0 LENT_T=0 RECLAIMING=0 FIRST=0 SERVED=0
   # The front-end first: until the engine is up, it holds requests (DSGB10_HOLD_S each). A job that
   # holds the ring keeps it as during a lend, with no bound on the wait: a request that waits takes it
   # back (the job is preempted unless PREEMPT=0); with none, the engine starts once no job waits.
@@ -395,7 +432,7 @@ supervise() {
     log "the ring is busy ($(cat "$OWNERF" 2> /dev/null)): the engine starts once no job waits; requests wait at the front-end meanwhile, and one that waits takes the ring back as during a lend"
     state waiting "for the ring; requests wait at the front-end, up to $HOLD_S s each"
   fi
-  local now rc eb=0 fb=0 next_e=0 next_f=0 last_w=0 why= w r gone jobs seen= g n
+  local now rc eb=0 fb=0 next_e=0 next_f=0 last_w=0 why= w r gone lost= jobs seen= g n
   while [ -z "$STOP" ]; do
     now=$(date +%s)
     # the front-end: it reconnects to the engine's socket by itself, so it outlives engine restarts
@@ -461,6 +498,24 @@ supervise() {
         next_e=0 eb=0
       fi
     fi
+    # a box that went away while the service ran (it lost power, its network) is waited for, with no bound
+    # and no failure counted: no restart can help until it is back, and the service must be there when it
+    # is. Before the first engine has served, it is a failure as any other: a wrong fleet file, say
+    if [ -z "$R0" ] && [ "$LENT" = 0 ] && ((now >= next_e)) && [ -z "$STOP" ] && [ "$SERVED" = 1 ]; then
+      gone=$(away)
+      if [ -n "$gone" ]; then
+        if [ "$gone" != "$lost" ]; then
+          log "no answer over ssh from $gone: the engine starts once every box is back (asked every $AWAY_S s)"
+          state restarting "waiting for $gone: no answer over ssh; the engine starts once it is back"
+        fi
+        lost=$gone BOXES=0  # its copy of the binaries may not have reached its disk: copied again
+        next_e=$(($(date +%s) + AWAY_S))
+      elif [ -n "$lost" ]; then
+        log "every box answers again (was away: $lost)"
+        lost= eb=0
+      fi
+      now=$(date +%s)
+    fi
     if [ -z "$R0" ] && [ "$LENT" = 0 ] && ((now >= next_e)) && [ -z "$STOP" ]; then
       state starting "the engine: page cache, memory check, $rank_count ranks"
       if ! freeze_boxes || ! start_engine; then
@@ -475,7 +530,7 @@ supervise() {
     fi
     if [ -n "$R0" ] && [ "$READY" = 0 ]; then
       if [ -S "$SOCK" ]; then
-        READY=1 READY_T=$now
+        READY=1 READY_T=$now SERVED=1
         log "engine ready after $((now - R0_T)) s"
         state serving "$(urls); engine up since $(date -d "@$R0_T" '+%F %T')"
       elif ((now - R0_T > READY_S && KILL_AT == 0)); then
@@ -604,6 +659,9 @@ cmd_stop() {
       fi
       reap_all 10
       rm -f "$RUN/rank0.pid" "$RUN/front.pid" "$SOCK"
+      # release the ring: restart starts the next supervisor from this shell, and it takes the lock
+      # on its own descriptor, so one still held here would leave it waiting on this command
+      exec 9>&-
       echo "service.sh: not running; stopped what a dead supervisor left"
       return 0
     fi

@@ -19,6 +19,7 @@
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/v17_flags.h"
+#include "model/v18_flags.h"
 #include "model/spec_batch.h"
 
 namespace model {
@@ -724,21 +725,21 @@ std::vector<PfGroup> pf_groups(int a, int M, int rq, std::vector<int> snaps, int
   return g;
 }
 struct PfPairGroup {
-  int seg, g0, pos, rows, owner, row;  // seg in {0,1}, g0 in packed [0, M0+M1), pos in [0, M_seg)
+  int seg, g0, pos, rows, owner, row;  // seg in [0, nseg), g0 in packed [0, sum M_i), pos in [0, M_seg)
 };
-std::vector<PfPairGroup> pf_groups_pair(int M0, int M1, int rq, int& per_rank) {
+std::vector<PfPairGroup> pf_groups_pack(const int* lens, int nseg, int rq, int& per_rank) {
   std::vector<PfPairGroup> g;
   int used[kRanks] = {};
-  const int offs[2] = {0, M0};
-  const int lens[2] = {M0, M1};
-  for (int seg = 0; seg < 2; ++seg) {
+  int off = 0;
+  for (int seg = 0; seg < nseg; ++seg) {
     for (int p = 0; p < lens[seg];) {
-      const int gg = offs[seg] + p;
+      const int gg = off + p;
       const int r = gg / rq;
       const int n = std::min({dspark::kMaxAcc, lens[seg] - p, (r + 1) * rq - gg});
       g.push_back({seg, gg, p, n, r, used[r]});
       used[r] += n, p += n;
     }
+    off += lens[seg];
   }
   per_rank = *std::max_element(used, used + kRanks);
   return g;
@@ -866,6 +867,7 @@ class RingComm final : public dspark::Comm {
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, kRanks * blocks), 256, 0, s>>>(a, recv_);
   }
+  size_t max_gather_bytes() const override { return std::min<size_t>(kBlock, ch_.cap / kRanks); }
   static int draft_ar_bulk_min(bool f32) {
     static int m[3] = {0, 32, 0};  // [0]=init, [1]=ffn(f32) default 32, [2]=attn(bf16) default 0 (fused hc faster)
     if (!m[0]) {
@@ -980,7 +982,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 131072;  // wide64: the one-pass drafter's 80 rows of wq_a + wkv (72 KB)
+  static constexpr uint32_t kBlock = kRanks == 8 ? 524288 : 131072;  // TP=8: 512 KiB for <=48-group phase-batched accept
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -1026,8 +1028,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
   if (sc) sp.comm->set_pf(sc);  // DSGB10_L2PF "d:" budgets (default: nothing launched)
-  sp.rope = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
-  attn::rope_table_build(sp.rope, opt.max_ctx + 8, false, st);
+  sp.rope = rope_plain;
   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
@@ -1069,18 +1070,10 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       CUDA_CHECK(cudaFree(tmp));
     }
     if (d_sc_on) {
-      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterTile, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterTile / 32);
-      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      d_code_share += dsk::scale_code(b.moe.s1, dspark::kExperts, kInterTile, kDim / 32, code, &b1, st) / 3;
-      d_code_share += dsk::scale_code(b.moe.s3, dspark::kExperts, kInterTile, kDim / 32, code + n13, &b3, st) / 3;
-      d_code_share += dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterTile / 32, code + 2 * n13, &b2, st) / 3;
-      b.moe.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      b.moe.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      b.moe.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      sp.whole.push_back(code);
-      d_code_bytes += (2 * n13 + n2) * 4;
+      const dsk::CodedScales cs = dsk::code_scales(b.moe, dspark::kExperts, st);
+      d_code_share += (cs.share[0] + cs.share[1] + cs.share[2]) / 3;
+      sp.whole.push_back(cs.mem);
+      d_code_bytes += cs.code_bytes + cs.raw_bytes;
     }
   }
   if (d_sc_on && rank == 0)
@@ -1348,26 +1341,68 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
   }
   Spec& sp = *spec;
   int C;
-  const auto gs = pf_groups(a, M, pf->rq, snaps, C);
+  const auto gs_raw = pf_groups(a, M, pf->rq, snaps, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
+  // v24 Bet 1B: when q_rows_small sets pf->rq not divisible by kMaxAcc (2, 4, 6; or 10, 12, 14 on TP=4)
+  // with no interior snapshots and M <= kSpecPfRows, all M rows sit contiguously at sp.pf_mh[0..M)
+  // (rank r wrote rows [r*C, min(M, (r+1)*C)) at offset r*C).
+  // Coalesce into ceil(M/8) full 8-row groups matching q_rows(M) DSpark KV trajectories identically.
+  std::vector<PfGroup> gs_coal;
+  bool use_coal = false;
+  if (model::pf_small_opt() && (pf->rq % dspark::kMaxAcc) != 0 && C == pf->rq && M <= kSpecPfRows && gs_raw.size() > 1) {
+    bool has_interior = false;
+    for (int s : snaps)
+      if (s > a && s < a + M) has_interior = true;
+    if (!has_interior) {
+      const int end_snap = gs_raw.back().snap;
+      for (int off = 0; off < M; off += dspark::kMaxAcc) {
+        const int cnt = std::min(dspark::kMaxAcc, M - off);
+        gs_coal.push_back({a + off, cnt, 0, off, -1});
+      }
+      gs_coal.back().snap = end_snap;
+      use_coal = true;
+    }
+  }
+  const auto& gs = use_coal ? gs_coal : gs_raw;
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   // pinned staging: the next chunk's prefill() drains before it is written again
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  for (size_t i = 0; i < gs.size(); ++i) {
-    const PfGroup& g = gs[i];
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
-    if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+  if (model::pf_accept_batch() && gs.size() >= 2) {
+    std::vector<dspark::Draft::PrefillAccGroup> pg(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfGroup& g = gs[i];
+      pg[i] = {sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1, -1};
+    }
+    struct SnapCtx {
+      Model::Impl* self;
+      const std::vector<PfGroup>* gs;
+      int handle;
+    } sctx{this, &gs, handle};
+    sp.draft->accept_prefill_groups(
+        pg.data(), (int)pg.size(), st,
+        [](int i, void* p) {
+          const auto* c = static_cast<const SnapCtx*>(p);
+          const int sn = (*c->gs)[i].snap;
+          if (sn >= 0) c->self->state_snap_spec(c->handle, sn);
+        },
+        &sctx);
+  } else {
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfGroup& g = gs[i];
+      sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                       sp.pf_acc + 2 * i + 1, st);
+      if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
+    }
   }
 }
 
-void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
+void Model::Impl::spec_prefill_hidden_pack(int L, const int* lens, int nseg) {
   if (L < kSpecLayer0) return;
   Spec& sp = *spec;
   const Prefill& p = *pf;
   int C;
-  const auto gs = pf_groups_pair(M0, M1, p.rq, C);
+  const auto gs = pf_groups_pack(lens, nseg, p.rq, C);
   if (C > sp.pf_rows || (int)gs.size() > sp.pf_groups) {
     sync();
     cudaFree(sp.pf_mh);
@@ -1384,24 +1419,33 @@ void Model::Impl::spec_prefill_hidden_pair(int L, int M0, int M1) {
                           sp.pf_mh + ((size_t)rank * C + g.row) * dspark::kMainK, false, st);
 }
 
-void Model::Impl::spec_prefill_accept_pair(int u0, int M0, int u1, int M1) {
+void Model::Impl::spec_prefill_accept_pack(const int* units, const int* lens, int nseg) {
   Spec& sp = *spec;
   int C;
-  const auto gs = pf_groups_pair(M0, M1, pf->rq, C);
+  const auto gs = pf_groups_pack(lens, nseg, pf->rq, C);
   const comm::AgSeg seg{sp.pf_mh + (size_t)rank * C * dspark::kMainK, sp.pf_mh, (size_t)C * dspark::kMainK * 2};
   comm::allgather_multi(ch, &seg, 1, st);
   for (size_t i = 0; i < gs.size(); ++i) sp.pf_acc_h[2 * i] = gs[i].rows, sp.pf_acc_h[2 * i + 1] = gs[i].pos;
   CUDA_CHECK(cudaMemcpyAsync(sp.pf_acc, sp.pf_acc_h, gs.size() * 8, cudaMemcpyHostToDevice, st));
-  const int units[2] = {u0, u1};
-  int cur_u = -1;
-  for (size_t i = 0; i < gs.size(); ++i) {
-    const PfPairGroup& g = gs[i];
-    if (units[g.seg] != cur_u) {
-      cur_u = units[g.seg];
-      spec_use_slot(cur_u);
+  if (model::pf_accept_batch() && gs.size() >= 2) {
+    std::vector<dspark::Draft::PrefillAccGroup> pg(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfPairGroup& g = gs[i];
+      pg[i] = {sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i, sp.pf_acc + 2 * i + 1,
+               units[g.seg]};
     }
-    sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
-                     sp.pf_acc + 2 * i + 1, st);
+    sp.draft->accept_prefill_groups(pg.data(), (int)pg.size(), st);
+  } else {
+    int cur_u = -1;
+    for (size_t i = 0; i < gs.size(); ++i) {
+      const PfPairGroup& g = gs[i];
+      if (units[g.seg] != cur_u) {
+        cur_u = units[g.seg];
+        spec_use_slot(cur_u);
+      }
+      sp.draft->accept(sp.pf_mh + ((size_t)g.owner * C + g.row) * dspark::kMainK, sp.pf_acc + 2 * i,
+                       sp.pf_acc + 2 * i + 1, st);
+    }
   }
   spec_use_slot(cur_unit);
 }
@@ -1480,7 +1524,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   sp.nodes = nodes;
   // the verdicts (with certified top-p tail check), optional exact fallback If node, exact recovery If node, then draft pass
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &hsw_node, nullptr, 1, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows,
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, ops::kLowRows,
               cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{},
               exact_sample_ctx(h_exact, true));
   CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
@@ -1502,7 +1546,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kMaxSessRows, this->head, kVocabPart, kDim, logits, chead,
                                   cert.mask, st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, {},
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, ops::kLowRows, {},
                 exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     after_samp.assign(1, fbnode);
@@ -1515,7 +1559,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   cudaGraphNode_t exact_node;
   CUDA_CHECK(cudaGraphAddNode(&exact_node, g, after_samp.data(), nullptr, after_samp.size(), &ep));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st);
+  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st, gmask());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &exact_node, nullptr, 1, mode));
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
@@ -1660,7 +1704,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       forward_body(R, ctx, 0, nullptr, 0);
     } else {
       forward_rows(R, ctx, 0, nullptr, 0);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss,
                   R > kDecodeRows ? kMaxRows : kDecodeRows, {}, exact_sample_ctx(h_exact, true));
     }
     g_xbody = false, g_ctail = false;
@@ -1695,7 +1739,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
                             : (b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows));
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
       forward_head(R, is_cert, 0, nullptr, 0);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss,
                   R > kDecodeRows ? kMaxRows : kDecodeRows,
                   is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{},
                   exact_sample_ctx(h_exact, true));
@@ -1727,7 +1771,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, dsk::kLowRows, head, kVocabPart, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, kDecodeRows, {},
                 exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     // branch 2: R = 9..16 exact fallback
@@ -1738,7 +1782,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kDecodeRows, head, kVocabPart, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, true);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, kDecodeRows, {},
                 exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     tail.assign(1, fbnode);
@@ -1753,7 +1797,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     cudaGraphNode_t exact_node;
     CUDA_CHECK(cudaGraphAddNode(&exact_node, g, tail.data(), nullptr, tail.size(), &ep));
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-    ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st);
+    ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st, gmask());
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     tail.assign(1, exact_node);
   }
@@ -2102,6 +2146,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     die("model: bad spec step R=%d pos0=%d (at most %d rows: one session's)", R, pos0, kMaxSessRows);
   for (int r = 0; r < R; ++r)
     if (tokens[r] < 0) die("model: launch_spec takes the step's tokens");
+  kv_ensure_step(cur_slot, pos0);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
@@ -2129,6 +2174,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   if (!spec) die("model: launch_verify without bind_spec");
   if (pos_bound < 0) die("model: launch_verify(%d)", pos_bound);
+  kv_ensure_step(cur_slot, pos_bound);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   const int32_t none = 0;
@@ -2229,6 +2275,8 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
 uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   spec_batch_check(b, true);
+  for (int k = 0; k < b.n; ++k)
+    if (b.on[k]) kv_ensure_step(b.slot[k], b.pos0[k]);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
@@ -2255,6 +2303,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   in.rows = R;
   in.nsess = b.n;
   in.step = (uint32_t)n;
+  mask_in(in, n);
   spec_fill_batch(in, b.verify ? ops::kSpecHostVerify : ops::kSpecGiven, b);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
@@ -2277,6 +2326,9 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   spec_batch_check(b, false);
   if (b.pos_bound < 0) die("model: launch_verify_batch(%d)", b.pos_bound);
+  // pos0: where the step before began, or this one; a step has at most kMaxRows rows
+  for (int k = 0; k < b.n; ++k)
+    if (b.on[k]) kv_ensure_step(b.slot[k], b.pos0[k]);
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
@@ -2291,6 +2343,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   in.rows = 1;  // the device's
   in.nsess = b.n;
   in.step = (uint32_t)n;
+  mask_in(in, n);
   spec_fill_batch(in, ops::kSpecVerify, b);
   if (store) {
     if (late.on) die("model: two steps wait for their tokens");

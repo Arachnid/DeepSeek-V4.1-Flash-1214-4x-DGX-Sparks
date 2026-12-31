@@ -130,6 +130,7 @@ struct Model::Impl {
   detail::LayerW lw[kLayers];
   const bf16 *embed = nullptr, *norm_w = nullptr;
   const uint8_t* head = nullptr;
+  uint8_t* head_owned = nullptr;  // compact coded head allocated when Slab::RawHead is freed
   bool head_coded = false;  // head holds the coded head (code_head): the head GEMVs read it with gemv_bf16x*
 
   // state: Options::slots session slots side by side, slot s at slot 0's pointers + s strides. ring_kv,
@@ -165,6 +166,17 @@ struct Model::Impl {
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
   uint32_t* ctl_h;           // pinned: rank 0's control word
   uint32_t* samp_ctr;        // device: the sampler's completion count
+  uint64_t* exact_mask = nullptr;  // device: bitmask of rows needing exact full-vocab recovery
+  uint32_t* exact_ctl = nullptr;   // device: saved rank-0 control word for exact recovery branch
+  uint64_t* exact_stats = nullptr; // device: count of exact recovery executions
+  std::map<int, cudaGraphExec_t> sample_graphs;  // reusable sampler + exact-IF graphs for eager/prefill
+  ops::ExactSample exact_sample_ctx(cudaGraphConditionalHandle h_exact, bool has_hexact) const {
+    return ops::ExactSample{exact_mask, exact_ctl, exact_stats, h_exact, has_hexact};
+  }
+  cudaGraphNode_t add_exact_recover_node(cudaGraph_t g, const std::vector<cudaGraphNode_t>& deps,
+                                         cudaGraphConditionalHandle h_exact, ops::SpecState* ss);
+  cudaGraphExec_t ensure_sample_graph(int max_rows);
+  void run_sample_eager(int max_rows);
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows
@@ -275,7 +287,7 @@ struct Model::Impl {
 
   // ---- weights ------------------------------------------------------------------------------
   void bind(dsw::WeightFile& wf, comm::Ring& ring);
-  size_t code_head(int* raw_tiles);
+  size_t code_head(int* raw_tiles, dsw::WeightFile* wf);
 
   // ---- session slots ------------------------------------------------------------------------
   void use_slot(int s);
@@ -344,7 +356,7 @@ struct Model::Impl {
   }
 
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
-  void prefill_alloc(comm::Ring* ring = nullptr);
+  void prefill_alloc(comm::Ring* ring = nullptr, dsw::WeightFile* wf = nullptr);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set, int next_set_ag = -1);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
@@ -398,6 +410,7 @@ struct Model::Impl {
 
   // ---- DSpark (spec.cu) -----------------------------------------------------------------------
   void bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft = nullptr);
+  bool spec_graphs_empty() const;
   void spec_head_coded();  // code_head: the draft module's bf16 head GEMV on the coded head
   void spec_use_slot(int s);  // the draft module's eager paths act on slot s's windows
   void spec_hidden(int L, int R);  // main_hidden of the step's rows at the input of layer L

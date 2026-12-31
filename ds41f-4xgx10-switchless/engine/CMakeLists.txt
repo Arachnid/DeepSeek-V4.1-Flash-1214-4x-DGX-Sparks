@@ -2,7 +2,17 @@
 # Each line of work owns one subdirectory with its own CMakeLists.txt; it is picked up when present.
 cmake_minimum_required(VERSION 3.28)
 if(NOT DEFINED CMAKE_CUDA_COMPILER)
-  set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.0/bin/nvcc)
+  if(EXISTS /usr/local/cuda-13.5/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.5/bin/nvcc)
+  elseif(EXISTS /usr/local/cuda/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
+  else()
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.0/bin/nvcc)
+  endif()
+endif()
+if(NOT DEFINED CUDAToolkit_ROOT)
+  get_filename_component(_cuda_bin_dir "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+  get_filename_component(CUDAToolkit_ROOT "${_cuda_bin_dir}" DIRECTORY)
 endif()
 # Block-scaled MMA needs the arch-specific target: compute_121a/sm_121a (see docs/findings.md#tensor-cores).
 set(CMAKE_CUDA_ARCHITECTURES OFF)
@@ -28,7 +38,7 @@ set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
-foreach(dir common weights comm kernels attn dspark engram model server tests)
+foreach(dir common weights comm kernels attn dspark engram grammar model server tests)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/CMakeLists.txt)
     add_subdirectory(${dir})
   endif()

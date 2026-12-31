@@ -10,3 +10,6 @@ foreach(tool hashcheck iobench rowcheck storecheck gathercheck cachesim e2e pack
   add_executable(engram_${tool} tools/${tool}.cpp)
   target_link_libraries(engram_${tool} PRIVATE engram)
 endforeach()
+
+add_executable(engram_bound_test tests/bound_test.cpp)
+target_link_libraries(engram_bound_test PRIVATE engram)

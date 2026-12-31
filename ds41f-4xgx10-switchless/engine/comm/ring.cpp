@@ -543,6 +543,7 @@ struct Ring::Impl {
   uint8_t* base = nullptr;
 #if DSGB10_RANKS == 8
   bool single_rail = true;
+  uint32_t single_rail_max = 1024;
   Link links[kRanks][kDomains];
   int sockets[kRanks];
   int first_peer() const { return rank == 0 ? 1 : 0; }
@@ -567,6 +568,9 @@ struct Ring::Impl {
   } sb[2][33]{};
   uint64_t stat_arrival = 1, stat_fin = 1, stat_prev_last = 0, stat_last_print = 0, stat_printed_n = 0, stat_n = 0;
   int pending[kSlots]{};  // direct chain tails awaiting CQEs, proxy thread only
+#if DSGB10_RANKS == 8
+  int total_pending = 0;  // sum of pending[0..kSlots), proxy thread only (gates idle poll_mesh)
+#endif
   static void signal_send(ibv_send_wr& w, uint64_t seq) {
     w.send_flags |= IBV_SEND_SIGNALED;
     w.wr_id = wr_id(kWrDirect, seq);
@@ -605,7 +609,8 @@ struct Ring::Impl {
   void bootstrap();
   void proxy_loop();
   void check_peers();
-  [[noreturn]] void leave(int gone, bool shut);
+  [[noreturn]] void leave(int gone, bool shut, const char* how = "closed its socket (it or a rank beyond it left the ring)");
+  int peer_of(const Link& l) const;
   [[noreturn]] void lost(int peer) {
     if constexpr (kRanks == 8) leave(peer, true);
     const auto v = peers::lost(peer == next ? peers::kNext : peers::kPrev);
@@ -836,7 +841,11 @@ const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_
 // count in the high bits so a legacy slot check also fails closed.
 void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].next_ip[0].c_str(), opt.port);
-  if (const char* v = std::getenv("DSGB10_TP8_SINGLE_RAIL")) single_rail = std::atoi(v) != 0;
+  if (const char* v = std::getenv("DSGB10_TP8_SINGLE_RAIL")) {
+    const int iv = std::atoi(v);
+    single_rail = iv != 0;
+    if (iv > 1) single_rail_max = (uint32_t)iv;
+  }
   const mesh::Hello hello{uint32_t(rank), uint32_t(L.cap), uint8_t(opt.direct),
                           mesh::features(host_bcast, single_rail, opt.server_config)};
   auto exchange = [&](int fd, int expected) {
@@ -1065,18 +1074,45 @@ std::string Ring::Impl::describe() {
 
 // ---------------------------------------------------------------- proxy
 
+// The rank at the other end of a link.
+int Ring::Impl::peer_of(const Link& l) const {
+#if DSGB10_RANKS == 8
+  for (int p = 0; p < kRanks; ++p)
+    for (const Link& k : links[p])
+      if (&k == &l) return p;
+  return -1;
+#else
+  for (int d = 0; d < kDomains; ++d) {
+    if (&to_prev[d] == &l) return prev;
+    if (&to_opp[d] == &l) return (rank + 2) % kRanks;
+  }
+  return next;
+#endif
+}
+
 int Ring::Impl::poll(Link& l) {
   assert(owner == std::this_thread::get_id());
   ibv_wc wc[16];
   int n = ibv_poll_cq(l.cq, 16, wc);
   if (n < 0) die("comm: poll_cq failed");
   for (int i = 0; i < n; i++) {
+    // The NIC's retries ran out: the peer's box or the cable is gone, or its NIC stopped answering. No socket
+    // closes then, so this is the first a rank hears of it. It is that box's fault and not this process's, so
+    // leave as for a closed socket: an abort here writes a core, which holds the sockets open meanwhile.
+    if (wc[i].status == IBV_WC_RETRY_EXC_ERR || wc[i].status == IBV_WC_RNR_RETRY_EXC_ERR)
+      leave(peer_of(l), true, wc[i].status == IBV_WC_RETRY_EXC_ERR
+                                  ? "does not answer on the fabric (transport retry counter exceeded)"
+                                  : "does not answer on the fabric (receiver-not-ready retry counter exceeded)");
     if (wc[i].status != IBV_WC_SUCCESS)
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
     if (kind == kWrDirect) {
       const int p = seq % kSlots;
+#if DSGB10_RANKS == 8
+      assert(total_pending > 0);
+      --total_pending;
+#endif
       if (--pending[p] == 0) {
         if (stats_s) sp[seq % 16].sent_ns = now_ns();
         __atomic_store_n(&flag(p, kSent)->seq, seq, __ATOMIC_RELEASE);
@@ -1127,7 +1163,7 @@ void Ring::Impl::check_peers() {
 // The exit for a neighbour's death: status 3 and no core (the fault is in another rank, and writing one
 // would hold this rank's sockets open meanwhile). The neighbour named may itself have left for a rank
 // beyond it. Propagate first, even if stderr is locked or full.
-void Ring::Impl::leave(int gone, bool shut) {
+void Ring::Impl::leave(int gone, bool shut, const char* how) {
   constexpr int grace_us = 200000;
   static std::atomic<bool> leaving{false};
   if (leaving.exchange(true)) {  // shutdown may have woken this thread's read
@@ -1158,12 +1194,12 @@ void Ring::Impl::leave(int gone, bool shut) {
     _exit(3);
 
   // Use immutable ranks and lock-free counters even on the fatal path.
-  char buf[256];
+  char buf[512];
   const int n = std::snprintf(buf, sizeof buf,
                               "rank %d proxy sample: posted %lu retries %lu\n"
-                              "comm: rank %d: rank %d closed its socket (it or a rank beyond it left the ring); leaving the ring\n",
+                              "comm: rank %d: rank %d %s; leaving the ring\n",
                               rank, st.posted.load(std::memory_order_relaxed),
-                              st.post_retries.load(std::memory_order_relaxed), rank, gone);
+                              st.post_retries.load(std::memory_order_relaxed), rank, gone, how);
   if (n > 0 && n < (int)sizeof buf) {
     const ssize_t written = write(STDERR_FILENO, buf, n);
     (void)written;
@@ -1324,8 +1360,9 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   // A retry may poll any CQ, so account for every signalled tail before
   // issuing the first write. Even an empty segment sends its own flag.
   assert(!pending[slot]);
-  const auto plan = mesh::plan(op, n, single_rail);
+  const auto plan = mesh::plan(op, n, single_rail, single_rail_max);
   pending[slot] = plan.tails();
+  total_pending += plan.tails();
   const size_t src = L.src(slot, rank);
   for (int step = 1; step < kRanks; ++step) {
     const int peer = (rank + step) % kRanks;
@@ -1607,7 +1644,9 @@ void Ring::Impl::proxy_loop() {
       }
     }
 #if DSGB10_RANKS == 8
-    worked |= poll_mesh();
+    static const bool poll_gate =
+        !std::getenv("DSGB10_TP8_POLL_GATE") || std::atoi(std::getenv("DSGB10_TP8_POLL_GATE")) != 0;
+    if (!poll_gate || total_pending > 0) worked |= poll_mesh();
 #else
     if (!direct) {
       Flag* f = flag(next_relay_prev % kSlots, kFromNextA);

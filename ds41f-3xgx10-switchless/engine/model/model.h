@@ -186,17 +186,21 @@ class Model {
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
+  // Optional WeightFile::load slab_of classifier for tensors that startup copies, gathers, or codes
+  // into their final layout and can then free. Files loaded without slab_of work identically.
+  static dsw::Slab weight_slab(const std::string& name);
+
   // Binds the loaded weights: re-lays a version-1 file into the kernels' layouts (tile_fp8 / tile_fp4)
   // and all-gathers the mHC projections. Collective: every rank calls it.
   void bind(dsw::WeightFile& wf, comm::Ring& ring);
   void bind_ring2(comm::Ring& ring);  // --wave-probe
-  // The vocab head coded in place (dsk::bf16x_encode: each tile of 8 rows x 32 values with its exponents as
-  // 4-bit offsets, 3/4 of the bytes; checked against the head before it replaces it): every reader of the
-  // head moves to the coded GEMVs, which give the same bits. After bind and bind_spec (DSpark's FP8 copy is
-  // made from the raw head), before the first step. Returns the coded bytes (in the head's place; the rest
-  // of its slot stays allocated), or 0 if coding would not make it smaller (the head stays raw);
-  // *raw_tiles: the tiles kept raw.
-  size_t code_head(int* raw_tiles = nullptr);
+  // The vocab head coded with dsk::bf16x_encode (each tile of 8 rows x 32 values with its exponents as
+  // 4-bit offsets, ~3/4 of the bytes; checked against the head before replacing it): every reader moves
+  // to the coded GEMVs with bit-identical results. After bind and bind_spec (DSpark's FP8 copy is made
+  // from the raw head), before the first step. When wf was loaded with Slab::RawHead, keeps the compact
+  // buffer and frees the raw head slab; otherwise copies in place. Returns the coded bytes, or 0 if
+  // coding would not shrink it (the head stays raw); *raw_tiles: the tiles kept raw.
+  size_t code_head(int* raw_tiles = nullptr, dsw::WeightFile* wf = nullptr);
   // The Engram row store of this rank (owned by the caller).
   void set_engram(const engram::HashMap* map, engram::Store* store);
   // Session slots (Options::slots). From now on the eager paths (prefill chunks, the state operations,
@@ -295,8 +299,9 @@ class Model {
   // The prefill path's buffers and the weights it gathers, made now instead of by the first prefill:
   // every rank at the same point, after set_engram(). This rank's allocations come before ring's host
   // barrier and the weights' all-gathers after it, so a rank that cannot allocate stops every rank at
-  // the barrier. Returns this rank's free device memory afterwards.
-  size_t prefill_init(comm::Ring& ring);
+  // the barrier. When wf is provided (with no graphs captured yet), redirects decode pointers to the
+  // gathered PLayer slices and releases the replaced WeightFile slabs. Returns free device memory.
+  size_t prefill_init(comm::Ring& ring, dsw::WeightFile* wf = nullptr);
   bool token_owner_attention() const;  // effective mode after the cross-rank memory check
   int prefill_paired_rows() const;     // effective max chunk rows when idle CED paired 2-chunk W1/W3 is active
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
@@ -400,6 +405,7 @@ class Model {
   // stack4 (the certified head's counters; false: off): steps, rows checked against the full head, mismatches,
   // surviving CTAs (sum), the largest |coarse - exact| / bound seen (float bits), the most CTAs of a step, forced steps
   bool cert_stats(uint32_t out[8]) const;
+  void prepare_sample_graphs();
   // stack4 (DSGB10_MH_DUMP): step n's rows of main_hidden [kMaxSessRows][15360] bf16 in pinned memory (valid once
   // wait(n) returned, until step n + 4 runs); null: off or not this rank
   const uint16_t* mh_dump(uint64_t n) const;
